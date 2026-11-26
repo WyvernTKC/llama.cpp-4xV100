@@ -169,6 +169,8 @@ ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor *
         cur = ggml_mul(ctx0, cur, scale);
     }
 
+    // the SQR .. MUL chain, not t*l2_norm(x, t) (upstream #32940, the same but for the 1e-6): CUDA runs this chain in
+    //   one launch (ggml_cuda_l2_clip_chain), the Q and R clips as a pair, and K's clip in its convolution's launch
     ggml_tensor * norm = ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, cur)));
     norm = ggml_scale_bias(ctx0, norm, 1.0f, 1e-6f);
 
@@ -320,7 +322,6 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
 
 ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     inp  = build_inp_mem_hybrid_iswa_rel(hparams.n_relative_extent, hparams.n_swa);
-    attn = inp->get_attn();
     recr = inp->get_recr();
 
     ggml_tensor * inp_pos = build_inp_pos();
@@ -524,6 +525,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {
     cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query), n_embd, n_tokens);
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+
+    // DSpark target features: the last one is the final norm output of every token
     res->t_layer_inp[n_layer] = cur;
 
     if (inp_out_ids) {
@@ -557,6 +560,7 @@ llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_
 
     std::vector<ggml_tensor *> blocks;
     for (int il = 0; il < n_layer; ++il) {
+        // DSpark target features: the partial block at the layer input
         res->t_layer_inp[il] = cur;
         cur = build_layer(il, il, cur, blocks);
     }

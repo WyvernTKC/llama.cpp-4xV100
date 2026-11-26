@@ -689,12 +689,13 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	}
 
 	/**
-	 * The system prompt a new chat starts with: the configured one, plus the
-	 * saved memories while memories are on. The chat stores it once, so later
-	 * memories never change its prompt or the server's cache of it.
+	 * The system prompt a new chat starts with: `written` (the one written for it
+	 * on the new-chat screen) or else the configured one, plus the saved memories
+	 * while memories are on. The chat stores it once, so later memories never
+	 * change its prompt or the server's cache of it.
 	 */
-	async newChatSystemPrompt(): Promise<string> {
-		const configured = settingsStore.config.systemMessage?.toString().trim() ?? '';
+	async newChatSystemPrompt(written?: string | null): Promise<string> {
+		const configured = (written ?? settingsStore.config.systemMessage?.toString())?.trim() ?? '';
 		const memories = settingsStore.config.memoriesEnabled ? await MemoryService.promptBlock() : '';
 
 		return [configured, memories].filter(Boolean).join('\n\n');

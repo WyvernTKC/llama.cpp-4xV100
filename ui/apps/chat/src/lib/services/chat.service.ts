@@ -6,8 +6,6 @@
  * warming. No reactive state; consumed by chatStore and its managers.
  */
 
-import { getAudioInputFormat } from '../utils/audio-format';
-import { capImageDataURLSize } from '../utils/cap-img-size';
 import { dropIncompleteToolCalls } from '../utils/incomplete-tool-calls';
 import {
 	API_CHAT,
@@ -50,12 +48,19 @@ import { ApiError } from '#lib/utils/api-fetch.ts';
 import { getAuthHeaders, getJsonHeaders } from '#lib/utils/api-headers.ts';
 import { formatAttachmentRefLabel, withToolImageHandles } from '#lib/utils/attachment-refs.ts';
 import { formatAttachmentText } from '#lib/utils/formatters.ts';
+import {
+	audioContentPart,
+	imageContentPart,
+	toolResultMediaParts
+} from '#lib/utils/media-content-parts.ts';
 import { streamIdentity } from '#lib/utils/stream-identity.ts';
 
 /** How stored messages are shaped for the model a request goes to. */
 export interface ApiMessageConversionOptions {
 	/** False when the model has no audio input: voice messages go as their transcript. */
 	audioInput?: boolean;
+	/** False when the model has no vision: the images of tool results stay out. */
+	visionInput?: boolean;
 }
 
 interface ResumableStreamState {
@@ -142,13 +147,13 @@ export class ChatService {
 	}
 
 	/**
-	 * How messages are shaped for `model`: whether it takes audio, known only once its
-	 * modalities are. Unknown modalities keep the audio, as before voice messages.
+	 * How messages are shaped for `model`: whether it takes audio and images, known only
+	 * once its modalities are. Unknown modalities keep the audio, as before voice messages.
 	 */
 	static conversionOptionsFor(model?: string | null): ApiMessageConversionOptions {
 		const modalities = modelsStore.props.getModelModalities(model ?? '');
 
-		return modalities ? { audioInput: modalities.audio } : {};
+		return modalities ? { audioInput: modalities.audio, visionInput: modalities.vision } : {};
 	}
 
 	/**
@@ -162,8 +167,17 @@ export class ChatService {
 	): Promise<ApiChatMessageData> {
 		// Handle tool result messages (role: 'tool')
 		if (message.role === MessageRole.TOOL && message.toolCallId) {
+			// the text as the run read it, with the handles of the tool's images on their lines
+			const text = withToolImageHandles(message.content, message.extra);
+			// the media goes along as in the run that called the tool, the model reads it the same way
+			const mediaParts = await toolResultMediaParts(
+				message.extra ?? [],
+				{ audio: options.audioInput === true, vision: options.visionInput === true },
+				settingsStore.getConfig(SETTINGS_KEYS.MAX_IMAGE_RESOLUTION)
+			);
+
 			return {
-				content: withToolImageHandles(message.content, message.extra),
+				content: mediaParts.length ? [{ text, type: ContentPartType.TEXT }, ...mediaParts] : text,
 				role: MessageRole.TOOL,
 				tool_call_id: message.toolCallId
 			};
@@ -233,11 +247,6 @@ export class ChatService {
 		);
 
 		for (const image of imageFiles) {
-			const maxImageResolution = settingsStore.getConfig(SETTINGS_KEYS.MAX_IMAGE_RESOLUTION);
-			// Caps the resolution and bakes the jpeg exif orientation in one pass,
-			// untouched images pass through as is
-			const base64Url = await capImageDataURLSize(image.base64Url, maxImageResolution);
-
 			if (image.refId) {
 				contentParts.push({
 					text: formatAttachmentRefLabel(image.refId),
@@ -245,10 +254,9 @@ export class ChatService {
 				});
 			}
 
-			contentParts.push({
-				image_url: { url: base64Url },
-				type: ContentPartType.IMAGE_URL
-			});
+			contentParts.push(
+				await imageContentPart(image, settingsStore.getConfig(SETTINGS_KEYS.MAX_IMAGE_RESOLUTION))
+			);
 		}
 
 		const audioFiles = message.extra.filter(
@@ -271,13 +279,7 @@ export class ChatService {
 				continue;
 			}
 
-			contentParts.push({
-				input_audio: {
-					data: audio.base64Data,
-					format: getAudioInputFormat(audio.mimeType)
-				},
-				type: ContentPartType.INPUT_AUDIO
-			});
+			contentParts.push(audioContentPart(audio));
 		}
 
 		if (message.content) {

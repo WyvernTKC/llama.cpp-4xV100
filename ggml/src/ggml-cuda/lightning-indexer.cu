@@ -932,15 +932,16 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int cc     = ggml_cuda_info().devices[device].cc;
 
     // the wmma/vec kernels exist for the DeepSeek indexer shapes only; other head counts (the qwen4exp QSA indexer
-    //   has 4) take the cuBLAS path, which ggml_cuda_lightning_indexer_supported admitted them for. The 4-head
-    //   kernels below take only what the GEMM declines (quantized keys): they round the keys to f16.
+    //   has 4, the hy_v4_flash pooled indexer 16) take the cuBLAS path, which ggml_cuda_lightning_indexer_supported
+    //   admitted them for. The 4- and 16-head kernels below take only what the GEMM declines (quantized keys); the
+    //   4-head ones round the keys to f16.
     const bool kernel_shape = n_embd == 128 && (n_head == 64 || n_head == 32);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (!kernel_shape) {
         if (ggml_cuda_lightning_indexer_gemm(ctx, dst)) {
             return;
         }
-        GGML_ASSERT(n_embd == 128 && n_head == 4);
+        GGML_ASSERT(n_embd == 128 && (n_head == 4 || n_head == 16));
     }
 
     // On Volta the wmma kernel below is the faster of the two for few query rows and the GEMM wins from about
@@ -1072,6 +1073,42 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 32, k, GGML_TYPE_F32)
             GGML_ABORT("fatal error");
         }
+    } else if (n_embd == 128 && n_head == 16) {
+        if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
+            constexpr int K_VECS_PER_BLOCK = 32;
+            constexpr int WARPS_PER_BLOCK  = 4;
+
+            dim3 block(ggml_cuda_info().devices[device].warp_size, WARPS_PER_BLOCK);
+            int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
+            dim3 grid(num_kv_blocks, n_batch, n_stream);
+
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 16, k, GGML_TYPE_F16)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 16, k, GGML_TYPE_Q4_0)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 16, k, GGML_TYPE_Q4_1)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 16, k, GGML_TYPE_Q5_0)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 16, k, GGML_TYPE_Q5_1)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 16, k, GGML_TYPE_Q8_0)
+            GGML_ABORT("fatal error");
+        } else {
+            // use vector kernel
+            constexpr int K_VECS_PER_WARP = 8;
+            constexpr int WARPS_PER_BLOCK = 8;
+            constexpr int K_VECS_PER_BLOCK = K_VECS_PER_WARP * WARPS_PER_BLOCK;
+
+            dim3 block(32, WARPS_PER_BLOCK);
+            int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
+            dim3 grid(num_kv_blocks, n_batch, n_stream);
+
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 16, k, GGML_TYPE_F16)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 16, k, GGML_TYPE_Q4_0)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 16, k, GGML_TYPE_Q4_1)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 16, k, GGML_TYPE_Q5_0)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 16, k, GGML_TYPE_Q5_1)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 16, k, GGML_TYPE_Q8_0)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 16, k, GGML_TYPE_BF16)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 16, k, GGML_TYPE_F32)
+            GGML_ABORT("fatal error");
+        }
     } else if (n_embd == 128 && n_head == 4 && n_batch >= LIGHTNING_INDEXER_TILE_TOKENS) {
         // too few heads for a wmma tile, the tile kernel shares the keys across the tokens
         constexpr int WARPS_PER_BLOCK = 8;
@@ -1136,12 +1173,12 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
 
     if (neq0 != 128 || (neq1 != 64 && neq1 != 32)) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-        // no wmma/vec kernel for this shape: the cuBLAS path takes any head count, the 4-head kernels the rest
+        // no wmma/vec kernel for this shape: the cuBLAS path takes any head count, the 4- and 16-head kernels the rest
         if (ggml_cuda_lightning_indexer_gemm_ok(dst)) {
             return true;
         }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-        if (neq0 != 128 || neq1 != 4) {
+        if (neq0 != 128 || (neq1 != 4 && neq1 != 16)) {
             return false;
         }
     }

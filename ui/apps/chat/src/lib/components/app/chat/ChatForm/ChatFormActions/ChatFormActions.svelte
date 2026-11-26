@@ -39,6 +39,7 @@
 		workingDirectory?: string | null;
 		onDictateClick?: () => void;
 		onFileUpload?: () => void;
+		onFilesSelect?: (files: File[]) => void;
 		onMicClick?: () => void;
 		onStop?: () => void;
 		onSystemPromptClick?: () => void;
@@ -57,6 +58,7 @@
 		isTranscribing = false,
 		micWarning = null,
 		onDictateClick,
+		onFilesSelect,
 		onFileUpload,
 		onMicClick,
 		onStop,
@@ -119,6 +121,9 @@
 		get hasVisionModality() {
 			return hasVisionModality;
 		},
+		get onFilesSelect() {
+			return onFilesSelect;
+		},
 		get onFileUpload() {
 			return onFileUpload;
 		},
@@ -128,10 +133,13 @@
 		get onWorkingDirectoryClick() {
 			return onWorkingDirectoryClick;
 		},
-		get workingDirectoryLabel() {
+		get workingDirectory() {
 			return workingDirectory
 				? abbreviateWorkingDir(workingDirectory, toolsStore.serverHome)
-				: SET_WORKING_DIRECTORY_LABEL;
+				: null;
+		},
+		get workingDirectoryLabel() {
+			return this.workingDirectory ?? SET_WORKING_DIRECTORY_LABEL;
 		}
 	});
 </script>

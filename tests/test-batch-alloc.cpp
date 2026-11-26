@@ -910,7 +910,6 @@ static void test_mrope(testing & t) {
         auto try_pos = [&](llama_pos p0) {
             batch_builder bb(n_embd, &mem, 4, n_pos);
 
-            // size from the initializer: MSVC does not take the captured n_pos as an array bound
             const llama_pos pos[] = { p0, 1, 1, 0 };
             bb.add_embd(pos, {0}, true);
 
