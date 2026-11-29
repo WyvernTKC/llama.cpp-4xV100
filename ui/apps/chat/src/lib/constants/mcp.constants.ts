@@ -68,6 +68,36 @@ export const MCP_TOOL_VIDEO_MAX_COUNT = 4;
 /** Largest linked video the UI downloads, in bytes */
 export const MCP_TOOL_VIDEO_MAX_BYTES = 64 * 1024 * 1024;
 
+/**
+ * Path prefix under which an MCP server serves the files its tools wrote (the
+ * productivity server's /files/<token>/<name>). A tool result may link any file there.
+ */
+export const MCP_TOOL_FILE_PATH_PREFIX = '/files/';
+
+/** File types a linked file is named by, when the server does not send a usable Content-Type */
+export const MCP_TOOL_FILE_EXTENSION_TO_MIME: Record<string, string> = {
+	csv: 'text/csv',
+	docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+	drawio: 'application/vnd.jgraph.mxfile',
+	json: 'application/json',
+	md: 'text/markdown',
+	pdf: 'application/pdf',
+	pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+	svg: 'image/svg+xml',
+	txt: 'text/plain',
+	xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+	zip: 'application/zip'
+};
+
+/** MIME type of a linked file nothing else identifies */
+export const MCP_TOOL_FILE_DEFAULT_MIME = 'application/octet-stream';
+
+/** Most linked files the UI downloads from one tool result */
+export const MCP_TOOL_FILE_MAX_COUNT = 4;
+
+/** Largest linked file the UI downloads, in bytes */
+export const MCP_TOOL_FILE_MAX_BYTES = 64 * 1024 * 1024;
+
 /** http(s) URLs in tool result text: ends at whitespace, quotes or brackets, never on punctuation */
 export const MCP_TOOL_RESULT_URL_REGEX =
 	/https?:\/\/[^\s"'`<>()[\]{}\\]*[^\s"'`<>()[\]{}\\.,;:!?]/gi;

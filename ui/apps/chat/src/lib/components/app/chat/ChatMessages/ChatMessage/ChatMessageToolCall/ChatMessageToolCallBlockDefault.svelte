@@ -6,7 +6,7 @@
 	import ToolCallBlock from './ToolCallBlock.svelte';
 	import ToolCallTitle from './ToolCallTitle.svelte';
 	import { simpleToolArgFields } from '@ggml-org/llama-harness';
-	import { Loader2 } from '@lucide/svelte';
+	import { Download, Loader2 } from '@lucide/svelte';
 	import {
 		DialogChatAttachmentsPreview,
 		MarkdownContent,
@@ -19,13 +19,15 @@
 		AgenticSection,
 		DatabaseMessageExtra,
 		DatabaseMessageExtraAudioFile,
+		DatabaseMessageExtraBinaryFile,
 		DatabaseMessageExtraImageFile,
 		DatabaseMessageExtraVideoFile,
 		ToolResultLine
 	} from '#lib/types/index.ts';
-	import { createBase64DataUrl } from '#lib/utils/data-url.ts';
+	import { createBase64DataUrl, downloadDataUrl } from '#lib/utils/data-url.ts';
 	import {
 		classifyToolResult,
+		formatFileSize,
 		formatJsonPretty,
 		parseToolResultWithMedia
 	} from '#lib/utils/index.ts';
@@ -69,6 +71,15 @@
 		...new Map(
 			(attachments ?? [])
 				.filter((a): a is DatabaseMessageExtraAudioFile => a.type === AttachmentType.AUDIO)
+				.map((a) => [a.name, a])
+		).values()
+	]);
+
+	// files the tool made (documents, archives, ...): one chip each to save them
+	const fileAttachments = $derived([
+		...new Map(
+			(attachments ?? [])
+				.filter((a): a is DatabaseMessageExtraBinaryFile => a.type === AttachmentType.FILE)
 				.map((a) => [a.name, a])
 		).values()
 	]);
@@ -254,6 +265,27 @@
 				preload="metadata"
 				src={createBase64DataUrl(audio.mimeType || MimeTypeAudio.MP3_MPEG, audio.base64Data)}
 			></audio>
+		{/each}
+	</div>
+{/if}
+
+{#if fileAttachments.length > 0}
+	<div class="mb-2 flex flex-col items-start gap-2">
+		{#each fileAttachments as file (file.name)}
+			<button
+				aria-label="Download {file.name}"
+				class="flex max-w-full items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-left text-body-sm hover:bg-muted"
+				onclick={() => downloadDataUrl(createBase64DataUrl(file.mimeType, file.base64Data), file.name)}
+				type="button"
+			>
+				<Download class="h-4 w-4 shrink-0" />
+
+				<span class="truncate">{file.name}</span>
+
+				{#if file.size}
+					<span class="shrink-0 text-caption text-muted-foreground">{formatFileSize(file.size)}</span>
+				{/if}
+			</button>
 		{/each}
 	</div>
 {/if}

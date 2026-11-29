@@ -3,6 +3,8 @@
  */
 export enum AttachmentType {
 	AUDIO = 'AUDIO',
+	/** Any file a tool result links, kept to download (documents, archives, ...) */
+	FILE = 'FILE',
 	IMAGE = 'IMAGE',
 	LEGACY_CONTEXT = 'context', // Legacy attachment type for backward compatibility
 	MCP_PROMPT = 'MCP_PROMPT',

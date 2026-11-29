@@ -22,6 +22,10 @@ import {
 	MCP_PROGRESS_PREVIEW_MIME_TYPES,
 	MCP_SERVER_ID_PREFIX,
 	MCP_SSE,
+	MCP_TOOL_FILE_DEFAULT_MIME,
+	MCP_TOOL_FILE_EXTENSION_TO_MIME,
+	MCP_TOOL_FILE_MAX_COUNT,
+	MCP_TOOL_FILE_PATH_PREFIX,
 	MCP_TOOL_RESULT_URL_REGEX,
 	MCP_TOOL_VIDEO_EXTENSION_TO_MIME,
 	MCP_TOOL_VIDEO_MAX_COUNT,
@@ -540,6 +544,54 @@ export function findMcpToolResultVideoUrls(result: string, serverUrl: string): s
 		urls.add(url.href);
 
 		if (urls.size >= MCP_TOOL_VIDEO_MAX_COUNT) break;
+	}
+
+	return [...urls];
+}
+
+/** MIME type of a linked file by its extension (application/octet-stream when unknown) */
+export function getMcpToolFileMimeType(url: URL): string {
+	const extension = url.pathname.match(FILE_EXTENSION_REGEX)?.[0].slice(1).toLowerCase();
+
+	return (
+		(extension ? MCP_TOOL_FILE_EXTENSION_TO_MIME[extension] : undefined) ??
+		MCP_TOOL_FILE_DEFAULT_MIME
+	);
+}
+
+/**
+ * Files a tool result links under /files/ on the MCP server that returned it,
+ * such as productivity-mcp's http://host:port/files/<token>/report.docx. Only
+ * the server's own origin qualifies, and videos are left to the video player.
+ */
+export function findMcpToolResultFileUrls(result: string, serverUrl: string): string[] {
+	let serverOrigin: string;
+
+	try {
+		serverOrigin = new URL(serverUrl).origin;
+	} catch {
+		return [];
+	}
+
+	const urls = new Set<string>();
+
+	for (const candidate of result.match(MCP_TOOL_RESULT_URL_REGEX) ?? []) {
+		let url: URL;
+
+		try {
+			url = new URL(candidate);
+		} catch {
+			continue;
+		}
+
+		if (url.origin !== serverOrigin || !url.pathname.startsWith(MCP_TOOL_FILE_PATH_PREFIX))
+			continue;
+
+		if (getMcpToolVideoMimeType(url)) continue;
+
+		urls.add(url.href);
+
+		if (urls.size >= MCP_TOOL_FILE_MAX_COUNT) break;
 	}
 
 	return [...urls];

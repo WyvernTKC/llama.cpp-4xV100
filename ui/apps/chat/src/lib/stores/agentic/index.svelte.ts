@@ -82,6 +82,7 @@ import type { ChatMessagePromptProgress, ChatMessageTimings } from '#lib/types/c
 import type {
 	DatabaseMessage,
 	DatabaseMessageExtra,
+	DatabaseMessageExtraBinaryFile,
 	DatabaseMessageExtraVideoFile
 } from '#lib/types/database.js';
 import type {
@@ -151,9 +152,10 @@ interface AgenticFlowState {
 	turn: number;
 }
 
-/** A tool's result as a source returned it; videos it linked come along for the chat only. */
+/** A tool's result as a source returned it; videos and files it linked come along for the chat only. */
 type DispatchedToolResult = ToolExecutionResult & {
 	linkedVideos?: DatabaseMessageExtraVideoFile[];
+	linkedFiles?: DatabaseMessageExtraBinaryFile[];
 };
 
 /** What a tool result carries back to the flow on the harness's tool_result event. */
@@ -754,8 +756,9 @@ class AgenticStore {
 
 		// shown in the chat only: the model keeps reading the links
 		const linkedVideos = await mcpStore.fetchToolResultVideos(toolName, content, signal);
+		const linkedFiles = await mcpStore.fetchToolResultFiles(toolName, content, signal);
 
-		return { content, isError: false, linkedVideos };
+		return { content, isError: false, linkedFiles, linkedVideos };
 	}
 
 	/**
@@ -1357,7 +1360,7 @@ class AgenticStore {
 		const durationMs = performance.now() - toolStartTime;
 		const { attachments, cleanedResult } = this.extractBase64Attachments(execution.content);
 
-		attachments.push(...(execution.linkedVideos ?? []));
+		attachments.push(...(execution.linkedVideos ?? []), ...(execution.linkedFiles ?? []));
 
 		// a later call in this flow can pass these images on by their handles
 		for (const attachment of attachments) {
@@ -1472,6 +1475,7 @@ class AgenticStore {
 		return {
 			stream: ({ messages, signal, tools }) => {
 				const events = createAsyncQueue<InferenceEvent>();
+
 				// the most calls a streamed reply held, to say when all but the first were dropped
 				let offeredCalls = 0;
 

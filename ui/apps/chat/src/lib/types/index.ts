@@ -93,6 +93,7 @@ export type {
 	DatabaseMemory,
 	DatabaseMessageExtraAudioFile,
 	DatabaseMessageExtraVideoFile,
+	DatabaseMessageExtraBinaryFile,
 	DatabaseMessageExtraImageFile,
 	DatabaseMessageExtraLegacyContext,
 	DatabaseMessageExtraMcpPrompt,

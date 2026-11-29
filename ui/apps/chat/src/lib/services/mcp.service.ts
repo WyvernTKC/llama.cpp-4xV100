@@ -28,6 +28,8 @@ import {
 	DEFAULT_IMAGE_MIME_TYPE,
 	DEFAULT_MCP_CONFIG,
 	HEADERS,
+	MCP_TOOL_FILE_DEFAULT_MIME,
+	MCP_TOOL_FILE_MAX_BYTES,
 	MCP_TOOL_VIDEO_MAX_BYTES,
 	NEWLINE,
 	PATH_SEPARATOR
@@ -42,7 +44,10 @@ import {
 	MimeTypePrefix,
 	MimeTypeVideo
 } from '#lib/enums/index.ts';
-import type { DatabaseMessageExtraVideoFile } from '#lib/types/database.js';
+import type {
+	DatabaseMessageExtraBinaryFile,
+	DatabaseMessageExtraVideoFile
+} from '#lib/types/database.js';
 import type {
 	ClientCapabilities,
 	Implementation,
@@ -67,6 +72,7 @@ import {
 	extractJsonRpcMethods,
 	formatDiagnosticErrorMessage,
 	getAuthHeaders,
+	getMcpToolFileMimeType,
 	getMcpToolVideoMimeType,
 	getRequestBody,
 	getRequestMethod,
@@ -635,65 +641,43 @@ export class MCPService {
 		}
 	}
 
-	/**
-	 * Download a video file that a tool result links on its server. It goes the
-	 * same route as the MCP requests: the CORS proxy and the configured headers.
-	 *
-	 * @throws {Error} On an HTTP error or a file larger than MCP_TOOL_VIDEO_MAX_BYTES
-	 */
+	/** Download any file that a tool result links on its server, to keep it for the user to save. */
+	static async fetchToolFile(
+		config: MCPServerConfig,
+		url: string,
+		signal?: AbortSignal
+	): Promise<DatabaseMessageExtraBinaryFile> {
+		const file = await this.downloadToolFile(config, url, MCP_TOOL_FILE_MAX_BYTES, signal);
+		const byName = getMcpToolFileMimeType(file.target);
+
+		return {
+			base64Data: file.base64Data,
+			// a generic Content-Type says less than the file's own extension
+			mimeType:
+				file.contentType && file.contentType !== MCP_TOOL_FILE_DEFAULT_MIME
+					? file.contentType
+					: byName,
+			name: file.name,
+			size: file.size,
+			type: AttachmentType.FILE
+		};
+	}
+
+	/** Download a video file that a tool result links on its server. */
 	static async fetchToolVideo(
 		config: MCPServerConfig,
 		url: string,
 		signal?: AbortSignal
 	): Promise<DatabaseMessageExtraVideoFile> {
-		const target = new URL(url);
-		const useProxy = config.useProxy ?? false;
-		const headers = useProxy
-			? { ...getAuthHeaders(), ...buildProxiedHeaders(config.headers ?? {}) }
-			: (config.headers ?? {});
-		const response = await fetch(useProxy ? buildProxiedUrl(target.href) : target, {
-			credentials: config.credentials,
-			headers,
-			signal
-		});
-
-		if (!response.ok || !response.body) {
-			throw new Error(`HTTP ${response.status} for ${target.href}`);
-		}
-
-		const reader = response.body.getReader();
-		const chunks: Uint8Array<ArrayBuffer>[] = [];
-
-		let size = 0;
-
-		for (;;) {
-			const { done, value } = await reader.read();
-
-			if (done) break;
-
-			size += value.byteLength;
-
-			if (size > MCP_TOOL_VIDEO_MAX_BYTES) {
-				await reader.cancel();
-
-				throw new Error(`${target.href} is larger than ${MCP_TOOL_VIDEO_MAX_BYTES} bytes`);
-			}
-
-			chunks.push(value);
-		}
-
-		const contentType = (response.headers.get(HEADERS.CONTENT_TYPE) ?? '')
-			.split(';')[0]
-			.trim()
-			.toLowerCase();
+		const file = await this.downloadToolFile(config, url, MCP_TOOL_VIDEO_MAX_BYTES, signal);
 
 		return {
-			base64Data: await readBlobAsBase64(new Blob(chunks)),
-			mimeType: contentType.startsWith(MimeTypePrefix.VIDEO)
-				? contentType
-				: (getMcpToolVideoMimeType(target) ?? MimeTypeVideo.WEBM),
-			name: target.pathname.split(PATH_SEPARATOR).pop() || target.host,
-			size,
+			base64Data: file.base64Data,
+			mimeType: file.contentType.startsWith(MimeTypePrefix.VIDEO)
+				? file.contentType
+				: (getMcpToolVideoMimeType(file.target) ?? MimeTypeVideo.WEBM),
+			name: file.name,
+			size: file.size,
 			type: AttachmentType.VIDEO
 		};
 	}
@@ -1182,6 +1166,77 @@ export class MCPService {
 			message,
 			phase,
 			timestamp: new Date()
+		};
+	}
+
+	/**
+	 * Download a file that a tool result links on its server. It goes the same
+	 * route as the MCP requests: the CORS proxy and the configured headers.
+	 *
+	 * @throws {Error} On an HTTP error or a file larger than maxBytes
+	 */
+	private static async downloadToolFile(
+		config: MCPServerConfig,
+		url: string,
+		maxBytes: number,
+		signal?: AbortSignal
+	): Promise<{ base64Data: string; contentType: string; name: string; size: number; target: URL }> {
+		const target = new URL(url);
+		const useProxy = config.useProxy ?? false;
+		const headers = useProxy
+			? { ...getAuthHeaders(), ...buildProxiedHeaders(config.headers ?? {}) }
+			: (config.headers ?? {});
+		const response = await fetch(useProxy ? buildProxiedUrl(target.href) : target, {
+			credentials: config.credentials,
+			headers,
+			signal
+		});
+
+		if (!response.ok || !response.body) {
+			throw new Error(`HTTP ${response.status} for ${target.href}`);
+		}
+
+		const reader = response.body.getReader();
+		const chunks: Uint8Array<ArrayBuffer>[] = [];
+
+		let size = 0;
+
+		for (;;) {
+			const { done, value } = await reader.read();
+
+			if (done) break;
+
+			size += value.byteLength;
+
+			if (size > maxBytes) {
+				await reader.cancel();
+
+				throw new Error(`${target.href} is larger than ${maxBytes} bytes`);
+			}
+
+			chunks.push(value);
+		}
+
+		const contentType = (response.headers.get(HEADERS.CONTENT_TYPE) ?? '')
+			.split(';')[0]
+			.trim()
+			.toLowerCase();
+		const lastSegment = target.pathname.split(PATH_SEPARATOR).pop() ?? '';
+
+		let name = lastSegment;
+
+		try {
+			name = decodeURIComponent(lastSegment);
+		} catch {
+			// keep the raw segment
+		}
+
+		return {
+			base64Data: await readBlobAsBase64(new Blob(chunks)),
+			contentType,
+			name: name || target.host,
+			size,
+			target
 		};
 	}
 

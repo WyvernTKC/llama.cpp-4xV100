@@ -204,6 +204,8 @@ export {
 	getMcpServerLabel,
 	parseMcpToolCallProgress,
 	getMcpToolVideoMimeType,
+	getMcpToolFileMimeType,
+	findMcpToolResultFileUrls,
 	findMcpToolResultVideoUrls
 } from './mcp';
 

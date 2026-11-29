@@ -55,6 +55,15 @@ export interface DatabaseMessageExtraVideoFile {
 	mimeType: string;
 }
 
+/** A file a tool produced (docx, xlsx, pdf, ...): kept for download, never sent to the model */
+export interface DatabaseMessageExtraBinaryFile {
+	type: AttachmentType.FILE;
+	name: string;
+	size?: number;
+	base64Data: string;
+	mimeType: string;
+}
+
 export interface DatabaseMessageExtraImageFile {
 	type: AttachmentType.IMAGE;
 	name: string;
@@ -119,6 +128,7 @@ export type DatabaseMessageExtra =
 	| DatabaseMessageExtraTextFile
 	| DatabaseMessageExtraAudioFile
 	| DatabaseMessageExtraVideoFile
+	| DatabaseMessageExtraBinaryFile
 	| DatabaseMessageExtraPdfFile
 	| DatabaseMessageExtraMcpPrompt
 	| DatabaseMessageExtraMcpResource

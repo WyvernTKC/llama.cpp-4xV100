@@ -29,6 +29,7 @@ import type {
 	DatabaseMessageExtraMcpResource,
 	DatabaseMessageExtraVideoFile
 } from '#lib/types/database.js';
+import type { DatabaseMessageExtraBinaryFile } from '#lib/types/database.js';
 import type {
 	GetPromptResult,
 	HealthCheckParams,
@@ -51,6 +52,7 @@ import type { SettingsConfigType } from '#lib/types/settings.js';
 import {
 	buildProxiedIconUrl,
 	detectMcpTransportFromUrl,
+	findMcpToolResultFileUrls,
 	findMcpToolResultVideoUrls,
 	getMcpIconUrl,
 	getMcpServerFaviconFallback,
@@ -488,6 +490,35 @@ class MCPStore implements McpHealthHost {
 			mcpResourceStore.setServerError(serverName, message);
 			console.error(`[MCPStore][${serverName}] Failed to fetch resources:`, error);
 		}
+	}
+
+	/**
+	 * Download the files a tool result links under /files/ on the tool's own server,
+	 * so the chat keeps them as downloads. A failed download drops only that file.
+	 */
+	async fetchToolResultFiles(
+		toolName: string,
+		result: string,
+		signal?: AbortSignal
+	): Promise<DatabaseMessageExtraBinaryFile[]> {
+		const serverName = this.toolsIndex.get(toolName);
+		const config = serverName ? this.serverConfigs.get(serverName) : undefined;
+
+		if (!config) return [];
+
+		const files: DatabaseMessageExtraBinaryFile[] = [];
+
+		for (const url of findMcpToolResultFileUrls(result, config.url)) {
+			try {
+				files.push(await MCPService.fetchToolFile(config, url, signal));
+			} catch (error) {
+				if (isAbortError(error)) throw error;
+
+				console.warn(`[MCPStore] Failed to download file ${url}:`, error);
+			}
+		}
+
+		return files;
 	}
 
 	/**
