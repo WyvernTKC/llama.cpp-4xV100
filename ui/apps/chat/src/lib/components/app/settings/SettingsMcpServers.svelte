@@ -42,12 +42,14 @@
 	// (not every other already-loaded card) until its health check resolves.
 	// Disabled servers never receive a startup health check, so IDLE only
 	// counts as pending when the server is enabled; otherwise the real card
-	// renders and keeps the enable toggle reachable.
+	// renders and keeps the enable toggle reachable. While Enable MCP is off nothing
+	// connects, so an IDLE server is not pending either.
 	function isServerPending(serverId: string, enabled: boolean): boolean {
 		const status = mcpStore.getHealthCheckState(serverId).status;
 
 		return (
-			status === HealthCheckStatus.CONNECTING || (status === HealthCheckStatus.IDLE && enabled)
+			status === HealthCheckStatus.CONNECTING ||
+			(status === HealthCheckStatus.IDLE && enabled && mcpStore.isFeatureEnabled)
 		);
 	}
 </script>

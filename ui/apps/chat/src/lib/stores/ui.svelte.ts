@@ -117,7 +117,7 @@ class UiStore {
 		return Boolean(settingsStore.getConfig(SETTINGS_KEYS.ENABLE_DISCOVER_MODELS));
 	}
 
-	/** Whether MCP is on. Off by default; while off, no MCP server is connected. */
+	/** Whether MCP is on. On by default; while off, no MCP server is connected. */
 	get isMcpEnabled(): boolean {
 		return Boolean(settingsStore.getConfig(SETTINGS_KEYS.ENABLE_MCP));
 	}

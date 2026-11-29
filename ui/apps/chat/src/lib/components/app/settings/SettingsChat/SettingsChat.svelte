@@ -25,7 +25,7 @@
 	import type { SettingsSection, SettingsSectionTitle } from '#lib/types/index.ts';
 	import { isSettingShownOn } from '#lib/utils/index.ts';
 	import { setMode } from 'mode-watcher';
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
 	interface Props {
 		initialSection?: string;
@@ -113,6 +113,18 @@
 				.then(() => modelsStore.props.fetchModalitiesForLoadedModels())
 				.then(() => modelsStore.ensureFirstModelSelected());
 		}
+	});
+
+	// The MCP servers dialog writes the server list straight to the store while this form is
+	// open: follow it, or Save would write the stale list back over the added server.
+	$effect(() => {
+		const servers = settingsStore.config[SETTINGS_KEYS.MCP_SERVERS];
+
+		untrack(() => {
+			if (localConfig[SETTINGS_KEYS.MCP_SERVERS] !== servers) {
+				localConfig[SETTINGS_KEYS.MCP_SERVERS] = servers;
+			}
+		});
 	});
 
 	function handleThemeChange(newTheme: string) {
