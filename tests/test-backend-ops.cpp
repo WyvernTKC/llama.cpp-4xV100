@@ -13510,6 +13510,56 @@ struct test_flash_attn_ext_window : public test_flash_attn_ext {
     }
 };
 
+// a prefill chunk at the end of a causal cache, as a model's graph gives it: Q/K/V in the cache layout, query j sees the
+//     cells up to kv - nb + j (0 in the mask, -inf after) and with a window only the last window of them, optionally with
+//     the graph's KV ranges of the mask rows
+struct test_flash_attn_ext_causal : public test_flash_attn_ext {
+    const bool    ranges;
+    const int64_t window;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",causal=1" + (window ? ",window=" + std::to_string(window) : "") +
+            (ranges ? ",ranges=1" : "");
+    }
+
+    test_flash_attn_ext_causal(int64_t hs, int64_t nh, std::array<int64_t, 2> nr23, int64_t kv, int64_t nb, bool ranges, int64_t window = 0)
+        : test_flash_attn_ext(hs, hs, nh, nr23, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}),
+          ranges(ranges), window(window) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext::build_graph(ctx);
+        if (ranges) {
+            ggml_tensor * r = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 3, nb, 1, nr23[1]);
+            ggml_set_name(r, "r");
+            ggml_flash_attn_ext_set_kv_ranges(out, r, (int32_t) window);
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> data(ggml_nelements(m));
+        const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
+        std::vector<int32_t> r_data(3*m->ne[1]*m->ne[3]);
+        for (int64_t row = 0; row < m->ne[1]*m->ne[3]; ++row) {
+            const int64_t last = kv - nb + row % m->ne[1];
+            for (int64_t k = 0; k < m->ne[0]; ++k) {
+                data[row*m->ne[0] + k] = k <= last && (window == 0 || k > last - window) ? zero : ninf;
+            }
+            r_data[3*row + 0] = (int32_t) std::min<int64_t>(kv, GGML_PAD(last + 1, GGML_KQ_RANGE_CHUNK));
+            r_data[3*row + 1] = 0;
+            r_data[3*row + 2] = window ? (int32_t) (std::max<int64_t>(0, last - window + 1)/GGML_KQ_RANGE_CHUNK*GGML_KQ_RANGE_CHUNK) : 0;
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+        if (ranges) {
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "r"), r_data.data(), 0, r_data.size()*sizeof(int32_t));
+        }
+    }
+};
+
 // mask with 2 heads and 2 batches, broadcast over the Q heads and batches
 struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
     using test_flash_attn_ext::test_flash_attn_ext;
@@ -19024,6 +19074,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext_window(256, 256, 4, { 2, 1}, 8192, 64, 1024, 6000));
     test_cases.emplace_back(new test_flash_attn_ext_window(256, 256, 4, { 2, 1}, 8192, 64, 1024, 6000, GGML_TYPE_F16, true, 1024));
+    // Volta prefill kernel (fattn-volta-prefill.cuh): head size 256, GQA groups 2-16, at least one block of 128 rows per
+    //     SM (80 on a V100). Random masks with 0 and -inf blocks (unmasked, skipped and masked tiles), padded rows, two
+    //     sequences, Q/K/V in the cache layout, large logits, a ring window with and without the KV ranges
+    for (int64_t kv : {1024, 2048}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, { 6, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, { 4, 1}, 1024, 650, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 1024, 700, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 8, { 2, 1}, 1024, 700, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {16, 1}, 1024, 700, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 6, 2}, 1024, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, { 6, 1}, 1024, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256, 4, { 6, 1}, 1024, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    for (bool ranges : { false, true }) {
+        for (int64_t offset : { 0, 7001 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_window(256, 256, 4, { 6, 1}, 8192, 512, 1024, offset, GGML_TYPE_F16, ranges, ranges ? 1024 : 0));
+        }
+    }
+    for (bool ranges : { false, true }) {
+        test_cases.emplace_back(new test_flash_attn_ext_causal(256, 4, { 6, 1}, 2048, 512, ranges));
+        test_cases.emplace_back(new test_flash_attn_ext_causal(256, 1, { 6, 1}, 4096, 2048, ranges));
+        test_cases.emplace_back(new test_flash_attn_ext_causal(256, 4, { 2, 1}, 4096, 2048, ranges, 1024));
+    }
     // a window narrower than one chunk and a bound that undercounts it: the split shrinks, the kernels still walk all
     test_cases.emplace_back(new test_flash_attn_ext_window(256, 256, 4, { 2, 1}, 16384, 1, 100, 9000, GGML_TYPE_F16, true, 100));
     test_cases.emplace_back(new test_flash_attn_ext_window(256, 256, 4, { 2, 1}, 16384, 1, 4000, 14000, GGML_TYPE_F16, true, 64));
@@ -19819,6 +19892,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // Volta prefill FA (fattn-volta-prefill.cuh vs the MMA kernel): a causal chunk at depth with the graph's KV ranges,
+    //     per device under -sm tensor of Qwen3.8-27B (6 q heads on 1 kv head), Ornith/Sage-A1.5 (4 on 1), Ornith-122B
+    //     (8 on 1), and Qwen3.8-27B on one device (24 on 4)
+    for (int64_t nb : { 512, 1024, 2048, 4096 }) {
+        for (int64_t kv : { 4096, 16384, 65536 }) {
+            if (kv >= nb) {
+                test_cases.emplace_back(new test_flash_attn_ext_causal(256, 1, { 6, 1}, kv, nb, true));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_causal(256, 1, { 6, 1}, 131072, 4096, true));
+    for (int64_t kv : { 4096, 65536 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_causal(256, 1, { 4, 1}, kv, 4096, true));
+        test_cases.emplace_back(new test_flash_attn_ext_causal(256, 1, { 8, 1}, kv, 4096, true));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_causal(256, 4, { 6, 1}, 65536, 2048, true));
+    // the sliding-window layers per device of gemma-4-31B (8 q heads on 4 kv heads, ubatch 2048) and Goetia-26B-A4B
+    //     (4 on 2, ubatch 16384): window 1024 at the end of the window cache
+    test_cases.emplace_back(new test_flash_attn_ext_causal(256, 4, { 2, 1}, 4096, 2048, true, 1024));
+    test_cases.emplace_back(new test_flash_attn_ext_causal(256, 2, { 2, 1}, 17408, 16384, true, 1024));
     // MiniMax-M3 MSA decode attention: 16 q heads on one kv group, one token, the 2048 picked cells gathered contiguous
     //   (-sm tensor: one group per device; one device: four)
     for (int64_t nh : {1, 4}) {
