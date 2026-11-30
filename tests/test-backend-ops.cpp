@@ -19074,9 +19074,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext_window(256, 256, 4, { 2, 1}, 8192, 64, 1024, 6000));
     test_cases.emplace_back(new test_flash_attn_ext_window(256, 256, 4, { 2, 1}, 8192, 64, 1024, 6000, GGML_TYPE_F16, true, 1024));
-    // Volta prefill kernel (fattn-volta-prefill.cuh): head size 256, GQA groups 2-16, at least one block of 128 rows per
-    //     SM (80 on a V100). Random masks with 0 and -inf blocks (unmasked, skipped and masked tiles), padded rows, two
-    //     sequences, Q/K/V in the cache layout, large logits, a ring window with and without the KV ranges
+    // Volta prefill kernel (fattn-volta-prefill.cuh): head sizes 128 and 256, GQA groups 2-16, at least one block of 128
+    //     rows per SM (80 on a V100). Random masks with 0 and -inf blocks (unmasked, skipped and masked tiles), padded
+    //     rows, two sequences, Q/K/V in the cache layout, large logits, a ring window with and without the KV ranges
     for (int64_t kv : {1024, 2048}) {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, { 6, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     }
@@ -19096,7 +19096,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_causal(256, 4, { 6, 1}, 2048, 512, ranges));
         test_cases.emplace_back(new test_flash_attn_ext_causal(256, 1, { 6, 1}, 4096, 2048, ranges));
         test_cases.emplace_back(new test_flash_attn_ext_causal(256, 4, { 2, 1}, 4096, 2048, ranges, 1024));
+        test_cases.emplace_back(new test_flash_attn_ext_causal(128, 1, { 8, 1}, 4096, 2048, ranges));
+        test_cases.emplace_back(new test_flash_attn_ext_causal(128, 1, { 8, 1}, 4096, 2048, ranges, 2048));
     }
+    // head size 128 at each group size
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, { 8, 1}, 1024, 700, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, { 6, 1}, 1024, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, { 4, 1}, 1024, 650, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, { 2, 1}, 1024, 700, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {16, 1}, 1024, 700, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, { 8, 2}, 1024, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128, 2, { 8, 1}, 1024, 700, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     // a window narrower than one chunk and a bound that undercounts it: the split shrinks, the kernels still walk all
     test_cases.emplace_back(new test_flash_attn_ext_window(256, 256, 4, { 2, 1}, 16384, 1, 100, 9000, GGML_TYPE_F16, true, 100));
     test_cases.emplace_back(new test_flash_attn_ext_window(256, 256, 4, { 2, 1}, 16384, 1, 4000, 14000, GGML_TYPE_F16, true, 64));
@@ -19912,6 +19922,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     //     (4 on 2, ubatch 16384): window 1024 at the end of the window cache
     test_cases.emplace_back(new test_flash_attn_ext_causal(256, 4, { 2, 1}, 4096, 2048, true, 1024));
     test_cases.emplace_back(new test_flash_attn_ext_causal(256, 2, { 2, 1}, 17408, 16384, true, 1024));
+    // Muse-Glimmer-30B per device (head size 128, 8 q heads on 1 kv head, ubatch 8192): global layers at depth and the
+    //     sliding-window layers (window 2048 at the end of the window cache)
+    for (int64_t kv : { 8192, 32768, 65536 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_causal(128, 1, { 8, 1}, kv, 8192, true));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_causal(128, 1, { 8, 1}, 10240, 8192, true, 2048));
     // MiniMax-M3 MSA decode attention: 16 q heads on one kv group, one token, the 2048 picked cells gathered contiguous
     //   (-sm tensor: one group per device; one device: four)
     for (int64_t nh : {1, 4}) {

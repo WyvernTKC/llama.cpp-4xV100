@@ -3,8 +3,8 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 
-// Flash attention prefill on Volta tensor cores (mma.m8n8k4) for FLASH_ATTN_EXT at head size 256 with grouped-query
-// attention: F32 Q, F16 K/V, an F16 mask broadcast over the heads, F32 dst, no sinks/softcap/ALiBi.
+// Flash attention prefill on Volta tensor cores (mma.m8n8k4) for FLASH_ATTN_EXT at head sizes 128 and 256 with
+// grouped-query attention: F32 Q, F16 K/V, an F16 mask broadcast over the heads, F32 dst, no sinks/softcap/ALiBi.
 //
 // Adapted from https://github.com/drcain1/ninfer-volta (Apache License 2.0),
 // src/ops/softmax_attention/dense/causal_cache/volta/prefill.cuh (volta_prefill::prefill_kernel). Its NOTICE
@@ -14,14 +14,14 @@
 // full-width Volta prefill MMA fragment math adapted from ninfer-all (Apache License 2.0).
 // Changed here to take ggml's operands: F32 Q at any strides (no Hadamard rotation), F16 K/V straight from the cache,
 // the mask tensor and the KV ranges of ggml_flash_attn_ext_set_kv_ranges instead of token positions, any GQA group
-// size, F32 output.
+// size, F32 output, head size 128 as well as 256.
 //
 // A block owns 128 rows of one K/V head, row = token*G + (q head within the group): 128/G tokens of all G q heads that
 // share the K/V head, so each K/V tile is read once for the whole group. Eight warps own 16 rows each: KQ in 2x2
-// m8n8k4 tiles of 8 rows x 32 keys, VKQ for 16 rows x 256 dims in 128 f32 registers. Q stays in 64 KiB of shared
-// memory and 64 keys of K, then of V, share one 32 KiB tile, so one block runs per SM. Q/K/V use XOR swizzles for
-// conflict-free 16-byte shared loads, P goes from the KQ accumulators into the A fragments of VKQ by warp shuffles,
-// and the next K/V tile is prefetched through registers (Volta has no cp.async).
+// m8n8k4 tiles of 8 rows x 32 keys, VKQ for 16 rows x D dims in D/2 f32 registers. Q stays in shared memory (64 KiB
+// at D 256) and 64 keys of K, then of V, share one tile (32 KiB at D 256), so one block runs per SM at D 256. Q/K/V
+// use XOR swizzles for conflict-free 16-byte shared loads, P goes from the KQ accumulators into the A fragments of VKQ
+// by warp shuffles, and the next K/V tile is prefetched through registers (Volta has no cp.async).
 //
 // Masking: per tile each warp reads its tokens' mask over the 64 keys (one 16-byte load per lane per 4 tokens) and
 // votes: all 0 -> the unmasked path, all -inf -> the warp skips the tile, else the mask is added to each score. Tiles
@@ -29,13 +29,15 @@
 
 namespace fattn_volta_prefill {
 
-constexpr int D       = 256;
 constexpr int WARPS   = 8;
 constexpr int ROWS    = WARPS * 16; // rows of a block
 constexpr int BC      = 64;         // keys of a K/V tile
 constexpr int THREADS = WARPS * 32;
-constexpr int SMEM    = (ROWS * D + BC * D) * 2;
-static_assert(SMEM == 96 * 1024, "Q tile + one K/V tile in the 96 KiB of a Volta block");
+// shared memory of a block at head size D: the Q rows + one K/V tile
+template <int D> constexpr int smem_bytes = (ROWS * D + BC * D) * 2;
+static_assert(smem_bytes<256> == 96 * 1024, "Q tile + one K/V tile in the 96 KiB of a Volta block");
+// At D 128 (203 registers, 48 KiB) one block per SM is still the fastest: compiled for two blocks per SM (128
+//     registers) it spills ~350 bytes and is ~30% slower than one.
 
 struct params {
     const char * q;
@@ -103,10 +105,13 @@ static __device__ __forceinline__ void hmma(float (&c)[8], unsigned a0, unsigned
 #endif // VOLTA_MMA_AVAILABLE
 }
 
-// G = q heads per K/V head
-template <int G>
+// D = head size of Q/K/V, G = q heads per K/V head
+template <int D, int G>
 static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefill(const params p) {
 #ifdef VOLTA_MMA_AVAILABLE
+    static_assert(D == 128 || D == 256, "head size");
+    constexpr int NI    = D / 64; // 16-byte loads per thread per K/V row, b steps of the KQ loop, V segments of 128 B
+    constexpr int NT    = D / 32; // VKQ n-tiles of 32 dims
     constexpr float LOG2E = 1.4426950408889634f;
     // the tokens the 16 rows of a warp (starting at a multiple of 16) can span, and the rounds of 16-byte mask loads
     //     (4 tokens each) covering them
@@ -117,7 +122,7 @@ static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefil
     extern __shared__ __align__(16) unsigned char smem_volta_prefill[];
     half * qs_h            = reinterpret_cast<half *>(smem_volta_prefill);
     const uint32_t qs_base = smem_u32(smem_volta_prefill);
-    const uint32_t ks_base = qs_base + ROWS * D * 2; // +64 KiB, 32 KiB shared by K and V
+    const uint32_t ks_base = qs_base + ROWS * D * 2; // after the Q rows, one tile shared by K and V
 
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -142,7 +147,7 @@ static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefil
         const bool live = row < rows;
         const float * qr = reinterpret_cast<const float *>(Q + int64_t(row / G) * p.q_nb1 + int64_t(kvh * G + row % G) * p.q_nb2);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
+        for (int j = 0; j < D / 32; ++j) {
             const float x  = live ? qr[lane + 32 * j] * p.scale : 0.0f;
             const int col8 = (lane >> 3) + 4 * j;
             qs_h[r * D + swiz_k8(r & 7, col8) * 8 + (lane & 7)] = __float2half_rn(x);
@@ -187,37 +192,37 @@ static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefil
     float m_b[2] = {-INFINITY, -INFINITY};
     float l_a[2] = {0.f, 0.f};
     float l_b[2] = {0.f, 0.f};
-    float acc[2][8][8];
+    float acc[2][NT][8];
 #pragma unroll
     for (int m = 0; m < 2; ++m)
 #pragma unroll
-        for (int n = 0; n < 8; ++n)
+        for (int n = 0; n < NT; ++n)
 #pragma unroll
             for (int i = 0; i < 8; ++i) acc[m][n][i] = 0.f;
 
     const int load_r = tid >> 3;
     const int load_c = tid & 7;
 
-    // rows it*32 + load_r of the tile at k0: 32 threads x 16 bytes per row
-    const auto load_half = [&](const char * base, const int64_t nb1, int k0, int it, uint4 (&dst)[4]) {
+    // rows it*32 + load_r of the tile at k0: 8 threads x NI x 16 bytes per row
+    const auto load_half = [&](const char * base, const int64_t nb1, int k0, int it, uint4 (&dst)[NI]) {
         const uint4 * ptr = reinterpret_cast<const uint4 *>(base + int64_t(k0 + it * 32 + load_r) * nb1);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) dst[i] = __ldg(ptr + i * 8 + load_c);
+        for (int i = 0; i < NI; ++i) dst[i] = __ldg(ptr + i * 8 + load_c);
     };
-    const auto store_k_half = [&](int it, const uint4 (&src)[4]) {
+    const auto store_k_half = [&](int it, const uint4 (&src)[NI]) {
         const int r            = it * 32 + load_r;
         const uint32_t row_adr = ks_base + r * D * 2;
         const uint32_t sw      = static_cast<uint32_t>((r & 3) | ((r >> 1) & 4)) * 16u;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) sts128(row_adr + ((static_cast<uint32_t>(i * 8 + load_c) * 16u) ^ sw), src[i]);
+        for (int i = 0; i < NI; ++i) sts128(row_adr + ((static_cast<uint32_t>(i * 8 + load_c) * 16u) ^ sw), src[i]);
     };
-    const auto store_v_half = [&](int it, const uint4 (&src)[4]) {
+    const auto store_v_half = [&](int it, const uint4 (&src)[NI]) {
         const int r            = it * 32 + load_r;
         const uint32_t row_adr = ks_base + r * D * 2;
         const uint32_t sw_u4   = (r & 2) ? 64u : 0u;
         const bool odd_r       = (r & 1) != 0;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < NI; ++i) {
             const uint32_t c0 = static_cast<uint32_t>(i * 8 + load_c) * 16u;
             const uint4 v     = src[i];
             const uint4 vs    = odd_r ? make_uint4(v.z, v.w, v.x, v.y) : v;
@@ -225,7 +230,7 @@ static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefil
         }
     };
 
-    uint4 buf0[4], buf1[4];
+    uint4 buf0[NI], buf1[NI];
     int k0 = skip_hole(0);
     if (k0 < kv_end) {
         load_half(K, p.k_nb1, k0, 0, buf0);
@@ -265,7 +270,7 @@ static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefil
 #pragma unroll
                     for (int i = 0; i < 8; ++i) s[m][pi][i] = 0.f;
 
-            // S = Q K^T: constant-stride addressing over sub=0..7, b=0..3 (+0/+128/+256/+384).
+            // S = Q K^T: constant-stride addressing over sub=0..7, b=0..NI-1 (+0/+128/+256/+384).
 #pragma unroll 2
             for (int sub = 0; sub < 8; ++sub) {
                 const uint32_t q_off = (static_cast<uint32_t>(sub) * 16u) ^ q_swiz_xor;
@@ -275,7 +280,7 @@ static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefil
                 const uint32_t ka0   = k0_base + k_off;
                 const uint32_t ka1   = k0_base + 32 * D * 2 + k_off;
 #pragma unroll
-                for (int b = 0; b < 4; ++b) {
+                for (int b = 0; b < NI; ++b) {
                     const uint32_t d = static_cast<uint32_t>(b) * 128u;
                     const uint4 q0   = lds128(qa0 + d);
                     const uint4 q1   = lds128(qa1 + d);
@@ -344,7 +349,7 @@ static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefil
                     m_a[m] = nm_a;
                     m_b[m] = nm_b;
 #pragma unroll
-                    for (int n = 0; n < 8; ++n)
+                    for (int n = 0; n < NT; ++n)
 #pragma unroll
                         for (int i = 0; i < 8; ++i) acc[m][n][i] *= (i & 2) ? alpha_b : alpha_a;
                 }
@@ -410,7 +415,7 @@ static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefil
                     m_a[m] = nm_a;
                     m_b[m] = nm_b;
 #pragma unroll
-                    for (int n = 0; n < 8; ++n)
+                    for (int n = 0; n < NT; ++n)
 #pragma unroll
                         for (int i = 0; i < 8; ++i) acc[m][n][i] *= (i & 2) ? alpha_b : alpha_a;
                 }
@@ -455,30 +460,23 @@ static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefil
                     const uint32_t ve      = v_base_ev + row_off;
                     const uint32_t vo      = v_base_od + row_off;
 
+                    // n-tiles 2j (even) and 2j+1 (odd) in the 128-byte segment j of the V rows, the next pair loaded
+                    //     while the current one multiplies
                     uint2 va = lds64(ve + 0);
                     uint2 vb = lds64(vo + 0);
-                    hmma<true>(acc[0][0], p0x, p0y, va.x, va.y);
-                    hmma<true>(acc[1][0], p1x, p1y, va.x, va.y);
-                    va = lds64(ve + 128);
-                    hmma<true>(acc[0][1], p0x, p0y, vb.x, vb.y);
-                    hmma<true>(acc[1][1], p1x, p1y, vb.x, vb.y);
-                    vb = lds64(vo + 128);
-                    hmma<true>(acc[0][2], p0x, p0y, va.x, va.y);
-                    hmma<true>(acc[1][2], p1x, p1y, va.x, va.y);
-                    va = lds64(ve + 256);
-                    hmma<true>(acc[0][3], p0x, p0y, vb.x, vb.y);
-                    hmma<true>(acc[1][3], p1x, p1y, vb.x, vb.y);
-                    vb = lds64(vo + 256);
-                    hmma<true>(acc[0][4], p0x, p0y, va.x, va.y);
-                    hmma<true>(acc[1][4], p1x, p1y, va.x, va.y);
-                    va = lds64(ve + 384);
-                    hmma<true>(acc[0][5], p0x, p0y, vb.x, vb.y);
-                    hmma<true>(acc[1][5], p1x, p1y, vb.x, vb.y);
-                    vb = lds64(vo + 384);
-                    hmma<true>(acc[0][6], p0x, p0y, va.x, va.y);
-                    hmma<true>(acc[1][6], p1x, p1y, va.x, va.y);
-                    hmma<true>(acc[0][7], p0x, p0y, vb.x, vb.y);
-                    hmma<true>(acc[1][7], p1x, p1y, vb.x, vb.y);
+#pragma unroll
+                    for (int j = 0; j < NI; ++j) {
+                        hmma<true>(acc[0][2 * j], p0x, p0y, va.x, va.y);
+                        hmma<true>(acc[1][2 * j], p1x, p1y, va.x, va.y);
+                        if (j + 1 < NI) {
+                            va = lds64(ve + (j + 1) * 128);
+                        }
+                        hmma<true>(acc[0][2 * j + 1], p0x, p0y, vb.x, vb.y);
+                        hmma<true>(acc[1][2 * j + 1], p1x, p1y, vb.x, vb.y);
+                        if (j + 1 < NI) {
+                            vb = lds64(vo + (j + 1) * 128);
+                        }
+                    }
                 }
             }
         }
@@ -493,7 +491,7 @@ static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefil
         const int ra      = base_row + m * 8;
         const int rb      = ra + 2;
 #pragma unroll
-        for (int n = 0; n < 8; ++n)
+        for (int n = 0; n < NT; ++n)
 #pragma unroll
             for (int i = 0; i < 8; i += 2) {
                 const int row = (i & 2) ? rb : ra;
@@ -512,25 +510,41 @@ static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefil
 #endif // VOLTA_MMA_AVAILABLE
 }
 
-template <int G>
+template <int D, int G>
 static void launch(const params & p, int n_head_kv, int n_seq, cudaStream_t stream) {
     const int id = ggml_cuda_get_device();
     static bool smem_raised[GGML_CUDA_MAX_DEVICES] = {false};
     if (!smem_raised[id]) {
-        CUDA_CHECK(cudaFuncSetAttribute(flash_attn_ext_volta_prefill<G>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+        CUDA_CHECK(cudaFuncSetAttribute(flash_attn_ext_volta_prefill<D, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<D>));
         smem_raised[id] = true;
     }
     const dim3 grid((p.n_q * G + ROWS - 1) / ROWS, n_head_kv, n_seq);
-    flash_attn_ext_volta_prefill<G><<<grid, THREADS, SMEM, stream>>>(p);
+    flash_attn_ext_volta_prefill<D, G><<<grid, THREADS, smem_bytes<D>, stream>>>(p);
+}
+
+template <int D>
+static void launch_group(const params & p, int G, int n_head_kv, int n_seq, cudaStream_t stream) {
+    switch (G) {
+        case  2: launch<D,  2>(p, n_head_kv, n_seq, stream); break;
+        case  4: launch<D,  4>(p, n_head_kv, n_seq, stream); break;
+        case  6: launch<D,  6>(p, n_head_kv, n_seq, stream); break;
+        case  8: launch<D,  8>(p, n_head_kv, n_seq, stream); break;
+        case 16: launch<D, 16>(p, n_head_kv, n_seq, stream); break;
+        default: GGML_ABORT("fatal error");
+    }
 }
 
 static bool group_supported(const int64_t g) {
     return g == 2 || g == 4 || g == 6 || g == 8 || g == 16;
 }
 
+static bool head_size_supported(const int64_t d) {
+    return d == 128 || d == 256;
+}
+
 } // namespace fattn_volta_prefill
 
-// FLASH_ATTN_EXT cases the kernel above takes: Volta, head size 256, F32 Q, F16 K/V, an F16 mask broadcast over the
+// FLASH_ATTN_EXT cases the kernel above takes: Volta, head size 128 or 256, F32 Q, F16 K/V, an F16 mask broadcast over the
 // heads (KV ranges allowed), no sinks/softcap/ALiBi/kv_rows/chunk lists/relative positions/LSE/sparse n_kv_max, a GQA
 // group of 2/4/6/8/16, the KV length a multiple of FATTN_KQ_STRIDE, 16-byte aligned rows, and at least one block per
 // SM (fewer rows x many keys are faster in the stream-k kernels). GGML_CUDA_FATTN_VOLTA_PREFILL=0 turns it off.
@@ -562,7 +576,7 @@ static bool ggml_cuda_fattn_volta_prefill_applies(const int cc, const int nsm, c
     if (Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16) {
         return false;
     }
-    if (Q->ne[0] != fattn_volta_prefill::D || K->ne[0] != fattn_volta_prefill::D || V->ne[0] != fattn_volta_prefill::D) {
+    if (!fattn_volta_prefill::head_size_supported(Q->ne[0]) || K->ne[0] != Q->ne[0] || V->ne[0] != Q->ne[0]) {
         return false;
     }
     if (K->ne[2] == 0 || Q->ne[2] % K->ne[2] != 0 || K->ne[2] != V->ne[2] || K->ne[1] != V->ne[1] ||
@@ -623,12 +637,10 @@ static void ggml_cuda_flash_attn_ext_volta_prefill(ggml_backend_cuda_context & c
     const int n_head_kv = K->ne[2];
     const int n_seq     = Q->ne[3];
     cudaStream_t stream = ctx.stream();
-    switch (Q->ne[2] / K->ne[2]) {
-        case  2: fattn_volta_prefill::launch< 2>(p, n_head_kv, n_seq, stream); break;
-        case  4: fattn_volta_prefill::launch< 4>(p, n_head_kv, n_seq, stream); break;
-        case  6: fattn_volta_prefill::launch< 6>(p, n_head_kv, n_seq, stream); break;
-        case  8: fattn_volta_prefill::launch< 8>(p, n_head_kv, n_seq, stream); break;
-        case 16: fattn_volta_prefill::launch<16>(p, n_head_kv, n_seq, stream); break;
+    const int G         = Q->ne[2] / K->ne[2];
+    switch (Q->ne[0]) {
+        case 128: fattn_volta_prefill::launch_group<128>(p, G, n_head_kv, n_seq, stream); break;
+        case 256: fattn_volta_prefill::launch_group<256>(p, G, n_head_kv, n_seq, stream); break;
         default: GGML_ABORT("fatal error");
     }
     CUDA_CHECK(cudaGetLastError());
