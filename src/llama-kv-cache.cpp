@@ -1403,12 +1403,22 @@ uint32_t llama_kv_cache::get_n_kv_graph(uint32_t n_tokens, uint32_t n_kv) const 
 // A ubatch of a few tokens (a generation step, a draft, the tail of a prompt) pads 4x coarser: each time n_kv moves
 //   on, its graph is built and captured again, ~40-60 ms under -sm tensor, which outweighs reading the padding
 //   (2048 tokens: Ornith +2.4%, gemma-4-31B even). LLAMA_KV_PAD_SMALL sets it, 256 pads every ubatch alike.
+// LLAMA_KV_PAD_LARGE=<n> (a power of two, default 256) pads the larger ubatches: a prompt's ubatches move n_kv on by
+//   n_ubatch each, so at 256 every one builds and allocates its graph again; at 4x n_ubatch three in four reuse it.
 static uint32_t llama_kv_n_pad(uint32_t n_tokens) {
     static const uint32_t n_pad_small = [] {
         const char * env = getenv("LLAMA_KV_PAD_SMALL");
         return env != nullptr ? std::max(256u, (uint32_t) atoi(env)) : 1024u;
     }();
-    return n_tokens > 0 && n_tokens <= 8 ? n_pad_small : 256u;
+    static const uint32_t n_pad_large = [] {
+        const char * env = getenv("LLAMA_KV_PAD_LARGE");
+        uint32_t n = 256u;
+        while (env != nullptr && n < (uint32_t) std::max(0, atoi(env)) && n < (1u << 30)) {
+            n *= 2;
+        }
+        return n;
+    }();
+    return n_tokens > 0 && n_tokens <= 8 ? n_pad_small : n_pad_large;
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo, uint32_t n_tokens) const {
