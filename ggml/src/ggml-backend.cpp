@@ -3225,10 +3225,18 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     sched->reshape_bytes->clear();
 }
 
+// An allocation can find new tensors at the addresses of old ones: the meta backend checks the splits it cached for them
+//   against what they were derived from, once per allocation.
+struct ggml_backend_sched_split_cache_scope {
+    ggml_backend_sched_split_cache_scope()  { ggml_backend_meta_split_cache_begin(); }
+    ~ggml_backend_sched_split_cache_scope() { ggml_backend_meta_split_cache_end(); }
+};
+
 void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
     GGML_ASSERT(sizes);
+    ggml_backend_sched_split_cache_scope split_cache_scope;
 
     ggml_backend_sched_synchronize(sched);
 
@@ -3242,6 +3250,7 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
 bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
+    ggml_backend_sched_split_cache_scope split_cache_scope;
 
     ggml_backend_sched_synchronize(sched);
 
@@ -3261,6 +3270,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
     GGML_ASSERT(!sched->is_alloc);
+    ggml_backend_sched_split_cache_scope split_cache_scope;
 
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;

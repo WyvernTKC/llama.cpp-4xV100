@@ -149,6 +149,10 @@ extern "C" {
     // The shape of a tensor in a meta buffer changed in place after it was allocated (ggml_backend_sched_reshape):
     //   rewrite its per-device tensors where they are. false if its split changed, which a reshape cannot follow.
     GGML_API bool ggml_backend_meta_buffer_reshape_tensor(struct ggml_tensor * tensor);
+    // ggml_backend_sched allocates a graph between these: the meta backend's split caches check what they hold for its
+    //   tensors against the splits it was derived from, once per allocation (see ggml_backend_meta_ss_validity)
+    GGML_API void ggml_backend_meta_split_cache_begin(void);
+    GGML_API void ggml_backend_meta_split_cache_end(void);
     GGML_API bool ggml_backend_buffer_is_meta(ggml_backend_buffer_t buf);
     GGML_API bool ggml_backend_buft_is_meta  (ggml_backend_buffer_type_t buft);
 
