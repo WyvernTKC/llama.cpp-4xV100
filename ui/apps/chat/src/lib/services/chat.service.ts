@@ -63,6 +63,22 @@ export interface ApiMessageConversionOptions {
 	visionInput?: boolean;
 }
 
+/**
+ * The options of a chat request that change the prompt the chat template renders, not only how the
+ * reply is sampled. A pre-encode must send the ones the next turn sends, or it renders another prefix:
+ * Inkling writes the reasoning effort ahead of the first user message, so an effort the pre-encode
+ * leaves out re-prefills the whole chat, and on a single slot the turn after it re-prefills it again.
+ */
+export interface PromptShapingOptions {
+	/** The custom params, a JSON string or an object; the pre-encode takes only the prompt-shaping keys. */
+	custom?: unknown;
+	enableThinking?: boolean;
+	reasoningEffort?: string;
+}
+
+/** The custom params keys that change the rendered prompt. */
+const PROMPT_SHAPING_CUSTOM_KEYS = ['chat_template_kwargs', 'reasoning_effort'] as const;
+
 interface ResumableStreamState {
 	bytesReceived: number;
 	updatedAt: number;
@@ -900,18 +916,35 @@ export class ChatService {
 		return dropIncompleteToolCalls(converted);
 	}
 
+	/** The custom params as an object, empty when there are none or they do not parse. */
+	static parseCustomParams(custom: unknown): Record<string, unknown> {
+		if (!custom) return {};
+
+		try {
+			const parsed = typeof custom === 'string' ? JSON.parse(custom) : custom;
+
+			return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+		} catch (error) {
+			console.warn('Failed to parse custom parameters:', error);
+
+			return {};
+		}
+	}
+
 	/**
 	 * Fire-and-forget request to pre-encode the conversation in the server's KV cache.
 	 * Re-submits the full conversation with n_predict=0 so the server processes the prompt
 	 * without generating tokens, warming the cache for the next turn. The tools the next
-	 * turn offers render ahead of the messages, so they go along to warm that very prefix.
+	 * turn offers render ahead of the messages, so they go along to warm that very prefix, and so
+	 * do the template options the turn sends (see {@link PromptShapingOptions}).
 	 */
 	static async preEncode(
 		messages: ApiChatMessageData[] | (DatabaseMessage & { extra?: DatabaseMessageExtra[] })[],
 		model?: string | null,
 		excludeReasoning?: boolean,
 		signal?: AbortSignal,
-		tools?: OpenAIToolDefinition[]
+		tools?: OpenAIToolDefinition[],
+		promptOptions: PromptShapingOptions = {}
 	): Promise<ChatMessageTimings | null> {
 		const normalizedMessages: ApiChatMessageData[] = await ChatService.normalizeMessagesForApi(
 			messages,
@@ -939,6 +972,16 @@ export class ChatService {
 
 		if (model) {
 			requestBody.model = model;
+		}
+
+		Object.assign(requestBody, ChatService.templateOptionFields(promptOptions));
+
+		// the custom params go last and shallow as in sendMessage, but only the keys that shape the
+		// prompt: the others could undo n_predict or stream
+		const custom = ChatService.parseCustomParams(promptOptions.custom);
+
+		for (const key of PROMPT_SHAPING_CUSTOM_KEYS) {
+			if (key in custom) requestBody[key] = custom[key];
 		}
 
 		try {
@@ -1237,18 +1280,11 @@ export class ChatService {
 			? ReasoningFormat.NONE
 			: ReasoningFormat.AUTO;
 
-		// an explicit user choice injects the kwarg, otherwise it is omitted so
-		// the server default applies (--reasoning flag or chat template)
-		if (enableThinking !== undefined) {
-			requestBody.chat_template_kwargs = {
-				...(requestBody.chat_template_kwargs ?? {}),
-				enable_thinking: enableThinking
-			};
-		}
-
-		if (reasoningEffort) {
-			requestBody.reasoning_effort = reasoningEffort;
-		}
+		// the pre-encode sends these same fields, so it warms the prefix this request reads
+		Object.assign(
+			requestBody,
+			ChatService.templateOptionFields({ enableThinking, reasoningEffort })
+		);
 
 		if (thinkingBudgetTokens !== undefined) {
 			requestBody.thinking_budget_tokens = thinkingBudgetTokens;
@@ -1312,15 +1348,7 @@ export class ChatService {
 
 		if (timings_per_token !== undefined) requestBody.timings_per_token = timings_per_token;
 
-		if (custom) {
-			try {
-				const customParams = typeof custom === 'string' ? JSON.parse(custom) : custom;
-
-				Object.assign(requestBody, customParams);
-			} catch (error) {
-				console.warn('Failed to parse custom parameters:', error);
-			}
-		}
+		Object.assign(requestBody, ChatService.parseCustomParams(custom));
 
 		try {
 			const headers: Record<string, string> = { ...getJsonHeaders() };
@@ -1470,6 +1498,24 @@ export class ChatService {
 
 			return false;
 		}
+	}
+
+	/**
+	 * The request fields of the template options. An explicit user choice injects the kwarg,
+	 * otherwise it is omitted so the server default applies (--reasoning flag or chat template).
+	 */
+	static templateOptionFields(
+		options: Pick<PromptShapingOptions, 'enableThinking' | 'reasoningEffort'>
+	): Record<string, unknown> {
+		const fields: Record<string, unknown> = {};
+
+		if (options.enableThinking !== undefined) {
+			fields.chat_template_kwargs = { enable_thinking: options.enableThinking };
+		}
+
+		if (options.reasoningEffort) fields.reasoning_effort = options.reasoningEffort;
+
+		return fields;
 	}
 
 	// build the replay route url for a stream identity, from is the resume byte offset, omitted

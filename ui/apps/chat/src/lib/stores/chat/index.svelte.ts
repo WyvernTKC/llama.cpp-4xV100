@@ -66,6 +66,13 @@ import {
 } from '#lib/utils/index.ts';
 import { SvelteMap } from 'svelte/reactivity';
 
+/** The reasoning choice of a chat as request options. */
+interface ReasoningRequestOptions {
+	enableThinking?: boolean;
+	reasoningEffort?: ReasoningEffort;
+	thinkingBudgetTokens?: number;
+}
+
 class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	chatReasoningStates = new SvelteMap<string, boolean>();
 	chatStreamingStates = new SvelteMap<
@@ -485,24 +492,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		if (currentConfig.parallelToolCalls) apiOptions.parallelToolCalls = true;
 
-		// an explicit reasoning choice overrides the server default, DEFAULT sends nothing:
-		// a level the chat template honors goes as is, the others as a token budget
-		const modelId = modelsStore.selectedModelName ?? '';
-		const effort = modelsStore.props.resolveReasoningEffort(
-			modelId,
-			conversationsStore.preferences.getReasoningEffort()
-		);
-		const budgetTokens = REASONING_EFFORT_TOKENS[effort];
-
-		if (effort !== ReasoningEffort.DEFAULT) {
-			apiOptions.enableThinking = effort !== ReasoningEffort.OFF;
-		}
-
-		if (modelsStore.props.getReasoningEfforts(modelId).includes(effort)) {
-			apiOptions.reasoningEffort = effort;
-		} else if (budgetTokens >= 0) {
-			apiOptions.thinkingBudgetTokens = budgetTokens;
-		}
+		Object.assign(apiOptions, this.getReasoningOptions());
 
 		if (hasValue(currentConfig.temperature))
 			apiOptions.temperature = Number(currentConfig.temperature);
@@ -1708,6 +1698,33 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		return this.chatStreamingStates.get(convId);
 	}
 
+	/**
+	 * The reasoning choice of the chat as request options. An explicit choice overrides the server
+	 * default, DEFAULT sends nothing: a level the chat template honors goes as is, the others as a
+	 * token budget. The turns and the pre-encode both take it from here.
+	 */
+	private getReasoningOptions(): ReasoningRequestOptions {
+		const options: ReasoningRequestOptions = {};
+		const modelId = modelsStore.selectedModelName ?? '';
+		const effort = modelsStore.props.resolveReasoningEffort(
+			modelId,
+			conversationsStore.preferences.getReasoningEffort()
+		);
+		const budgetTokens = REASONING_EFFORT_TOKENS[effort];
+
+		if (effort !== ReasoningEffort.DEFAULT) {
+			options.enableThinking = effort !== ReasoningEffort.OFF;
+		}
+
+		if (modelsStore.props.getReasoningEfforts(modelId).includes(effort)) {
+			options.reasoningEffort = effort;
+		} else if (budgetTokens >= 0) {
+			options.thinkingBudgetTokens = budgetTokens;
+		}
+
+		return options;
+	}
+
 	/** Whether a conversation has a reply, flow or local pipe running. */
 	private isBusy(convId: string): boolean {
 		return this.isChatLoadingInternal(convId) || agenticStore.isRunning(convId);
@@ -1731,13 +1748,15 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			await ChatService.normalizeMessagesForApi(sliceAtLastCompaction(branchPath), model),
 			this.toolPolicyFor(convId)
 		);
+		const { enableThinking, reasoningEffort } = this.getReasoningOptions();
 
 		return ChatService.preEncode(
 			request.messages,
 			model,
 			Boolean(settingsStore.config.excludeReasoningFromContext),
 			signal,
-			request.tools
+			request.tools,
+			{ custom: settingsStore.config.customJson, enableThinking, reasoningEffort }
 		);
 	}
 
