@@ -1775,7 +1775,10 @@ ggml_backend_buffer_type_t ggml_backend_meta_expert_lend_init(ggml_backend_buffe
 
     // device j for caches of up to n_slot slots: the offset and stride of every weight. The order: the zero-slot weights,
     //   then the others, each by stride; a weight after one with a larger stride starts later by the drift over n_slot
-    //   slots, and the block is large enough that block s+1 of the first weight starts after block s of the last
+    //   slots, and the block is large enough that block s+1 of the first weight starts after block s of the last.
+    //   Every slot is followed by its own padding, which nothing writes: MMQ reads past the last row of a slot whose
+    //   rows are no multiple of its K step (the K-split weights), and the slot of the next weight there may be of
+    //   another type, whose bytes read as a scale can be inf or NaN
     struct lend_layout {
         std::vector<size_t> off;    // [weight]
         std::vector<size_t> stride; // [weight]
@@ -1793,7 +1796,7 @@ ggml_backend_buffer_type_t ggml_backend_meta_expert_lend_init(ggml_backend_buffe
         for (size_t k = 0; k < lws.size(); k++) {
             if (lws[k].len[j] > 0) {
                 idx.push_back(k);
-                raw  += GGML_PAD(lws[k].len[j], 256);
+                raw  += GGML_PAD(lws[k].len[j] + lws[k].pad[j], 256);
                 L.pad = std::max(L.pad, lws[k].pad[j]);
             }
         }
@@ -1812,12 +1815,12 @@ ggml_backend_buffer_type_t ggml_backend_meta_expert_lend_init(ggml_backend_buffe
                 }
                 L.off[idx[i]] = off;
                 L.last_end    = off + lws[idx[i]].len[j];
-                off           = GGML_PAD(L.last_end, 256);
+                off           = GGML_PAD(L.last_end + lws[idx[i]].pad[j], 256);
             }
             L.first = idx.front();
             L.last  = idx.back();
             const size_t drift = L.stride[L.last] > L.stride[L.first] ? n_slot*(L.stride[L.last] - L.stride[L.first]) : 0;
-            const size_t need  = GGML_PAD(off + L.pad + drift, 256);
+            const size_t need  = GGML_PAD(std::max(off, L.last_end + L.pad) + drift, 256);
             if (need <= block) {
                 return L;
             }
