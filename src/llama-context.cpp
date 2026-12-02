@@ -892,6 +892,9 @@ void llama_context::sched_reserve() {
         // LLAMA_GRAPH_SLOTS_NOOUT=0: the prompt chunks without an output share the main graph
         const char * env_noout = getenv("LLAMA_GRAPH_SLOTS_NOOUT");
         gf_slots_noout_max = env_noout == nullptr || atoi(env_noout) != 0 ? gf_slots_max : 0;
+        // LLAMA_GRAPH_SLOTS_PART=0: the ubatches that output some of their tokens share the slots of those that output all
+        const char * env_part = getenv("LLAMA_GRAPH_SLOTS_PART");
+        gf_slots_part_max = env_part == nullptr || atoi(env_part) != 0 ? gf_slots_max : 0;
 
         gf_slots_host_experts = false;
         for (const auto & layer : model.layers) {
@@ -1814,7 +1817,7 @@ void llama_context::samplers_changed() {
         // the caller may free the old sampler and the next one land at its addresses: a graph a scheduler last built
         //   with the old one would then look the same and keep what the backends derived for the freed tensors
         ggml_backend_sched_renew_uids(sched.get());
-        for (auto * slots : { &gf_slots, &gf_slots_noout }) {
+        for (auto * slots : { &gf_slots, &gf_slots_noout, &gf_slots_part }) {
             for (auto & slot : *slots) {
                 if (slot.sched) {
                     ggml_backend_sched_renew_uids(slot.sched.get());
@@ -3071,7 +3074,8 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 
 llama_context::graph_slot * llama_context::get_gf_slot(const llama_ubatch & ubatch) {
     const bool noout = n_outputs == 0;
-    if (ubatch.n_tokens == 0 || ubatch.n_tokens > (noout ? gf_slots_noout_max : gf_slots_max)) {
+    const bool part  = !noout && (uint32_t) n_outputs < ubatch.n_tokens && gf_slots_part_max > 0;
+    if (ubatch.n_tokens == 0 || ubatch.n_tokens > (noout ? gf_slots_noout_max : part ? gf_slots_part_max : gf_slots_max)) {
         return nullptr;
     }
     // a ubatch the expert cache cannot gather puts a full-size copy of a host expert weight in its scheduler's compute
@@ -3083,7 +3087,7 @@ llama_context::graph_slot * llama_context::get_gf_slot(const llama_ubatch & ubat
             (int64_t) ubatch.n_tokens*model.hparams.n_expert_used() > expert_cache_cap) {
         return nullptr;
     }
-    auto & slot = (noout ? gf_slots_noout : gf_slots)[ubatch.n_tokens - 1];
+    auto & slot = (noout ? gf_slots_noout : part ? gf_slots_part : gf_slots)[ubatch.n_tokens - 1];
     if (!slot.sched) {
         const size_t max_nodes = gf_res_reserve->get_max_nodes();
         slot.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
@@ -3111,7 +3115,7 @@ void llama_context::expert_lend_step(bool main_graph) {
 }
 
 void llama_context::gf_slots_invalidate(bool free_slots) {
-    for (auto * slots : { &gf_slots, &gf_slots_noout }) {
+    for (auto * slots : { &gf_slots, &gf_slots_noout, &gf_slots_part }) {
         for (auto & slot : *slots) {
             slot.active = false;
             if (free_slots) {

@@ -556,8 +556,13 @@ private:
     std::array<graph_slot, 8> gf_slots; // [n_tokens - 1]
     // the same for ubatches without an output (the small chunks of a prompt), whose graph has no LM head
     std::array<graph_slot, 8> gf_slots_noout;
+    // and for those that output some of their tokens only: the server decodes the last 4 tokens of a prompt on their
+    //   own for the context checkpoint before them, with one output, between the 4-token MTP verify steps of the
+    //   previous reply and the next one, which output all 4 - in one slot each request rebuilt it twice (~85 ms)
+    std::array<graph_slot, 8> gf_slots_part;
     uint32_t gf_slots_max = 0; // the token counts up to this one take a slot
     uint32_t gf_slots_noout_max = 0;
+    uint32_t gf_slots_part_max = 0;
     bool     gf_slots_host_experts = false; // some expert weights are in host memory
 
     // While only slots run, the main compute buffer and the staging slots are lent to the device expert cache
