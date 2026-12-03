@@ -1880,10 +1880,10 @@ static __device__ __forceinline__ void mmvq_short_ar_moe_rows(float * sums, floa
 }
 
 // nwarps: the experts and the sibling at most, 9 (7 blocks per SM) or 11 (5); sib_type: see mul_mat_vec_q_short. lanes,
-//   sib_lanes: those of a row of the experts and of the sibling; 8 for q4_0 / q4_1 rows of K 128 (8 ints), whose warps
-//   then quantize y together (coop, see mmvq_quant_y_dot): the 16-lane tree only adds the idle lanes' zeros first, so the
-//   sums are the same
-template <ggml_type type, ggml_type sib_type, int lanes, int sib_lanes, int nwarps>
+//   sib_lanes: those of a row of the experts and of the sibling; 8 for q4_0 / q4_1 rows of K 128 (8 ints): the 16-lane
+//   tree only adds the idle lanes' zeros first, so the sums are the same. coop: rows of K 128, whose warps quantize y
+//   together (see mmvq_quant_y_dot)
+template <ggml_type type, ggml_type sib_type, int lanes, int sib_lanes, bool coop, int nwarps>
 __launch_bounds__(nwarps*WARP_SIZE, 64/nwarps)
 static __global__ void mul_mat_vec_q_short_ar_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion,
@@ -1905,7 +1905,6 @@ static __global__ void mul_mat_vec_q_short_ar_moe(
     const int r0    = MMVQ_SHORT_AR_ROWS*blockIdx.x;
     const int nrows = MMVQ_SHORT_AR_ROWS*gridDim.x;
 
-    constexpr bool coop = lanes < MMVQ_SHORT_LANES;
     __shared__ float sums[nwarps][MMVQ_SHORT_AR_ROWS];
     if (sib_type != type && sib) {
         mmvq_short_ar_moe_rows<sib_type, sib_lanes, coop>(sums[channel], dst, vx, vy, ncols_x, channel_x, stride_channel_x,
@@ -2500,35 +2499,48 @@ static void mul_mat_vec_q_short_launch_lanes(
             const dim3 block_nums(nrows_x / MMVQ_SHORT_AR_ROWS, 1, 1);
             const dim3 block_dims(WARP_SIZE, nchannels_dst + 1, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
-            const auto launch = [&](auto lanes_tag, auto sib_lanes_tag) {
-                constexpr int l = decltype(lanes_tag)::value;
-                constexpr int s = decltype(sib_lanes_tag)::value;
+            const auto launch = [&](auto lanes_tag, auto sib_lanes_tag, auto coop_tag) {
+                constexpr int  l = decltype(lanes_tag)::value;
+                constexpr int  s = decltype(sib_lanes_tag)::value;
+                constexpr bool c = decltype(coop_tag)::value;
                 if (nchannels_dst + 1 <= 9) {
-                    ggml_cuda_kernel_launch(mul_mat_vec_q_short_ar_moe<type, sib_type, l, s, 9>, launch_params, vx, vy, ids, fusion,
-                        dst, ncols_x, nchannels_y, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst, m);
+                    ggml_cuda_kernel_launch(mul_mat_vec_q_short_ar_moe<type, sib_type, l, s, c, 9>, launch_params, vx, vy, ids,
+                        fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst, m);
                 } else {
-                    ggml_cuda_kernel_launch(mul_mat_vec_q_short_ar_moe<type, sib_type, l, s, MMVQ_SHORT_AR_MAX_EXPERTS + 1>,
+                    ggml_cuda_kernel_launch(mul_mat_vec_q_short_ar_moe<type, sib_type, l, s, c, MMVQ_SHORT_AR_MAX_EXPERTS + 1>,
                         launch_params, vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_channel_x,
                         stride_channel_y, stride_channel_dst, m);
                 }
             };
-            // q4_0 / q4_1 rows of K 128 (8 ints) take 8 lanes: 4 rows a warp pass, no idle lanes
+            // rows of K 128 (q8_0 in 16 lanes, q4_0 / q4_1 in 8: 4 rows a warp pass, no idle lanes) quantize y as a warp;
+            //   GGML_CUDA_NO_AR_MOE_COOP: each lane its own floats
+            static const bool no_coop = getenv("GGML_CUDA_NO_AR_MOE_COOP") != nullptr;
+            using coop_t = std::true_type;
+            using lane_t = std::false_type;
             bool launched = false;
-            if constexpr (lanes == MMVQ_SHORT_LANES && type != GGML_TYPE_Q8_0) {
-                constexpr int half_lanes = MMVQ_SHORT_LANES/2;
-                static_assert(4*WARP_SIZE/ggml_cuda_type_traits<type>::qk * (ggml_cuda_type_traits<type>::qi/get_vdr_mmvq(type)) ==
-                    half_lanes, "a row of 4*WARP_SIZE in 8 lanes");
+            if constexpr (lanes == MMVQ_SHORT_LANES) {
                 if (ncols_x == 4*WARP_SIZE) {
-                    if constexpr (sib_type == type) {
-                        launch(std::integral_constant<int, half_lanes>{}, std::integral_constant<int, half_lanes>{});
+                    if constexpr (type == GGML_TYPE_Q8_0) {
+                        if (!no_coop) {
+                            launch(std::integral_constant<int, lanes>{}, std::integral_constant<int, lanes>{}, coop_t{});
+                            launched = true;
+                        }
                     } else {
-                        launch(std::integral_constant<int, half_lanes>{}, std::integral_constant<int, lanes>{});
+                        constexpr int half_lanes = MMVQ_SHORT_LANES/2;
+                        static_assert(4*WARP_SIZE/ggml_cuda_type_traits<type>::qk *
+                            (ggml_cuda_type_traits<type>::qi/get_vdr_mmvq(type)) == half_lanes, "a row of 4*WARP_SIZE in 8 lanes");
+                        constexpr int sl = sib_type == type ? half_lanes : lanes;
+                        if (no_coop) {
+                            launch(std::integral_constant<int, half_lanes>{}, std::integral_constant<int, sl>{}, lane_t{});
+                        } else {
+                            launch(std::integral_constant<int, half_lanes>{}, std::integral_constant<int, sl>{}, coop_t{});
+                        }
+                        launched = true;
                     }
-                    launched = true;
                 }
             }
             if (!launched) {
-                launch(std::integral_constant<int, lanes>{}, std::integral_constant<int, lanes>{});
+                launch(std::integral_constant<int, lanes>{}, std::integral_constant<int, lanes>{}, lane_t{});
             }
             *fold->ar_pushed = true;
             return;
