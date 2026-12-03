@@ -8030,7 +8030,8 @@ static int ggml_cuda_try_defer_glu(ggml_backend_cuda_context * cuda_ctx, const g
             for (int k = 0; ok && k < 2; k++) {
                 const ggml_tensor * w  = (k == 0 ? up : gate)->src[0];
                 const ggml_tensor * w2 = (k == 0 ? up2 : gate2)->src[0];
-                ok = w->type == w2->type && w->ne[0] == w2->ne[0] && w->ne[1] == w2->ne[1] && w->nb[1] == w2->nb[1];
+                ok = mmvf ? w->type == w2->type && w->ne[0] == w2->ne[0] && w->ne[1] == w2->ne[1] && w->nb[1] == w2->nb[1] :
+                    ggml_cuda_mul_mat_vec_q_glu_sibling(w2, w);
             }
             if (!ok) {
                 return 0;

@@ -31,6 +31,10 @@ bool ggml_cuda_mul_mat_vec_q_short_sibling(const ggml_tensor * src0, const ggml_
 bool ggml_cuda_mul_mat_vec_q_moe_sibling(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         const ggml_tensor * sib, const ggml_tensor * sib_y);
 
+// whether a one-token gated MUL_MAT_ID of x can take sib (and its gate) as the sibling pair past the used experts: the
+//   same type and rows, or q8_0 beside q4_0 / q4_1 experts on Volta
+bool ggml_cuda_mul_mat_vec_q_glu_sibling(const ggml_tensor * x, const ggml_tensor * sib);
+
 // whether the launch of a MUL_MAT with nothing fused reads src1 as f32 (the short q8_0 kernel quantizes its own part of
 //   it); else it reads only the q8_1 copy, made or found before the launch, so dst may lie over src1
 bool ggml_cuda_mul_mat_vec_q_reads_f32_src1(const ggml_tensor * src0, const ggml_tensor * dst);

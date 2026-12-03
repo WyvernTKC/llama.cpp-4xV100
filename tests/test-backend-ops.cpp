@@ -6107,7 +6107,8 @@ struct test_mul_mat_sigmoid_add : public test_case {
 static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip);
 
 // The FFN of a Qwen3.5-MoE layer in the order the model builds it: the shared expert's gate/up GLU, the routed experts'
-// gate/up GLU, down projection and weighted sum, then the shared expert's down projection gated by sigmoid(g) and added
+// gate/up GLU, down projection and weighted sum, then the shared expert's down projection gated by sigmoid(g) and added.
+// type_sh: the shared expert's type (a mixed file: q4 experts, q8_0 shared expert)
 struct test_moe_shexp : public test_case {
     const ggml_type type;
     const int n_mats;
@@ -6115,6 +6116,7 @@ struct test_moe_shexp : public test_case {
     const int64_t n_embd;
     const int64_t n_ff;
     const int64_t n_tokens;
+    const ggml_type type_sh;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6128,12 +6130,13 @@ struct test_moe_shexp : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR6(type, n_mats, n_used, n_embd, n_ff, n_tokens);
+        return VARS_TO_STR7(type, n_mats, n_used, n_embd, n_ff, n_tokens, type_sh);
     }
 
     test_moe_shexp(ggml_type type = GGML_TYPE_Q8_0, int n_mats = 16, int n_used = 8, int64_t n_embd = 2048,
-            int64_t n_ff = 128, int64_t n_tokens = 1)
-        : type(type), n_mats(n_mats), n_used(n_used), n_embd(n_embd), n_ff(n_ff), n_tokens(n_tokens) {}
+            int64_t n_ff = 128, int64_t n_tokens = 1, ggml_type type_sh = GGML_TYPE_COUNT)
+        : type(type), n_mats(n_mats), n_used(n_used), n_embd(n_embd), n_ff(n_ff), n_tokens(n_tokens),
+          type_sh(type_sh == GGML_TYPE_COUNT ? type : type_sh) {}
 
     void initialize_tensors(ggml_context * ctx) override {
         init_mul_mat_id_tensors(ctx, n_mats, false);
@@ -6147,9 +6150,9 @@ struct test_moe_shexp : public test_case {
         ggml_tensor * up_exps   = ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_mats);
         ggml_tensor * gate_exps = ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_mats);
         ggml_tensor * down_exps = ggml_new_tensor_3d(ctx, type, n_ff, n_embd, n_mats);
-        ggml_tensor * up_sh     = ggml_new_tensor_2d(ctx, type, n_embd, n_ff);
-        ggml_tensor * gate_sh   = ggml_new_tensor_2d(ctx, type, n_embd, n_ff);
-        ggml_tensor * down_sh   = ggml_new_tensor_2d(ctx, type, n_ff, n_embd);
+        ggml_tensor * up_sh     = ggml_new_tensor_2d(ctx, type_sh, n_embd, n_ff);
+        ggml_tensor * gate_sh   = ggml_new_tensor_2d(ctx, type_sh, n_embd, n_ff);
+        ggml_tensor * down_sh   = ggml_new_tensor_2d(ctx, type_sh, n_ff, n_embd);
         ggml_set_name(x, "x");
         ggml_set_name(ids, "ids");
         ggml_set_name(weights, "weights");
@@ -18362,6 +18365,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_moe_shexp(GGML_TYPE_Q8_0, 16, 8, 2048, 128, 1));
     test_cases.emplace_back(new test_moe_shexp(GGML_TYPE_Q8_0, 16, 8, 2048, 128, 2));
+    // q4_0 / q4_1 experts with a shared expert of their own type or q8_0 (a mixed file): the same launches at one token,
+    //   rows of 128 or of a warp (K 384) for the experts' down projection, whose q8_0 sibling then runs on its own
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1 }) {
+        for (ggml_type type_sh : { type, GGML_TYPE_Q8_0 }) {
+            for (int64_t n_ff : { 128, 384 }) {
+                for (int64_t n_tokens : { 1, 2 }) {
+                    test_cases.emplace_back(new test_moe_shexp(type, 16, 8, 2048, n_ff, n_tokens, type_sh));
+                }
+            }
+        }
+    }
     // a per-expert down scale applied in the weighted sum (Goetia): decode, a batch, the mmq sizes, skipped experts
     for (int64_t n_tokens : { 1, 5, 64 }) {
         for (bool skip : { false, true }) {
