@@ -6188,6 +6188,75 @@ struct test_moe_shexp : public test_case {
     }
 };
 
+// The down projection of a gemma4 MoE layer with one weight scale per expert, then the weighted sum of the experts: a
+// backend may apply the scale in the sum, read at the expert ids (skip: some ids are -1, no expert)
+struct test_moe_down_scale : public test_case {
+    const ggml_type type;
+    const int n_mats;
+    const int n_used;
+    const int64_t n_embd;
+    const int64_t n_ff;
+    const int64_t n_tokens;
+    const bool skip;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_DOWN_SCALE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(type, n_mats, n_used, n_embd, n_ff, n_tokens, skip);
+    }
+
+    test_moe_down_scale(ggml_type type = GGML_TYPE_Q8_0, int n_mats = 16, int n_used = 8, int64_t n_embd = 256,
+            int64_t n_ff = 128, int64_t n_tokens = 1, bool skip = false)
+        : type(type), n_mats(n_mats), n_used(n_used), n_embd(n_embd), n_ff(n_ff), n_tokens(n_tokens), skip(skip) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats, skip);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * act       = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_used, n_tokens);
+        ggml_tensor * ids_all   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n_tokens);
+        ggml_tensor * weights   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_tokens);
+        ggml_tensor * down_exps = ggml_new_tensor_3d(ctx, type, n_ff, n_embd, n_mats);
+        ggml_tensor * scale     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats);
+        ggml_set_name(act, "act");
+        ggml_set_name(ids_all, "ids");
+        ggml_set_name(weights, "weights");
+        ggml_set_name(down_exps, "down_exps");
+        ggml_set_name(scale, "scale");
+
+        // the first n_used of a sort of all experts, as the top-k router gives them
+        ggml_tensor * ids      = ggml_view_2d(ctx, ids_all, n_used, n_tokens, ids_all->nb[1], 0);
+        ggml_tensor * down     = ggml_mul_mat_id_ext(ctx, down_exps, act, ids, scale, nullptr);
+        ggml_tensor * weighted = ggml_mul(ctx, down, weights);
+        if (mode == MODE_TEST) {
+            ggml_build_forward_expand(gf, weighted);
+        }
+        std::vector<ggml_tensor *> views(n_used);
+        for (int e = 0; e < n_used; ++e) {
+            views[e] = ggml_view_2d(ctx, weighted, n_embd, n_tokens, weighted->nb[2], e*weighted->nb[1]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, views[e]);
+            }
+        }
+        ggml_tensor * out = views[0];
+        for (int e = 1; e < n_used; ++e) {
+            out = ggml_add(ctx, out, views[e]);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_UNARY + GGML_OP_MUL (rms_norm(x) * w * op(z), build_norm_gated)
 struct test_rms_norm_gated : public test_case {
     const ggml_type type;
@@ -18293,6 +18362,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_moe_shexp(GGML_TYPE_Q8_0, 16, 8, 2048, 128, 1));
     test_cases.emplace_back(new test_moe_shexp(GGML_TYPE_Q8_0, 16, 8, 2048, 128, 2));
+    // a per-expert down scale applied in the weighted sum (Goetia): decode, a batch, the mmq sizes, skipped experts
+    for (int64_t n_tokens : { 1, 5, 64 }) {
+        for (bool skip : { false, true }) {
+            test_cases.emplace_back(new test_moe_down_scale(GGML_TYPE_Q8_0, 128, 8, 704, 128, n_tokens, skip));
+        }
+    }
+    test_cases.emplace_back(new test_moe_down_scale(GGML_TYPE_F16, 16, 4, 256, 64, 3));
     // q8_0 rows of 17-32 lanes (a warp per row) quantize their own input too: Qwen3.8-Flash's 160 columns a device
     test_cases.emplace_back(new test_moe_shexp(GGML_TYPE_Q8_0, 32, 10, 2560, 160, 1));
     test_cases.emplace_back(new test_moe_shexp(GGML_TYPE_Q8_0, 16, 8, 2048, 192, 1));

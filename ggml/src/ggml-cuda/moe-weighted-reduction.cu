@@ -25,8 +25,10 @@ static __global__ void moe_weighted_reduction_f32(const float *   experts,
     __shared__ float s_weights[MOE_WEIGHTED_REDUCTION_SMEM_EXPERTS];
     __shared__ float s_scale[MOE_WEIGHTED_REDUCTION_SMEM_EXPERTS];
     if (threadIdx.x < n_expert_used) {
+        // a negative id (no expert) keeps its row unscaled
+        const int32_t id = scale_ids != nullptr ? scale_ids[token*ids_stride + threadIdx.x] : -1;
         s_weights[threadIdx.x] = weights[first_row + threadIdx.x];
-        s_scale[threadIdx.x]   = scale_ids != nullptr ? expert_scale[scale_ids[token*ids_stride + threadIdx.x]] :
+        s_scale[threadIdx.x]   = scale_ids != nullptr ? (id >= 0 ? expert_scale[id] : 1.0f) :
                                  expert_scale != nullptr ? expert_scale[first_row + threadIdx.x] : 1.0f;
     }
     __syncthreads();

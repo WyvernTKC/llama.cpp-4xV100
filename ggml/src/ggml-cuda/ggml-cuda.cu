@@ -9555,6 +9555,45 @@ static int ggml_cuda_try_fuse_mla_q(ggml_backend_cuda_context * cuda_ctx, ggml_c
     return n - 1;
 }
 
+// a MUL_MAT_ID with one weight scale per expert (gemma4 down) whose only reader is the weighted reduction: the reduction
+//   reads the scale at the expert ids instead of a pass over the expert rows (rounded the same: scale, then weight)
+static int ggml_cuda_try_fuse_mm_id_scale_reduction(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT_ID || i + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * scale = ggml_get_src_scale(mm, 0);
+    const ggml_tensor * ids   = mm->src[2];
+    if (scale == nullptr || ggml_get_src_scale(mm, 1) != nullptr || scale->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(scale) || ggml_nelements(scale) != mm->src[0]->ne[2] ||
+            mm->type != GGML_TYPE_F32 || (mm->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_cuda_graph_use_count(cgraph, mm) != 1) {
+        return 0;
+    }
+    ggml_cuda_moe_weighted_reduction_match match;
+    if (!ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match) || match.experts != mm || match.expert_scale != nullptr) {
+        return 0;
+    }
+    const int64_t n_tokens = mm->ne[2] * mm->ne[3];
+    if (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->ne[0] != mm->ne[1] || ggml_nrows(ids) != n_tokens) {
+        return 0;
+    }
+    const bool over_w = ggml_cuda_tensors_overlap(match.dst, match.weights);
+    if (n_tokens > 1 && (ggml_cuda_tensors_overlap(match.dst, ids) || ggml_cuda_tensors_overlap(match.dst, scale))) {
+        return 0;
+    }
+    if (ggml_cuda_tensors_overlap(match.dst, mm)) {
+        const int64_t off = (const char *) match.dst->data - (const char *) mm->data;
+        if (n_tokens != 1 || off < 0 || off % (int64_t) mm->nb[1] != 0 || off / (int64_t) mm->nb[1] >= mm->ne[1]) {
+            return 0;
+        }
+    }
+    // a scale the matmul applied itself is not applied again
+    const bool scale_folded = ggml_cuda_mul_mat_id(*cuda_ctx, mm);
+    ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, mm, scale_folded ? nullptr : scale, match.weights, match.dst,
+        over_w && n_tokens > 1, nullptr, nullptr, scale_folded ? nullptr : ids);
+    return match.node_count;
+}
+
 // gate + glu + up with an optional bias on both lanes, the weight scales passed on to the kernel
 static int ggml_cuda_try_fuse_mm_ext(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
     const auto get_bias_tensor = [](const ggml_tensor * bias_node, const ggml_tensor * mul_node, ggml_op op_bias) -> const ggml_tensor * {
@@ -9670,7 +9709,7 @@ static int ggml_cuda_try_fuse_mm_ext(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
 
-    return 0;
+    return ggml_cuda_try_fuse_mm_id_scale_reduction(cuda_ctx, cgraph, i);
 }
 
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
