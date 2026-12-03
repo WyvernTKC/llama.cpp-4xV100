@@ -137,7 +137,7 @@ __device__ __forceinline__ float ggml_cuda_op_sigmoid_single(float x) {
 }
 
 __device__ __forceinline__ float ggml_cuda_op_softplus_single(float x) {
-    return (x > 20.0f) ? x : logf(1.0f + expf(x));
+    return (x > 20.0f) ? x : log1pf(expf(x));
 }
 
 __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {
