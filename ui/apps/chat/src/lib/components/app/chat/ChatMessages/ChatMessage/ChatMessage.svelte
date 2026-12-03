@@ -7,7 +7,12 @@
 		ChatMessageSystem,
 		ChatMessageUser
 	} from '#lib/components/app/chat/index.ts';
-	import { REASONING_TAGS, ROUTES, SYSTEM_MESSAGE_PLACEHOLDER } from '#lib/constants/index.ts';
+	import {
+		HUGGING_FACE_ENABLED,
+		REASONING_TAGS,
+		ROUTES,
+		SYSTEM_MESSAGE_PLACEHOLDER
+	} from '#lib/constants/index.ts';
 	import { setChatMessageActionsContext, setChatMessageEditContext } from '#lib/contexts/index.ts';
 	import {
 		AgenticSectionType,
@@ -16,7 +21,7 @@
 		MessageType
 	} from '#lib/enums/index.ts';
 	import { DatabaseService } from '#lib/services/database.service.ts';
-	import { chatStore, conversationsStore, deviceStore } from '#lib/stores/index.ts';
+	import { chatStore, conversationsStore, deviceStore, uiStore } from '#lib/stores/index.ts';
 	import type {
 		ChatMessageActions,
 		ChatMessageDeletionInfo,
@@ -192,6 +197,7 @@
 		setShowForkDialog: (show: boolean) => {
 			showForkDialog = show;
 		},
+		share: HUGGING_FACE_ENABLED ? handleShare : undefined,
 		get showDeleteDialog() {
 			return showDeleteDialog;
 		},
@@ -328,6 +334,14 @@
 
 	function handleForkConversation(options: { name: string; includeAttachments: boolean }) {
 		chatActions.forkConversation(message, options);
+	}
+
+	// an agentic turn renders as one message, so a share from it ends at its last step
+	function handleShare() {
+		uiStore.openConversationShare({
+			conversationId: message.convId,
+			messageId: toolMessages.at(-1)?.id ?? message.id
+		});
 	}
 
 	function handleNavigateToSibling(siblingId: string) {

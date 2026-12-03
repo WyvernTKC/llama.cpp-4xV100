@@ -561,7 +561,7 @@ static bool ggml_cuda_fattn_volta_prefill_applies(const int cc, const int nsm, c
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
     // src[4] sinks, src[5] kv_rows, src[6] KV ranges (fine), src[7] chunk list, src[8]/src[9] relative positions
-    if (!mask || dst->src[4] || dst->src[5] || dst->src[7] || dst->src[8] || ggml_flash_attn_ext_has_indexed_bias(dst)) {
+    if (!mask || dst->src[4] || dst->src[5] || dst->src[7] || dst->src[8] || ggml_flash_attn_ext_has_bias(dst)) {
         return false;
     }
     float max_bias      = 0.0f;

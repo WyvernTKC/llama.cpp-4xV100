@@ -1258,6 +1258,9 @@ struct ggml_backend_sched {
 
     bool op_offload;
 
+    // the split graph has a MUL_MAT_ID with scales: they are indexed by expert, so its ids must keep naming experts
+    bool has_scaled_mm_id;
+
     int debug;
 
     // graph size of the current and the previous scheduling, used by the realloc callback and for debugging
@@ -1822,11 +1825,16 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         // the split and input index of each input copy, keyed by its copy 0
         std::unordered_map<const ggml_tensor *, std::pair<int, int>> copy_owner;
         bool split_has_nodes = false;
+        sched->has_scaled_mm_id = false;
         for (; i < graph->n_nodes; i++) {
             struct ggml_tensor * node = graph->nodes[i];
 
             if (ggml_is_view_op(node->op)) {
                 continue;
+            }
+
+            if (node->op == GGML_OP_MUL_MAT_ID && (ggml_get_src_scale(node, 0) != NULL || ggml_get_src_scale(node, 1) != NULL)) {
+                sched->has_scaled_mm_id = true;
             }
 
             const int node_backend_id = tensor_backend_id(node);
@@ -2631,6 +2639,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
             }
         }
+    }
+    // the scales of a MUL_MAT_ID are indexed by expert too, with slots in the ids it would read the wrong ones
+    if (expert_cache_on && sched->has_scaled_mm_id) {
+        GGML_LOG_WARN("%s: expert cache disabled, this model indexes per-expert scales with the ids of MUL_MAT_ID\n", __func__);
+        expert_cache_on = false;
+        g_expert_cache_on.store(false, std::memory_order_relaxed);
     }
     ggml_expert_cache_plan expert_cache_plan;
     std::vector<int32_t> ids;

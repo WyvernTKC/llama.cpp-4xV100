@@ -177,7 +177,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
                            const ggml_tensor *             logits,
                            ggml_tensor *                   weights,
                            ggml_tensor *                   ids,
-                           const ggml_tensor *             clamp,
+                           const ggml_tensor *             denom,
                            const ggml_tensor *             scale,
                            const ggml_tensor *             bias,
                            const ggml_cuda_topk_moe_args & args,
@@ -201,12 +201,13 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
 
     const int n_expert_used = weights->ne[1];
 
-    const bool with_norm = clamp != nullptr;
+    const bool with_norm = denom != nullptr;
 
+    // the sum is clamped from below (CLAMP) or gets an additive bias (SCALE with scale 1)
     float clamp_val = -INFINITY;
     float norm_bias = 0.0f;
-    if (clamp) {
-        ggml_cuda_topk_moe_norm_values(clamp, clamp_val, norm_bias);
+    if (denom) {
+        ggml_cuda_topk_moe_norm_values(denom, clamp_val, norm_bias);
     }
 
     topk_moe_config config;
@@ -249,6 +250,11 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
     }
 
     if (!ggml_is_contiguous(weights) || !ggml_is_contiguous(logits)) {
+        return false;
+    }
+
+    // the fused kernel reads and writes F32 only
+    if (weights->type != GGML_TYPE_F32 || logits->type != GGML_TYPE_F32) {
         return false;
     }
 

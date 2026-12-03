@@ -14,10 +14,10 @@ void ggml_cuda_op_mul_mat_vec_f(
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream);
 
-bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size, int64_t ne11);
+bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, int cc, int warp_size, int64_t ne11, bool mul_mat_id);
 
-// whether ggml_cuda_mul_mat_vec_f can fuse a gate over src1->ne[1] tokens: at one token always, at several only
-//   on the 16-byte loads
+// whether ggml_cuda_mul_mat_vec_f can fuse a gate over src1->ne[1] tokens of an f32 src1: at one token always, at
+//   several only on the 16-byte loads
 bool ggml_cuda_mmvf_fuses_tokens(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * gate);
 
 // whether ggml_cuda_mul_mat_vec_f can run sib (the shared expert's down projection, of one expert's layout) on its own

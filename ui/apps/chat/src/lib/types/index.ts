@@ -248,6 +248,10 @@ export type { DesktopIconStripItem, MenuAction } from './navigation';
 
 // Tools types
 export type {
+	BackgroundTask,
+	BackgroundTaskLog,
+	BackgroundTaskOutput,
+	BackgroundTasksEvent,
 	EditFileEdit,
 	EditFileMeta,
 	EditFileTitleMeta,

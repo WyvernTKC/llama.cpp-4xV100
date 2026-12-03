@@ -647,7 +647,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return BEST_FATTN_KERNEL_NONE;
 #endif// FLASH_ATTN_AVAILABLE
 
-    if (ggml_flash_attn_ext_has_indexed_bias(dst)) {
+    // no kernel here adds a bias (ggml_flash_attn_ext_set_bias), src[6] and src[7] are read as KV ranges and chunk list
+    if (ggml_flash_attn_ext_has_bias(dst)) {
         return BEST_FATTN_KERNEL_NONE;
     }
 
@@ -750,9 +751,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
+    // the tile kernel for DKQ=576 only has the variants for a GQA ratio divisible by 4
+    const best_fattn_kernel tile_kernel = Q->ne[0] == 576 && gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
+
     // a log-sum-exp row (ggml_flash_attn_ext_set_lse) comes out of the parallel-block combine of the tile kernel
     if (ggml_get_op_params_i32(dst, 7) != 0) {
-        return gqa_opt_applies && !kv_rows && KQV->src[7] == nullptr ? BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
+        return gqa_opt_applies && !kv_rows && KQV->src[7] == nullptr ? tile_kernel : BEST_FATTN_KERNEL_NONE;
     }
 
     // a chunk list (page-sparse decode) is read only by the paged vector kernel: one query, no softcap, n_kv_max set
@@ -871,7 +875,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             return BEST_FATTN_KERNEL_VEC;
         }
         if (Q->ne[1] * gqa_ratio_eff <= 16) {
-            return BEST_FATTN_KERNEL_TILE; // On Volta tensor cores are only faster for sufficiently large matrices.
+            return tile_kernel; // On Volta tensor cores are only faster for sufficiently large matrices.
+        }
+        // on Volta the MMA kernel for head sizes above 256 only has the variants with 4 and 8 Q heads per K/V head,
+        //     a sparse batch pads a GQA ratio of 5-7 to 8, see ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2
+        if (Q->ne[0] > 256 && gqa_ratio % 4 != 0) {
+            const bool pad_sparse = gqa_ratio > 4 && gqa_ratio < 8 &&
+                ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], GGML_CUDA_VOLTA_SPARSE_NCOLS1, 8) &&
+                ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, GGML_CUDA_VOLTA_SPARSE_NCOLS1, 8);
+            if (!pad_sparse) {
+                return BEST_FATTN_KERNEL_NONE;
+            }
         }
         return BEST_FATTN_KERNEL_MMA_F16;
     }
@@ -903,6 +917,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
+    // Mask-less attention with many queries (e.g. vision encoders) cannot use the GQA tiles above.
+    // The WMMA kernel is still much faster than the tile kernel for this case:
+    if (amd_wmma_available(cc) && !mask && Q->ne[0] <= 256 && Q->ne[1] >= 128) {
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
+
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
         if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
@@ -917,7 +937,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             }
         }
     }
-    return BEST_FATTN_KERNEL_TILE;
+    return tile_kernel;
 }
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {

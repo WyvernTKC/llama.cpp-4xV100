@@ -68,6 +68,7 @@ export enum BuiltInTool {
 	BROWSER_SEARCH_MEMORIES = 'search_memories',
 	BROWSER_SLEEP = 'sleep',
 	BROWSER_UPDATE_TASKS = 'update_tasks',
+	SERVER_BACKGROUND_TASK = 'background_task',
 	SERVER_EDIT_FILE = 'edit_file',
 	SERVER_EXEC_SHELL_COMMAND = 'exec_shell_command',
 	SERVER_FILE_GLOB_SEARCH = 'file_glob_search',
@@ -88,4 +89,19 @@ export enum SearchChatsMessageSelection {
 export enum SearchChatsOrder {
 	ASC = 'asc',
 	DESC = 'desc'
+}
+
+/** What a background task is doing, as llama-server names it */
+export enum BackgroundTaskStatus {
+	EXITED = 'exited',
+	RUNNING = 'running',
+	STOPPED = 'stopped'
+}
+
+/** The events llama-server sends on `GET /tools/tasks/events` */
+export enum BackgroundTasksServerEvent {
+	SNAPSHOT = 'snapshot',
+	TASK_EXITED = 'task_exited',
+	TASK_OUTPUT = 'task_output',
+	TASK_STARTED = 'task_started'
 }

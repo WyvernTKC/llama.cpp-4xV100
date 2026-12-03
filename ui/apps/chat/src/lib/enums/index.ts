@@ -22,6 +22,7 @@ export {
 	StreamConnectionState,
 	ContentPartType,
 	ConversationSelectionMode,
+	ConversationShareScope,
 	ErrorDialogType,
 	MessageRole,
 	MessageType,
@@ -121,6 +122,8 @@ export { KeyboardKey } from './keyboard.enums';
 
 export {
 	AgentTaskStatus,
+	BackgroundTaskStatus,
+	BackgroundTasksServerEvent,
 	BuiltInTool,
 	GlobSearchType,
 	SearchChatsMessageSelection,

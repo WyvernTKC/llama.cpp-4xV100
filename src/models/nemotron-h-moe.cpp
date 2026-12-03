@@ -65,7 +65,7 @@ llama_model_nemotron_h_moe::graph_mtp::graph_mtp(const llm_graph_params & params
     ggml_tensor * concat = ggml_concat(ctx0, e_norm, h_norm, /*dim=*/ 0);
     cb(concat, "mtp_concat", il);
 
-    ggml_tensor * cur = build_lora_mm(layer.nextn.eh_proj, concat, layer.nextn.eh_proj_s);
+    ggml_tensor * cur = build_lora_mm(layer.nextn.eh_proj, concat);
     cb(cur, "mtp_eh_proj", il);
 
     // dense NoPE attention sub-layer (mtp.layers.0)
@@ -77,7 +77,7 @@ llama_model_nemotron_h_moe::graph_mtp::graph_mtp(const llm_graph_params & params
         auto [Qcur, Kcur, Vcur] = build_qkv(layer, cur, n_embd_head, hparams.n_head(il), hparams.n_head_kv(il), il);
         const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
-        cur = build_attn(inp_attn, layer.wo, layer.wo_b, layer.wo_s,
+        cur = build_attn(inp_attn, layer.wo, layer.wo_b,
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
         cb(cur, "mtp_attn_out", il);
     }
@@ -100,7 +100,7 @@ llama_model_nemotron_h_moe::graph_mtp::graph_mtp(const llm_graph_params & params
     {
         ggml_tensor * inp_latent = cur;
         if (layer_ffn.ffn_latent_down) {
-            inp_latent = ggml_mul_mat(ctx0, layer_ffn.ffn_latent_down, cur);
+            inp_latent = build_lora_mm(layer_ffn.ffn_latent_down, cur);
         }
 
         ggml_tensor * router_logits = build_lora_mm(layer_ffn.ffn_gate_inp, cur);
@@ -122,13 +122,13 @@ llama_model_nemotron_h_moe::graph_mtp::graph_mtp(const llm_graph_params & params
         cb(moe_out, "mtp_ffn_moe_out", il);
 
         if (layer_ffn.ffn_latent_up) {
-            moe_out = ggml_mul_mat(ctx0, layer_ffn.ffn_latent_up, moe_out);
+            moe_out = build_lora_mm(layer_ffn.ffn_latent_up, moe_out);
         }
 
         ggml_tensor * ffn_shexp = build_ffn(cur,
-                layer_ffn.ffn_up_shexp,   NULL, layer_ffn.ffn_up_shexp_s,
-                NULL,                     NULL, NULL,
-                layer_ffn.ffn_down_shexp, NULL, layer_ffn.ffn_down_shexp_s,
+                layer_ffn.ffn_up_shexp,   NULL,
+                NULL,                     NULL,
+                layer_ffn.ffn_down_shexp, NULL,
                 NULL,
                 LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
         cb(ffn_shexp, "mtp_ffn_shexp", il);
@@ -153,9 +153,8 @@ llama_model_nemotron_h_moe::graph_mtp::graph_mtp(const llm_graph_params & params
 
     // LM head
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
-    ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w != nullptr && "NEMOTRON_H_MOE MTP requires an output projection");
-    cur = build_lora_mm(head_w, cur, head_s);
+    cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;

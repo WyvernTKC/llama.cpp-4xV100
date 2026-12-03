@@ -572,7 +572,7 @@ llama_model_glm5_next::graph::build_hc_pre(
 
     ggml_tensor * flat = ggml_reshape_2d(ctx0, x, hc_dim, nt);
     ggml_tensor * flat_norm = ggml_rms_norm(ctx0, flat, norm_rms_eps);
-    ggml_tensor * mixes = ggml_mul_mat(ctx0, hc_fn, flat_norm);
+    ggml_tensor * mixes = build_lora_mm(hc_fn, flat_norm);
     cb(mixes, "hc_mixes", il);
 
     ggml_tensor * scale_pre  = dsv4_view_1d(ctx0, hc_scale, 1, 0);
@@ -711,7 +711,7 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     cb(h_norm, "mtp_hnorm", il);
 
-    ggml_tensor * cur = build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0), layer.nextn.eh_proj_s);
+    ggml_tensor * cur = build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0));
     cb(cur, "mtp_eh_proj", il);
 
     ggml_tensor * inpSA = cur;
@@ -750,9 +750,9 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(moe_out, "mtp_ffn_moe_out", il);
 
     ggml_tensor * ffn_shexp = build_ffn(cur,
-            layer.ffn_up_shexp,   nullptr, nullptr,
-            layer.ffn_gate_shexp, nullptr, nullptr,
-            layer.ffn_down_shexp, nullptr, nullptr,
+            layer.ffn_up_shexp,   nullptr,
+            layer.ffn_gate_shexp, nullptr,
+            layer.ffn_down_shexp, nullptr,
             nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
     cb(ffn_shexp, "mtp_ffn_shexp", il);
 
@@ -774,9 +774,8 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "mtp_shared_head_norm", -1);
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
-    ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w && "GLM5-Next MTP: missing both nextn.shared_head_head and output");
-    cur = build_lora_mm(head_w, cur, head_s);
+    cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;
@@ -852,18 +851,18 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
 
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
             cur = build_ffn(cur,
-                    layer.ffn_up,   nullptr, nullptr,
-                    layer.ffn_gate, nullptr, nullptr,
-                    layer.ffn_down, nullptr, nullptr,
+                    layer.ffn_up,   nullptr,
+                    layer.ffn_gate, nullptr,
+                    layer.ffn_down, nullptr,
                     nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         } else {
             // at a few tokens the shared expert's GLU first: its down projection, after the routed experts' weighted
             //   sum, can then run as one more channel of their down launch
             ggml_tensor * shexp_glu = build_ffn(cur,
-                    layer.ffn_up_shexp,   nullptr, nullptr,
-                    layer.ffn_gate_shexp, nullptr, nullptr,
-                    nullptr,              nullptr, nullptr,
+                    layer.ffn_up_shexp,   nullptr,
+                    layer.ffn_gate_shexp, nullptr,
+                    nullptr,              nullptr,
                     nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
             if (glm5_fused_order(n_tokens)) {
                 ggml_build_forward_expand(gf, shexp_glu);
@@ -917,7 +916,7 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = ggml_mul_mat(ctx0, model.output, cur);
+    cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
@@ -932,8 +931,9 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     const auto * mctx_cur = inp_rs->mctx;
     const auto   kv_head  = mctx_cur->get_head();
 
+    // the states are read from a gather, not in place: the CUDA conv and scan fusions fold that GET_ROWS
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
-    ggml_tensor * conv_state_all  = build_rs(inp_rs, conv_states_all, conv_states_all->ne[0], n_seqs);
+    ggml_tensor * conv_state_all  = build_rs(inp_rs, conv_states_all, conv_states_all->ne[0], n_seqs, nullptr, true);
 
     const int64_t mem_size = mctx_cur->get_size();
     const int64_t K_rs     = (int64_t) cparams.n_rs_seq + 1;
@@ -942,12 +942,12 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     //   weight type and width, and the backend runs each three as the sibling rows of one launch. Prefill keeps the
     //   order of the ops as they are built (the fusions are for a few tokens).
     const bool fused_order = glm5_fused_order(n_tokens);
-    ggml_tensor * q_proj = ggml_mul_mat(ctx0, layer.wq,       cur);
-    ggml_tensor * k_proj = ggml_mul_mat(ctx0, layer.wk,       cur);
-    ggml_tensor * v_proj = ggml_mul_mat(ctx0, layer.wv,       cur);
-    ggml_tensor * f_a    = ggml_mul_mat(ctx0, layer.ssm_f_a,  cur);
-    ggml_tensor * g_a    = ggml_mul_mat(ctx0, layer.ssm_g_a,  cur);
-    ggml_tensor * beta   = ggml_mul_mat(ctx0, layer.ssm_beta, cur);
+    ggml_tensor * q_proj = build_lora_mm(layer.wq,       cur);
+    ggml_tensor * k_proj = build_lora_mm(layer.wk,       cur);
+    ggml_tensor * v_proj = build_lora_mm(layer.wv,       cur);
+    ggml_tensor * f_a    = build_lora_mm(layer.ssm_f_a,  cur);
+    ggml_tensor * g_a    = build_lora_mm(layer.ssm_g_a,  cur);
+    ggml_tensor * beta   = build_lora_mm(layer.ssm_beta, cur);
     if (fused_order) {
         for (ggml_tensor * t : { q_proj, k_proj, v_proj, f_a, g_a, beta }) {
             ggml_build_forward_expand(gf, t);
@@ -978,7 +978,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     cb(Vcur, "kda_v_conv", il);
 
     // Decay gate, ssm_a holds -exp(A_log)
-    ggml_tensor * g1 = ggml_mul_mat(ctx0, layer.ssm_f_b, f_a);
+    ggml_tensor * g1 = build_lora_mm(layer.ssm_f_b, f_a);
     g1 = ggml_add(ctx0, g1, layer.ssm_dt_b);
 
     ggml_tensor * A = ggml_reshape_3d(ctx0, layer.ssm_a, 1, n_head_kda, 1);
@@ -1002,12 +1002,12 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     cb(beta, "kda_beta", il);
 
     // the output gate ahead of the scan, so that the output norm, the gate's sigmoid and the gating MUL are adjacent
-    ggml_tensor * g2 = ggml_mul_mat(ctx0, layer.ssm_g_b, g_a);
+    ggml_tensor * g2 = build_lora_mm(layer.ssm_g_b, g_a);
     g2 = ggml_reshape_3d(ctx0, g2, head_dim, n_head_kda, n_tokens);
     cb(g2, "kda_g2", il);
 
     ggml_tensor * ssm_states_all = mctx_cur->get_s_l(il);
-    ggml_tensor * state = build_rs(inp_rs, ssm_states_all, hparams.n_embd_s(), n_seqs);
+    ggml_tensor * state = build_rs(inp_rs, ssm_states_all, hparams.n_embd_s(), n_seqs, nullptr, true);
     state = ggml_reshape_4d(ctx0, state, head_dim, head_dim, n_head_kda, n_seqs);
 
     // everything else the scan reads before the l2 norms of q and k: only the norms then run between the
@@ -1035,7 +1035,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
 
     // a view of the contiguous MUL, so that the output projection reads the q8_1 copy the gated norm writes
     gated = ggml_reshape_2d(ctx0, gated, d_inner, n_tokens);
-    cur   = ggml_mul_mat(ctx0, layer.wo, gated);
+    cur   = build_lora_mm(layer.wo, gated);
     cb(cur, "kda_out", il);
 
     return cur;
@@ -1103,7 +1103,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
 
     ggml_tensor * sel_idx = nullptr;
     {
-        ggml_tensor * weights = ggml_mul_mat(ctx0, layer.indexer_proj, cur);
+        ggml_tensor * weights = build_lora_mm(layer.indexer_proj, cur);
         // the scores only rank the pools: a scale by a power of two scales every product and sum exactly, so it
         //   cannot change the order and is left out
         const float w_scale = 1.0f / sqrtf(float(n_embd_indexer * n_indexer_head));
@@ -1211,10 +1211,10 @@ llama_model_glm5_next::graph::build_dsa_layer(
     // At a few tokens the projections of cur come first, side by side: with weights of one type and width the
     //   backend runs them as the sibling rows of fewer launches
     const bool fused_order = glm5_fused_order(n_tokens);
-    ggml_tensor * qr      = ggml_mul_mat(ctx0, layer.wq_a, cur);
-    ggml_tensor * kv_cmpr = ggml_mul_mat(ctx0, layer.wkv_a_mqa, cur);
-    ggml_tensor * ik      = full_indexer ? ggml_mul_mat(ctx0, layer.indexer_attn_k, cur) : nullptr;
-    ggml_tensor * ig      = full_indexer ? ggml_mul_mat(ctx0, layer.indexer_kpool_gate, cur) : nullptr;
+    ggml_tensor * qr      = build_lora_mm(layer.wq_a, cur);
+    ggml_tensor * kv_cmpr = build_lora_mm(layer.wkv_a_mqa, cur);
+    ggml_tensor * ik      = full_indexer ? build_lora_mm(layer.indexer_attn_k, cur) : nullptr;
+    ggml_tensor * ig      = full_indexer ? build_lora_mm(layer.indexer_kpool_gate, cur) : nullptr;
     for (ggml_tensor * t : { qr, kv_cmpr, ik, ig }) {
         if (fused_order && t != nullptr) {
             ggml_build_forward_expand(gf, t);
@@ -1225,8 +1225,8 @@ llama_model_glm5_next::graph::build_dsa_layer(
     cb(qr, "q_resid", il);
 
     // and the indexer's query projection of qr right after q's, a sibling of the same type and width
-    ggml_tensor * q  = ggml_mul_mat(ctx0, layer.wq_b, qr);
-    ggml_tensor * iq = full_indexer ? ggml_mul_mat(ctx0, layer.indexer_attn_q_b, qr) : nullptr;
+    ggml_tensor * q  = build_lora_mm(layer.wq_b, qr);
+    ggml_tensor * iq = full_indexer ? build_lora_mm(layer.indexer_attn_q_b, qr) : nullptr;
     if (fused_order) {
         ggml_build_forward_expand(gf, q);
         if (iq != nullptr) {
@@ -1241,7 +1241,7 @@ llama_model_glm5_next::graph::build_dsa_layer(
 
     // absorb wk_b so the cache holds only the latent
     ggml_tensor * q_absorbed = ggml_permute(ctx0, q, 0, 2, 1, 3);
-    q_absorbed = ggml_mul_mat(ctx0, layer.wk_b, q_absorbed);
+    q_absorbed = build_lora_mm(layer.wk_b, q_absorbed);
     q_absorbed = ggml_permute(ctx0, q_absorbed, 0, 2, 1, 3);
     cb(q_absorbed, "q_absorbed", il);
 
@@ -1274,17 +1274,17 @@ llama_model_glm5_next::graph::build_dsa_layer(
         k_sel = ggml_reshape_4d(ctx0, k_sel, kv_lora_rank, 1, sel->ne[0], 1);
         cb(k_sel, "k_sel", il);
 
-        out = build_attn_mha(q_absorbed, k_sel, k_sel, nullptr, inp_kpool->g_mask, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
+        out = build_attn_mha(q_absorbed, k_sel, k_sel, inp_kpool->g_mask, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
     } else {
         // the scatter selection is causal by construction: a live slot is a cell of the token's own sequence at or
         //   before its position (set_input_kpool), so it replaces the kq_mask
         cb(sel, "kq_mask_dsa", il);
 
-        out = build_attn_mha(q_absorbed, k, v, nullptr, sel, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
+        out = build_attn_mha(q_absorbed, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
     }
     cb(out, "kqv_out", il);
 
-    out = ggml_mul_mat(ctx0, layer.wo, out);
+    out = build_lora_mm(layer.wo, out);
     cb(out, "attn_out", il);
 
     return { out, sel };

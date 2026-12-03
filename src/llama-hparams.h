@@ -312,6 +312,9 @@ struct llama_hparams {
     // output embedding dimension (0 = use n_embd)
     uint32_t n_embd_out_impl = 0;
 
+    // output vocabulary size (0 = use the tokenizer vocabulary size)
+    uint32_t n_vocab_out_impl = 0;
+
     uint32_t dspark_context_rank = 0;
     uint32_t dflash_block_size       = 0;
     uint32_t dflash_conv_kernel_size = 0;
@@ -321,6 +324,7 @@ struct llama_hparams {
     // DSV4 draft with the V4.1 rules: hyper-connection mixes lag by one sublayer, the last FFN mix
     // collapses the copies (no output_hc_* head), and only the low-rank q is normalized
     bool     dflash_dsv41            = false;
+    bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
     bool     dspark_f_rnn            = false; // rnn markov head reads f_rnn from embd_state
     uint32_t lilicorr_hidden_size    = 0;
     uint32_t lilicorr_candidate_topk = 0;

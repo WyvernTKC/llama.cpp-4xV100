@@ -271,6 +271,7 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
 
 enum mmvq_parameter_table_id {
     MMVQ_PARAMETERS_GENERIC = 0,
+    MMVQ_PARAMETERS_PASCAL_DP4A,
     MMVQ_PARAMETERS_TURING,
     MMVQ_PARAMETERS_GCN,
     MMVQ_PARAMETERS_RDNA1,
@@ -301,6 +302,8 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
     return MMVQ_PARAMETERS_VOLTA;
 #elif __CUDA_ARCH__ == GGML_CUDA_CC_ORIN
     return MMVQ_PARAMETERS_ORIN;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
+    return MMVQ_PARAMETERS_PASCAL_DP4A;
 #else
     return MMVQ_PARAMETERS_GENERIC;
 #endif
@@ -333,6 +336,9 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
     }
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_ORIN) {
         return MMVQ_PARAMETERS_ORIN;
+    }
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA) {
+        return MMVQ_PARAMETERS_PASCAL_DP4A;
     }
     return MMVQ_PARAMETERS_GENERIC;
 }
@@ -725,7 +731,11 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 }
 
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
-    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_VOLTA) {
+    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_VOLTA || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
+        // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
+        if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
+            return 2;
+        }
         switch (ncols_dst) {
             case 1:
             case 2:
@@ -886,8 +896,8 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
 }
 
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
-    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_VOLTA || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING ||
-            table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
+    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_VOLTA || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_GCN ||
+            table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
         switch (ncols_dst) {
             case 1:
                 if (small_k) {
@@ -896,7 +906,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
                 if (table_id == MMVQ_PARAMETERS_GB10) {
                     return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S ? 2 : 1;
                 }
-                return (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_RDNA1) && mmvq_two_rows_ncols1(type) ? 2 : 1;
+                return (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_RDNA1) && mmvq_two_rows_ncols1(type) ? 2 : 1;
             case 2:
             case 3:
             case 4:
@@ -1396,10 +1406,11 @@ static __global__ void mul_mat_vec_q(
                     }
                 }
             }
-            tmp[j][i] = warp_reduce_sum<warp_size>(tmp[j][i]);
+
+            tmp[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[j][i]) : warp_reduce_sum<warp_size>(tmp[j][i]);
             if constexpr (has_fusion) {
                 if (use_gate) {
-                    tmp_gate[j][i] = warp_reduce_sum<warp_size>(tmp_gate[j][i]);
+                    tmp_gate[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[j][i]) : warp_reduce_sum<warp_size>(tmp_gate[j][i]);
                 }
             }
 
@@ -2051,10 +2062,10 @@ static __global__ void mul_mat_vec_q_moe(
     // Warp-level reduction only - no shared memory needed
 #pragma unroll
     for (int i = 0; i < c_rows_per_block; ++i) {
-        tmp[i] = warp_reduce_sum<warp_size>(tmp[i]);
+        tmp[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[i]) : warp_reduce_sum<warp_size>(tmp[i]);
         if constexpr (has_fusion) {
             if (use_gate) {
-                tmp_gate[i] = warp_reduce_sum<warp_size>(tmp_gate[i]);
+                tmp_gate[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[i]) : warp_reduce_sum<warp_size>(tmp_gate[i]);
             }
         }
     }
@@ -2940,7 +2951,7 @@ static void mul_mat_vec_q_switch_type(
 static void ggml_cuda_mul_mat_vec_q_impl(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion, const int src1_rot) {
-    GGML_ASSERT(        src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
 
@@ -2959,7 +2970,6 @@ static void ggml_cuda_mul_mat_vec_q_impl(
 
     GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
 
-    const float   * src1_d =       (const float   *) src1->data;
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;
 
@@ -3126,10 +3136,13 @@ static void ggml_cuda_mul_mat_vec_q_impl(
         }
     }
 
+    // a weight scale of dst that is not in the fusion is applied after the launch, which then may not send or copy dst
+    const bool dst_scaled = ggml_get_src_scale(dst, 0) != nullptr;
+
     // the all-reduce of the output folded into the launch, if it can take it (see ggml_backend_cuda_context::ar_fold),
     //   not with hyper-connections (see ggml_backend_cuda_session_allreduce_next); with ar_weights that of the MoE sum
     //   of the experts this launch computes, which the caller checked is next
-    if (ctx.ar_fold.next == dst && src1_rot == 0 && !ctx.ar_fold.hc) {
+    if (ctx.ar_fold.next == dst && src1_rot == 0 && !ctx.ar_fold.hc && !dst_scaled) {
         fusion_local.ar        = ctx.ar_fold.next_call.args;
         fusion_local.ar_pushed = &ctx.ar_fold.pushed;
     }
@@ -3161,12 +3174,12 @@ static void ggml_cuda_mul_mat_vec_q_impl(
         const int64_t ncols_dst     = ids ? ne2  : ne1;
         const int64_t nchannels_y   = ids ? ne11 : ne12;
         const int64_t nchannels_dst = ids ? ne1  : ne2;
-        const int lanes = src1_rot == 0 && src0->type == GGML_TYPE_Q8_0 ?
+        const int lanes = src1_rot == 0 && src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 ?
             mmvq_short_quant_y_lanes(get_device_table_id(cc), ne00, ncols_dst, ne3, ids != nullptr, fusion_local) : 0;
-        if (lanes != 0 && (uintptr_t) src1_d % 16 == 0 && nb11 % 16 == 0 && nb12 % 16 == 0) {
+        if (lanes != 0 && (uintptr_t) src1->data % 16 == 0 && nb11 % 16 == 0 && nb12 % 16 == 0) {
             const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
             const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0) : init_fastdiv_values(nchannels_dst / ne02);
-            mul_mat_vec_q_short_launch<GGML_TYPE_Q8_0, true>(lanes, src0->data, src1_d, ids_d, fusion_local, dst_d, ne00, ne01,
+            mul_mat_vec_q_short_launch<GGML_TYPE_Q8_0, true>(lanes, src0->data, src1->data, ids_d, fusion_local, dst_d, ne00, ne01,
                 nchannels_y_fd, nb01/ts_src0, channel_ratio_fd, nb02/ts_src0, (ids ? nb11 : nb12)/ts_src1,
                 (ids ? nb1 : nb2)/ts_dst, nchannels_dst, ggml_cuda_info().devices[ggml_cuda_get_device()].nsm, stream, &fusion_local);
             return;
@@ -3179,7 +3192,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
     //   quantized after the launch. Measured on Volta only.
     bool q8_written = false;
     if (ctx.q8_1_emit == dst && ctx.q8_1_emit_as != nullptr && ggml_cuda_mmvq_q8_type(src0->type) && !ids && ne1 == 1 &&
-            ne3 == 1 && src1_rot == 0 && ggml_is_contiguous(dst) && ne0 % QK8_1 == 0 &&
+            ne3 == 1 && src1_rot == 0 && !dst_scaled && ggml_is_contiguous(dst) && ne0 % QK8_1 == 0 &&
             ggml_nelements(dst) % MATRIX_ROW_PADDING == 0 && ctx.q8_1_emit_as->ne[0] % MATRIX_ROW_PADDING == 0 &&
             ggml_nelements(dst) <= QK8_1*GGML_CUDA_Q8_1_GROUP_COUNT && fusion_local.sib_x == nullptr &&
             fusion_local.sib2_x == nullptr && fusion_local.gdn_x == nullptr && fusion_local.shared_up == nullptr &&
@@ -3208,9 +3221,9 @@ static void ggml_cuda_mul_mat_vec_q_impl(
         GGML_ASSERT(ids && src1_rot == 0 && ne12 == 1 && ne13 == 1);
         const size_t row_q8_1 = ne10_padded * sizeof(block_q8_1)/QK8_1;
         char * buf = src1_q8_1_rot.alloc(nbytes_src1_q8_1 + row_q8_1);
-        quantize_row_q8_1_cuda(src1_d, buf, ne10, src1->nb[1] / ts_src1, src1->nb[2] / ts_src1,
+        quantize_row_q8_1_cuda(src1->data, src1->type, buf, ne10, src1->nb[1] / ts_src1, src1->nb[2] / ts_src1,
             src1->nb[3] / ts_src1, ne10_padded, ne11, ne12, ne13, stream);
-        quantize_row_q8_1_cuda((const float *) sib_y_row->data, buf + nbytes_src1_q8_1, ne10,
+        quantize_row_q8_1_cuda(sib_y_row->data, sib_y_row->type, buf + nbytes_src1_q8_1, ne10,
             ne10, ne10, ne10, ne10_padded, 1, 1, 1, stream);
         src1_q8_1 = buf;
     } else if (src1_rot != 0) {
@@ -3219,7 +3232,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_rot_cuda(src1_d, src1_q8_1_rot.alloc(nbytes_src1_q8_1), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13,
+        quantize_row_q8_1_rot_cuda(src1->data, src1->type, src1_q8_1_rot.alloc(nbytes_src1_q8_1), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13,
             src1_rot, stream);
         src1_q8_1 = src1_q8_1_rot.get();
     } else {
@@ -3253,7 +3266,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
             const int64_t s13 = src1->nb[3] / ts_src1;
-            quantize_row_q8_1_cuda(src1_d, cached.buf->get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+            quantize_row_q8_1_cuda(src1->data, src1->type, cached.buf->get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
         }
 
         src1_q8_1 = cached.buf->get();
@@ -3290,7 +3303,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
 
     if (fusion_local.q8.dst != nullptr && !q8_written) {
         const int64_t n = ggml_nelements(dst);
-        quantize_row_q8_1_cuda(dst_d, fusion_local.q8.dst, n, n, n, n, n, 1, 1, 1, stream);
+        quantize_row_q8_1_cuda(dst_d, GGML_TYPE_F32, fusion_local.q8.dst, n, n, n, n, n, 1, 1, 1, stream);
     }
 }
 

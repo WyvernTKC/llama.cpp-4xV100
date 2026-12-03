@@ -1388,6 +1388,18 @@ bool ggml_is_quantized(enum ggml_type type) {
     return type_traits[type].is_quantized;
 }
 
+bool ggml_needs_scale(enum ggml_type type) {
+    assert(type >= 0);
+    assert(type < GGML_TYPE_COUNT);
+    switch (type) {
+        case GGML_TYPE_NVFP4:
+        case GGML_TYPE_F8_E4M3:
+            return true;
+        default:
+            return false;
+    }
+}
+
 const char * ggml_op_name(enum ggml_op op) {
     return GGML_OP_NAME[op];
 }
@@ -3398,8 +3410,31 @@ struct ggml_tensor * ggml_mul_mat(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
         struct ggml_tensor  * b) {
+    if (ggml_needs_scale(a->type)) {
+        GGML_LOG_ERROR("%s: tensor type %s requires a scale for a; use ggml_mul_mat_ext instead\n",
+                __func__, ggml_type_name(a->type));
+        GGML_ABORT("fatal error");
+    }
+
+    return ggml_mul_mat_ext(ctx, a, b, NULL, NULL);
+}
+
+struct ggml_tensor * ggml_mul_mat_ext(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * scale_a,
+        struct ggml_tensor  * scale_b) {
     GGML_ASSERT(ggml_can_mul_mat(a, b));
     GGML_ASSERT(!ggml_is_transposed(a));
+    GGML_ASSERT(!ggml_needs_scale(a->type) || scale_a != NULL);
+    if (ggml_needs_scale(b->type)) {
+        GGML_LOG_ERROR("%s: tensor type %s is currently not supported as operand b\n",
+                __func__, ggml_type_name(b->type));
+        GGML_ABORT("fatal error");
+    }
+    GGML_ASSERT(scale_a == NULL || scale_a->type == GGML_TYPE_F32);
+    GGML_ASSERT(scale_b == NULL || scale_b->type == GGML_TYPE_F32);
 
     const int64_t ne[4] = { a->ne[1], b->ne[1], b->ne[2], b->ne[3] };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
@@ -3407,6 +3442,16 @@ struct ggml_tensor * ggml_mul_mat(
     result->op     = GGML_OP_MUL_MAT;
     result->src[0] = a;
     result->src[1] = b;
+
+    if (scale_a) {
+        GGML_ASSERT(ggml_is_scalar(scale_a) || (ggml_is_vector(scale_a) && scale_a->ne[0] == a->ne[1]));
+        result->src[2] = scale_a;
+    }
+
+    if (scale_b) {
+        GGML_ASSERT(ggml_is_scalar(scale_b));
+        result->src[3] = scale_b;
+    }
 
     return result;
 }
@@ -3442,8 +3487,32 @@ struct ggml_tensor * ggml_mul_mat_id(
         struct ggml_tensor  * as,
         struct ggml_tensor  * b,
         struct ggml_tensor  * ids) {
+    if (ggml_needs_scale(as->type)) {
+        GGML_LOG_ERROR("%s: tensor type %s requires a scale for as; use ggml_mul_mat_id_ext instead\n",
+                __func__, ggml_type_name(as->type));
+        GGML_ABORT("fatal error");
+    }
+
+    return ggml_mul_mat_id_ext(ctx, as, b, ids, NULL, NULL);
+}
+
+struct ggml_tensor * ggml_mul_mat_id_ext(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * as,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * scale_as,
+        struct ggml_tensor  * scale_b) {
     GGML_ASSERT(!ggml_is_transposed(as));
     GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    if (ggml_needs_scale(b->type)) {
+        GGML_LOG_ERROR("%s: tensor type %s is currently not supported as operand b\n",
+                __func__, ggml_type_name(b->type));
+        GGML_ABORT("fatal error");
+    }
+    GGML_ASSERT(!ggml_needs_scale(as->type) || scale_as != NULL);
+    GGML_ASSERT(scale_as == NULL || scale_as->type == GGML_TYPE_F32);
+    GGML_ASSERT(scale_b == NULL || scale_b->type == GGML_TYPE_F32);
 
     GGML_ASSERT(as->ne[3] == 1); // as is 3d (one matrix per expert)
     GGML_ASSERT(b->ne[3] == 1); // b is 3d
@@ -3459,6 +3528,23 @@ struct ggml_tensor * ggml_mul_mat_id(
     result->src[0] = as;
     result->src[1] = b;
     result->src[2] = ids;
+
+    if (scale_as) {
+        struct ggml_tensor * s = scale_as;
+        const bool per_tensor = ggml_is_scalar(s);
+        const bool per_expert = ggml_is_vector(s) && s->ne[0] == as->ne[2];
+        const bool per_ch_exp = s->ne[0] == as->ne[1] && s->ne[1] == as->ne[2] && s->ne[2] == 1 && s->ne[3] == 1;
+        GGML_ASSERT(per_tensor || per_expert || per_ch_exp);
+        result->src[3] = s;
+    }
+
+    if (scale_b) {
+        struct ggml_tensor * s = scale_b;
+        const bool per_tensor = ggml_is_scalar(s);
+        const bool per_expert = ggml_is_vector(s) && s->ne[0] == as->ne[2];
+        GGML_ASSERT(per_tensor || per_expert);
+        result->src[4] = s;
+    }
 
     return result;
 }
@@ -5670,7 +5756,7 @@ void ggml_flash_attn_ext_set_chunk_list(
         struct ggml_tensor * list) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_ASSERT(a->src[5] == NULL && "chunk lists and kv_rows cannot be combined");
-    GGML_ASSERT(!ggml_flash_attn_ext_has_indexed_bias(a) && "src[7] holds the indices of an indexed bias");
+    GGML_ASSERT(!ggml_flash_attn_ext_has_bias(a) && "src[7] holds the indices of a bias");
     const struct ggml_tensor * q = a->src[0];
     const struct ggml_tensor * k = a->src[1];
     GGML_ASSERT(list->type == GGML_TYPE_I32 && ggml_is_contiguous(list));
@@ -5697,7 +5783,7 @@ void ggml_flash_attn_ext_set_rel_pos(
     GGML_ASSERT(mask != NULL && mask->ne[2] == 1);
     GGML_ASSERT(ggml_get_op_params_f32(a, 1) == 0.0f && "not with ALiBi");
     GGML_ASSERT(a->src[5] == NULL && a->src[7] == NULL && "not with kv_rows or chunk lists");
-    GGML_ASSERT(!ggml_flash_attn_ext_has_indexed_bias(a) && "not with an indexed bias");
+    GGML_ASSERT(!ggml_flash_attn_ext_has_bias(a) && "not with a bias");
     GGML_ASSERT(table->type == GGML_TYPE_F32 && ggml_is_contiguous(table) && table->ne[0] >= 1 &&
         table->ne[1] == q->ne[1]*q->ne[3] && table->ne[2] == q->ne[2] && table->ne[3] == 1);
     GGML_ASSERT(pos != NULL && pos->type == GGML_TYPE_I32 && ggml_is_contiguous(pos) &&
@@ -5706,7 +5792,7 @@ void ggml_flash_attn_ext_set_rel_pos(
     a->src[9] = pos;
 }
 
-void ggml_flash_attn_ext_add_sinks(
+void ggml_flash_attn_ext_set_sinks(
         struct ggml_tensor * a,
         struct ggml_tensor * sinks) {
     if (!sinks) {
@@ -5715,7 +5801,6 @@ void ggml_flash_attn_ext_add_sinks(
     }
 
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
-    GGML_ASSERT(a->src[4] == NULL);
     GGML_ASSERT(a->src[0]->ne[2] == sinks->ne[0]);
     GGML_ASSERT(sinks->type == GGML_TYPE_F32);
 
@@ -5728,8 +5813,10 @@ void ggml_flash_attn_ext_set_kv_ranges(
         int32_t              n_visible_max) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_ASSERT(n_visible_max >= 0);
-    // src[6] holds the table of an indexed bias (ggml_flash_attn_ext_add_indexed_bias)
-    GGML_ASSERT(!ggml_flash_attn_ext_has_indexed_bias(a) && "not with an indexed bias");
+    // src[6] holds the bias (ggml_flash_attn_ext_set_bias), the ranges are only a hint
+    if (ggml_flash_attn_ext_has_bias(a)) {
+        return;
+    }
 
     // src[5] is kv_rows (ggml_flash_attn_ext_rows)
     if (!ranges) {
@@ -5749,42 +5836,109 @@ void ggml_flash_attn_ext_set_kv_ranges(
     ggml_set_op_params_i32(a, 5, n_visible_max);
 }
 
-bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a) {
-    // op_params[5] is n_visible_max of the KV ranges, the flag is op_params[8]
-    return a->op == GGML_OP_FLASH_ATTN_EXT && ggml_get_op_params_i32(a, 8) != 0;
+// deprecated
+void ggml_flash_attn_ext_add_sinks(
+        struct ggml_tensor * a,
+        struct ggml_tensor * sinks) {
+    ggml_flash_attn_ext_set_sinks(a, sinks);
 }
 
-void ggml_flash_attn_ext_add_indexed_bias(
-        struct ggml_tensor * a,
-        struct ggml_tensor * table,
-        struct ggml_tensor * indices) {
+// deprecated
+bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a) {
+    return ggml_flash_attn_ext_bias_is_indexed(a);
+}
+
+static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
-    GGML_ASSERT((table == NULL) == (indices == NULL));
-    // without the flag src[6] and src[7] are the KV ranges and the chunk list, those stay
-    if (!table) {
-        if (ggml_flash_attn_ext_has_indexed_bias(a)) {
-            a->src[6] = NULL;
-            a->src[7] = NULL;
-            ggml_set_op_params_i32(a, 8, 0);
-        }
-        return;
+
+    // without a bias src[6] and src[7] are the KV ranges and the chunk list
+    if (!ggml_flash_attn_ext_has_bias(a)) {
+        return true;
     }
-    GGML_ASSERT((ggml_flash_attn_ext_has_indexed_bias(a) || (a->src[6] == NULL && a->src[7] == NULL)) &&
-        "not with KV ranges or chunk lists");
+
+    const struct ggml_tensor * q         = a->src[0];
+    const struct ggml_tensor * k         = a->src[1];
+    const struct ggml_tensor * mask      = a->src[3];
+    const struct ggml_tensor * rows      = a->src[5];
+    const struct ggml_tensor * bias      = a->src[6];
+    const struct ggml_tensor * bias_idxs = a->src[7];
+
+    if (!q || !k || !a->src[2] || !mask) {
+        return false;
+    }
+    if (mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask)) {
+        return false;
+    }
+    if (mask->ne[0] != (rows ? rows->ne[0] : k->ne[1]) || mask->ne[1] != q->ne[1]) {
+        return false;
+    }
+    if (mask->ne[2] != 1 || mask->ne[3] != q->ne[3]) {
+        return false;
+    }
+    if (rows && (rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) ||
+                !ggml_is_matrix(rows) || rows->ne[1] != q->ne[3])) {
+        return false;
+    }
+    if (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias)) {
+        return false;
+    }
+
+    if (!bias_idxs) {
+        // TODO: support dense bias in the backends
+        GGML_ASSERT(false);
+        return false;
+    }
+
+    if (bias->ne[0] == 0 || bias->ne[1] != q->ne[2] || bias->ne[3] != 1) {
+        return false;
+    }
+    if (q->ne[1] != 0 && q->ne[3] > INT64_MAX/q->ne[1]) {
+        return false;
+    }
+    if (bias->ne[2] != q->ne[1]*q->ne[3]) {
+        return false;
+    }
+    if (bias_idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(bias_idxs) || !ggml_is_matrix(bias_idxs)) {
+        return false;
+    }
+    if (bias_idxs->ne[0] != mask->ne[0] || bias_idxs->ne[1] != bias->ne[2]) {
+        return false;
+    }
+    return true;
+}
+
+void ggml_flash_attn_ext_set_bias(
+        struct ggml_tensor * a,
+        struct ggml_tensor * bias,
+        struct ggml_tensor * bias_idxs) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(bias != NULL || bias_idxs == NULL);
+    // without the flag src[6] and src[7] are the KV ranges and the chunk list, those stay
+    if (!ggml_flash_attn_ext_has_bias(a)) {
+        if (!bias) {
+            return;
+        }
+        GGML_ASSERT(a->src[7] == NULL && "not with chunk lists");
+        // the KV ranges are only a hint, the bias takes their slot
+        ggml_set_op_params_i32(a, 5, 0);
+    }
     GGML_ASSERT(a->src[8] == NULL && "not with a relative-position bias");
 
-    const struct ggml_tensor * q = a->src[0];
-    const struct ggml_tensor * mask = a->src[3];
-    GGML_ASSERT(mask && mask->ne[0] == (a->src[5] ? a->src[5]->ne[0] : a->src[1]->ne[1]) && mask->ne[1] == q->ne[1]);
-    GGML_ASSERT(mask->ne[2] == 1 && mask->ne[3] == q->ne[3]);
-    GGML_ASSERT(table->type == GGML_TYPE_F32 && ggml_is_contiguous(table));
-    GGML_ASSERT(table->ne[1] == q->ne[2] && table->ne[0] > 0 && table->ne[2] == q->ne[1]*q->ne[3] && table->ne[3] == 1);
-    GGML_ASSERT(indices->type == GGML_TYPE_I32 && ggml_is_contiguous(indices) && ggml_is_matrix(indices));
-    GGML_ASSERT(indices->ne[0] == mask->ne[0] && indices->ne[1] == table->ne[2]);
+    a->src[6] = bias;
+    a->src[7] = bias_idxs;
+    // op_params[5] is n_visible_max of the KV ranges, the flag is op_params[8]: 1 = indexed, 2 = dense
+    ggml_set_op_params_i32(a, 8, !bias ? 0 : bias_idxs ? 1 : 2);
+    GGML_ASSERT(ggml_flash_attn_ext_set_bias_validate(a));
+}
 
-    a->src[6] = table;
-    a->src[7] = indices;
-    ggml_set_op_params_i32(a, 8, 1);
+// deprecated
+void ggml_flash_attn_ext_add_indexed_bias(
+        struct ggml_tensor * a,
+        struct ggml_tensor * bias,
+        struct ggml_tensor * bias_idxs) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT((bias == NULL) == (bias_idxs == NULL));
+    ggml_flash_attn_ext_set_bias(a, bias, bias_idxs);
 }
 
 // ggml_flash_attn_back
@@ -7681,6 +7835,13 @@ static void ggml_compute_backward(
                         ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, grad, ggml_sigmoid(ctx, src0)));
                     }
                 } break;
+                case GGML_UNARY_OP_TANH: {
+                    if (src0_needs_grads) {
+                        struct ggml_tensor * tanh_sq  = ggml_sqr(ctx, tensor);
+                        struct ggml_tensor * one_m_sq = ggml_scale_bias(ctx, tanh_sq, -1.0f, 1.0f);
+                        ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, grad, one_m_sq));
+                    }
+                } break;
                 default: {
                     fprintf(stderr, "%s: unsupported unary op for backward pass: %s\n",
                         __func__, ggml_unary_op_name(ggml_get_unary_op(tensor)));
@@ -7708,6 +7869,23 @@ static void ggml_compute_backward(
                 default: {
                     GGML_ABORT("unsupported glu op for backward pass: %s", ggml_glu_op_name(ggml_get_glu_op(tensor)));
                 } //break;
+            }
+        } break;
+        case GGML_OP_CONCAT: {
+            const int32_t dim = ggml_get_op_params_i32(tensor, 0);
+            if (src0_needs_grads) {
+                size_t offset = 0;
+                struct ggml_tensor * grad_a = ggml_view_4d(ctx, grad,
+                    src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+                    grad->nb[1], grad->nb[2], grad->nb[3], offset);
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_cont(ctx, grad_a));
+            }
+            if (src1_needs_grads) {
+                size_t offset = src0->ne[dim] * grad->nb[dim];
+                struct ggml_tensor * grad_b = ggml_view_4d(ctx, grad,
+                    src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+                    grad->nb[1], grad->nb[2], grad->nb[3], offset);
+                ggml_add_or_set(ctx, cgraph, isrc1, ggml_cont(ctx, grad_b));
             }
         } break;
         case GGML_OP_NONE: {

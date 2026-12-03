@@ -551,11 +551,11 @@ llama_model_longcat_flash::graph::graph(const llm_graph_params & params) :
                 ggml_tensor * Qm = ggml_rope_set_offset(build_rope(q, inp_pos, il), n_embd_head_qk_nope);
                 Qm = ggml_scale(ctx0, Qm, q_scale);
                 cb(Qm, "Qcur_mha", il);
-                cur = build_attn_mla_mha(inp_attn_k, layer.wo, layer.wo_s, Qm, Kcur, layer.wk_b, layer.wv_b, 1.0f, il);
+                cur = build_attn_mla_mha(inp_attn_k, layer.wo, Qm, Kcur, layer.wk_b, layer.wv_b, 1.0f, il);
             } else {
             // note: MLA with the absorption optimization converts into MQA (ie: GQA with 1 group)
             cur = build_attn(inp_attn_k,
-                    layer.wo, NULL, layer.wo_s,
+                    layer.wo, NULL,
                     Qcur, Kcur, Vcur, nullptr, nullptr, layer.wv_b, 1.0f, il);
             }
         }
@@ -599,9 +599,9 @@ llama_model_longcat_flash::graph::graph(const llm_graph_params & params) :
         }
 
         cur = build_ffn(cur,
-                layer.ffn_up,   NULL, NULL,
-                layer.ffn_gate, NULL, NULL,
-                layer.ffn_down, NULL, NULL,
+                layer.ffn_up,   NULL,
+                layer.ffn_gate, NULL,
+                layer.ffn_down, NULL,
                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
 
