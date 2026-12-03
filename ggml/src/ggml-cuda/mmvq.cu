@@ -1563,7 +1563,9 @@ static constexpr __host__ __device__ bool mmvq_quant_y_type(const ggml_type type
 // quant_y: the dot products of a lane of a short row (one of lanes) with the rows row0, row0 + row_step, ... below nrows_x.
 //   The lane quantizes its own ints of y (f32) as quantize_q8_1 does, with the scale (and sum) of the block's lanes, and
 //   then reads the same ints and scales as the vec dot does from a q8_1 copy, so each product is the same.
-template <ggml_type type, int rows_per_thread>
+// coop: a row of 4*WARP_SIZE floats, whose ints the lanes of the warp quantize one each (the block's 8 lanes share its
+//   scale and sum), each lane then taking its own ints by shuffles: a quarter of the divisions for q4_0 / q4_1 rows
+template <ggml_type type, int rows_per_thread, bool coop = false>
 static __device__ __forceinline__ void mmvq_quant_y_dot(float (&tmp)[rows_per_thread], const void * __restrict__ vx,
         const float * __restrict__ y, const int lane, const uint32_t ncols_x, const uint32_t channel_x,
         const uint32_t stride_channel_x, const uint32_t stride_row_x, const int row0, const int row_step, const int nrows_x) {
@@ -1579,55 +1581,94 @@ static __device__ __forceinline__ void mmvq_quant_y_dot(float (&tmp)[rows_per_th
     const int  kqs    = vdr * (lane % (qi/vdr));
     const bool active = kbx < (int) (ncols_x / qk);
 
-    float4 yv[nf/4];
+    int   packed[nf/4];
+    [[maybe_unused]] int sumq = 0;
+    float d;
+    if constexpr (coop) {
+        const int    t  = threadIdx.x % WARP_SIZE;
+        const float4 yt = ((const float4 *) y)[t];
+        const float  ys[4] = { yt.x, yt.y, yt.z, yt.w };
+        float amax = 0.0f;
 #pragma unroll
-    for (int k = 0; k < nf/4; ++k) {
-        yv[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    }
-    if (active) {
-        const float4 * yf = (const float4 *) (y + kbx*QK8_1 + 4*kqs);
-        yv[0] = yf[0];
-        yv[1] = yf[1];
-        if constexpr (q4) {
-            yv[2] = yf[QK8_1/8];
-            yv[3] = yf[QK8_1/8 + 1];
+        for (int k = 0; k < 4; ++k) {
+            amax = fmaxf(amax, fabsf(ys[k]));
         }
-    }
-    float ys[nf];
 #pragma unroll
-    for (int k = 0; k < nf/4; ++k) {
-        ys[4*k + 0] = yv[k].x;
-        ys[4*k + 1] = yv[k].y;
-        ys[4*k + 2] = yv[k].z;
-        ys[4*k + 3] = yv[k].w;
-    }
-    float amax = 0.0f;
-#pragma unroll
-    for (int k = 0; k < nf; ++k) {
-        amax = fmaxf(amax, fabsf(ys[k]));
-    }
-#pragma unroll
-    for (int offset = 1; offset < qi/vdr; offset <<= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, offset, qi/vdr));
-    }
-    const float d = amax / 127.0f;
-    int packed[nf/4];
-    int sumq = 0;
-#pragma unroll
-    for (int l = 0; l < nf/4; ++l) {
+        for (int offset = 1; offset < QI8_1; offset <<= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, offset, QI8_1));
+        }
+        const float dt = amax / 127.0f;
         uint32_t p = 0;
+        int      s = 0;
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
-            const int8_t q = amax == 0.0f ? 0 : roundf(ys[4*l + b] / d);
+            const int8_t q = amax == 0.0f ? 0 : roundf(ys[b] / dt);
             p |= (uint32_t) (uint8_t) q << (8*b);
-            sumq += q;
+            s += q;
         }
-        packed[l] = (int) p;
-    }
-    if constexpr (q4) {
+        // the lane of int kqs of block kbx; the ints kqs + qi on are the high nibbles' floats
+        const int src = kbx*QI8_1 + kqs;
+        packed[0] = __shfl_sync(0xffffffff, (int) p, src);
+        packed[1] = __shfl_sync(0xffffffff, (int) p, src + 1);
+        if constexpr (q4) {
+            packed[2] = __shfl_sync(0xffffffff, (int) p, src + qi);
+            packed[3] = __shfl_sync(0xffffffff, (int) p, src + qi + 1);
+#pragma unroll
+            for (int offset = 1; offset < QI8_1; offset <<= 1) {
+                s += __shfl_xor_sync(0xffffffff, s, offset, QI8_1);
+            }
+            sumq = __shfl_sync(0xffffffff, s, src);
+        }
+        d = __shfl_sync(0xffffffff, dt, src);
+    } else {
+        float4 yv[nf/4];
+#pragma unroll
+        for (int k = 0; k < nf/4; ++k) {
+            yv[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        if (active) {
+            const float4 * yf = (const float4 *) (y + kbx*QK8_1 + 4*kqs);
+            yv[0] = yf[0];
+            yv[1] = yf[1];
+            if constexpr (q4) {
+                yv[2] = yf[QK8_1/8];
+                yv[3] = yf[QK8_1/8 + 1];
+            }
+        }
+        float ys[nf];
+#pragma unroll
+        for (int k = 0; k < nf/4; ++k) {
+            ys[4*k + 0] = yv[k].x;
+            ys[4*k + 1] = yv[k].y;
+            ys[4*k + 2] = yv[k].z;
+            ys[4*k + 3] = yv[k].w;
+        }
+        float amax = 0.0f;
+#pragma unroll
+        for (int k = 0; k < nf; ++k) {
+            amax = fmaxf(amax, fabsf(ys[k]));
+        }
 #pragma unroll
         for (int offset = 1; offset < qi/vdr; offset <<= 1) {
-            sumq += __shfl_xor_sync(0xffffffff, sumq, offset, qi/vdr);
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, offset, qi/vdr));
+        }
+        d = amax / 127.0f;
+#pragma unroll
+        for (int l = 0; l < nf/4; ++l) {
+            uint32_t p = 0;
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int8_t q = amax == 0.0f ? 0 : roundf(ys[4*l + b] / d);
+                p |= (uint32_t) (uint8_t) q << (8*b);
+                sumq += q;
+            }
+            packed[l] = (int) p;
+        }
+        if constexpr (q4) {
+#pragma unroll
+            for (int offset = 1; offset < qi/vdr; offset <<= 1) {
+                sumq += __shfl_xor_sync(0xffffffff, sumq, offset, qi/vdr);
+            }
         }
     }
     if (!active) {
@@ -1813,17 +1854,44 @@ static __global__ void mul_mat_vec_q_short(
 //   rows as mul_mat_vec_q_short does, then the block adds them as moe_weighted_reduction_f32 does and pushes the sums:
 //   no ticket per group of rows and no read back of dst (Ornith-122B: 20.9 -> 18.2 us a launch).
 #define MMVQ_SHORT_AR_ROWS 4
-// nwarps: the experts and the sibling at most, 9 (7 blocks per SM) or 11 (5); sib_type: see mul_mat_vec_q_short
-template <ggml_type type, ggml_type sib_type, int lanes, int nwarps>
+
+// the MMVQ_SHORT_AR_ROWS rows from r0 of one matrix in a warp, lanes a row, into dst and sums; coop: see mmvq_quant_y_dot
+template <ggml_type type, int lanes, bool coop>
+static __device__ __forceinline__ void mmvq_short_ar_moe_rows(float * sums, float * dst, const void * __restrict__ vx,
+        const float * __restrict__ vy, const uint32_t ncols_x, const uint32_t channel_x, const uint32_t stride_channel_x,
+        const uint32_t stride_row_x, const int r0, const int nrows) {
+    constexpr int rows_per_warp   = WARP_SIZE / lanes;
+    constexpr int rows_per_thread = MMVQ_SHORT_AR_ROWS / rows_per_warp;
+    const int lane = threadIdx.x % lanes;
+
+    // y quantized and the rows summed as the quant_y path of mul_mat_vec_q_short does
+    float tmp[rows_per_thread] = { 0.0f };
+    mmvq_quant_y_dot<type, rows_per_thread, coop>(tmp, vx, vy, lane, ncols_x, channel_x, stride_channel_x, stride_row_x,
+        r0 + threadIdx.x / lanes, rows_per_warp, nrows);
+#pragma unroll
+    for (int i = 0; i < rows_per_thread; ++i) {
+        tmp[i] = warp_reduce_sum<lanes>(tmp[i]);
+        if (lane == 0) {
+            const int r = threadIdx.x / lanes + i*rows_per_warp;
+            dst[r0 + r] = tmp[i];
+            sums[r]     = tmp[i];
+        }
+    }
+}
+
+// nwarps: the experts and the sibling at most, 9 (7 blocks per SM) or 11 (5); sib_type: see mul_mat_vec_q_short. lanes,
+//   sib_lanes: those of a row of the experts and of the sibling; 8 for q4_0 / q4_1 rows of K 128 (8 ints), whose warps
+//   then quantize y together (coop, see mmvq_quant_y_dot): the 16-lane tree only adds the idle lanes' zeros first, so the
+//   sums are the same
+template <ggml_type type, ggml_type sib_type, int lanes, int sib_lanes, int nwarps>
 __launch_bounds__(nwarps*WARP_SIZE, 64/nwarps)
 static __global__ void mul_mat_vec_q_short_ar_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion,
         float * dst_ptr, const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const ggml_cuda_ar_fold_moe_args m) {
-    constexpr int rows_per_warp   = WARP_SIZE / lanes;
-    constexpr int rows_per_thread = MMVQ_SHORT_AR_ROWS / rows_per_warp;
     static_assert(sib_type == type || sib_type == GGML_TYPE_Q8_0, "a sibling of its own type or q8_0");
+    static_assert(sib_type != type || sib_lanes == lanes, "a sibling of its own type takes its lanes");
 
     // warp n_used is the sibling
     const int  channel = threadIdx.y;
@@ -1834,28 +1902,17 @@ static __global__ void mul_mat_vec_q_short_ar_moe(
     float       * GGML_CUDA_RESTRICT dst = sib ? fusion.sib_dst : dst_ptr + channel*stride_channel_dst;
     const uint32_t channel_x = sib ? 0 : ids[channel];
 
-    const int lane = threadIdx.x % lanes;
-    const int r0   = MMVQ_SHORT_AR_ROWS*blockIdx.x;
-
-    // y quantized and the rows summed as the quant_y path of mul_mat_vec_q_short does
-    float tmp[rows_per_thread] = { 0.0f };
-    const int row0  = r0 + threadIdx.x / lanes;
+    const int r0    = MMVQ_SHORT_AR_ROWS*blockIdx.x;
     const int nrows = MMVQ_SHORT_AR_ROWS*gridDim.x;
-    if (sib_type != type && sib) {
-        mmvq_quant_y_dot<sib_type>(tmp, vx, vy, lane, ncols_x, channel_x, stride_channel_x, stride_row_x, row0, rows_per_warp, nrows);
-    } else {
-        mmvq_quant_y_dot<type>(tmp, vx, vy, lane, ncols_x, channel_x, stride_channel_x, stride_row_x, row0, rows_per_warp, nrows);
-    }
 
+    constexpr bool coop = lanes < MMVQ_SHORT_LANES;
     __shared__ float sums[nwarps][MMVQ_SHORT_AR_ROWS];
-#pragma unroll
-    for (int i = 0; i < rows_per_thread; ++i) {
-        tmp[i] = warp_reduce_sum<lanes>(tmp[i]);
-        if (lane == 0) {
-            const int r = threadIdx.x / lanes + i*rows_per_warp;
-            dst[r0 + r]      = tmp[i];
-            sums[channel][r] = tmp[i];
-        }
+    if (sib_type != type && sib) {
+        mmvq_short_ar_moe_rows<sib_type, sib_lanes, coop>(sums[channel], dst, vx, vy, ncols_x, channel_x, stride_channel_x,
+            stride_row_x, r0, nrows);
+    } else {
+        mmvq_short_ar_moe_rows<type, lanes, coop>(sums[channel], dst, vx, vy, ncols_x, channel_x, stride_channel_x,
+            stride_row_x, r0, nrows);
     }
     __syncthreads();
 
@@ -2443,12 +2500,35 @@ static void mul_mat_vec_q_short_launch_lanes(
             const dim3 block_nums(nrows_x / MMVQ_SHORT_AR_ROWS, 1, 1);
             const dim3 block_dims(WARP_SIZE, nchannels_dst + 1, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
-            if (nchannels_dst + 1 <= 9) {
-                ggml_cuda_kernel_launch(mul_mat_vec_q_short_ar_moe<type, sib_type, lanes, 9>, launch_params, vx, vy, ids, fusion, dst, ncols_x,
-                    nchannels_y, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst, m);
-            } else {
-                ggml_cuda_kernel_launch(mul_mat_vec_q_short_ar_moe<type, sib_type, lanes, MMVQ_SHORT_AR_MAX_EXPERTS + 1>, launch_params, vx, vy, ids,
-                    fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst, m);
+            const auto launch = [&](auto lanes_tag, auto sib_lanes_tag) {
+                constexpr int l = decltype(lanes_tag)::value;
+                constexpr int s = decltype(sib_lanes_tag)::value;
+                if (nchannels_dst + 1 <= 9) {
+                    ggml_cuda_kernel_launch(mul_mat_vec_q_short_ar_moe<type, sib_type, l, s, 9>, launch_params, vx, vy, ids, fusion,
+                        dst, ncols_x, nchannels_y, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst, m);
+                } else {
+                    ggml_cuda_kernel_launch(mul_mat_vec_q_short_ar_moe<type, sib_type, l, s, MMVQ_SHORT_AR_MAX_EXPERTS + 1>,
+                        launch_params, vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_channel_x,
+                        stride_channel_y, stride_channel_dst, m);
+                }
+            };
+            // q4_0 / q4_1 rows of K 128 (8 ints) take 8 lanes: 4 rows a warp pass, no idle lanes
+            bool launched = false;
+            if constexpr (lanes == MMVQ_SHORT_LANES && type != GGML_TYPE_Q8_0) {
+                constexpr int half_lanes = MMVQ_SHORT_LANES/2;
+                static_assert(4*WARP_SIZE/ggml_cuda_type_traits<type>::qk * (ggml_cuda_type_traits<type>::qi/get_vdr_mmvq(type)) ==
+                    half_lanes, "a row of 4*WARP_SIZE in 8 lanes");
+                if (ncols_x == 4*WARP_SIZE) {
+                    if constexpr (sib_type == type) {
+                        launch(std::integral_constant<int, half_lanes>{}, std::integral_constant<int, half_lanes>{});
+                    } else {
+                        launch(std::integral_constant<int, half_lanes>{}, std::integral_constant<int, lanes>{});
+                    }
+                    launched = true;
+                }
+            }
+            if (!launched) {
+                launch(std::integral_constant<int, lanes>{}, std::integral_constant<int, lanes>{});
             }
             *fold->ar_pushed = true;
             return;
