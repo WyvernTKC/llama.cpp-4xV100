@@ -926,6 +926,7 @@ struct llama_model {
     struct ggml_tensor * per_layer_tok_embd   = nullptr;
     struct ggml_tensor * per_layer_tok_embd_s = nullptr; // optional scalar scale of an FP8 table
     float per_layer_tok_embd_scale            = 1.0f;    // value of per_layer_tok_embd_s, read after load
+    bool  per_layer_tok_embd_split            = false;   // -sm tensor: the table is on the devices, its columns split like the K of ple_key
 
     // limite value embeddings
     struct ggml_tensor * value_embd = nullptr;
@@ -1137,6 +1138,7 @@ struct llama_model_base : public llama_model {
     const int TENSOR_ALLOW_RESHAPE;
     const int TENSOR_READ_LAZY;
     const int TENSOR_NO_SCALE;
+    const int TENSOR_LAYER_DEVICE;
 
     explicit llama_model_base(const llama_model_params & params);
     virtual ~llama_model_base() = default;

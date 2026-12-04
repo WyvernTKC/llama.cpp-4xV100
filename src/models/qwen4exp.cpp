@@ -202,7 +202,15 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     const bool mtp_only = hparams.n_layer_nextn > 0 && ml.get_weight("blk.0.hc_attn_norm.weight") == nullptr;
     const int trunk_flags = mtp_only ? TENSOR_NOT_REQUIRED : 0;
 
-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, trunk_flags);
+    // LLAMA_TOK_EMBD_ON_GPU=1 under -sm tensor: the input embeddings go to the devices (mirrored) instead of host memory;
+    //   a token then runs as one graph split, with no CPU split before the layers
+    bool tok_embd_dev = false;
+    {
+        const char * env = getenv("LLAMA_TOK_EMBD_ON_GPU");
+        tok_embd_dev = env != nullptr && atoi(env) != 0 && split_mode() == LLAMA_SPLIT_MODE_TENSOR;
+    }
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab },
+                             trunk_flags | (tok_embd_dev ? TENSOR_LAYER_DEVICE : 0));
 
     // there is no output_norm: the final hyper-connection mixer carries it
     // the gammas load as [n_embd, hc] so the grouped norm multiplies them without a graph reshape
@@ -242,8 +250,15 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             ple_rows = ple_w->tensor->ne[1];
         }
 
+        // LLAMA_PLE_ON_GPU=1 under -sm tensor: the table goes to the devices, each with a slice of every row's columns,
+        //   instead of host memory; ple_key and ple_value then split their K the same way and all-reduce
+        {
+            const char * env = getenv("LLAMA_PLE_ON_GPU");
+            per_layer_tok_embd_split = env != nullptr && atoi(env) != 0 && split_mode() == LLAMA_SPLIT_MODE_TENSOR;
+        }
         per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
-                                           { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
+                                           { hparams.ple_head_dim, ple_rows },
+                                           per_layer_tok_embd_split ? TENSOR_LAYER_DEVICE : TENSOR_READ_LAZY);
         // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
         per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
         if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {

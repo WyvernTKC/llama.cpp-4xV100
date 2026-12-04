@@ -4790,6 +4790,27 @@ static uint8_t * ggml_backend_meta_buffer_stage(ggml_backend_buffer_t buffer) {
     return buf_ctx->stage ? (uint8_t *) ggml_backend_buffer_get_base(buf_ctx->stage.get()) : nullptr;
 }
 
+// A 2-D upload of narrow rows (a column slice of a table with short rows, the PLE table of Qwen4: 34 bytes) moves one
+//   row per DMA descriptor, ~0.3 GB/s on PCIe 3. Where the device's rows are back to back, pack them on the host and
+//   copy them as one block instead. Synchronous; false if the part is not such a copy.
+static bool ggml_backend_meta_set_narrow_rows(ggml_tensor * simple_tensor, const void * data, size_t data_off, size_t simple_off,
+        size_t nbytes, size_t n_rows, size_t stride_simple, size_t stride_data) {
+    if (nbytes == 0 || nbytes >= 512 || n_rows < 4096 || stride_simple != nbytes || stride_data == nbytes) {
+        return false;
+    }
+    const size_t rows_per_pack = std::max<size_t>(1, (size_t(64) << 20) / nbytes);
+    std::vector<uint8_t> pack(std::min(n_rows, rows_per_pack) * nbytes);
+    for (size_t r0 = 0; r0 < n_rows; r0 += rows_per_pack) {
+        const size_t n = std::min(rows_per_pack, n_rows - r0);
+        const uint8_t * src = (const uint8_t *) data + data_off + r0*stride_data;
+        for (size_t r = 0; r < n; r++) {
+            memcpy(pack.data() + r*nbytes, src + r*stride_data, nbytes);
+        }
+        ggml_backend_tensor_set(simple_tensor, pack.data(), simple_off + r0*nbytes, n*nbytes);
+    }
+    return true;
+}
+
 static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
@@ -4815,6 +4836,9 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
         ggml_backend_meta_buffer_copy_run(buffer, n_bufs, size, ggml_backend_meta_copy_parts(tensor, split_state, n_bufs, offset, size),
                 [&](const ggml_backend_meta_copy_part & p) {
             ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, p.j);
+            if (ggml_backend_meta_set_narrow_rows(simple_tensor, data, p.data_off, p.simple_off, p.nbytes, p.n_rows, p.stride_simple, p.stride_data)) {
+                return;
+            }
             ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + p.data_off, p.simple_off, p.nbytes, p.n_rows, p.stride_simple, p.stride_data);
         });
         return;
@@ -5693,6 +5717,14 @@ static void ggml_backend_meta_set_tensor_async_dev(ggml_tensor * tensor, const v
     for (size_t jj = 0; jj < j; jj++) {
         offset_j += ggml_backend_meta_buffer_simple_tensor(tensor, jj)->nb[axis + 1];
     }
+    if (chunk_size_j < 512 && i_stop - i_start >= 4096 && chunk_size_j != chunk_size_full) {
+        // narrow rows: packed on the host after the copies already queued on this device
+        ggml_backend_synchronize(backend_j);
+        if (ggml_backend_meta_set_narrow_rows(simple_tensor, data, offset_j, i_start*chunk_size_j, chunk_size_j,
+                i_stop - i_start, chunk_size_j, chunk_size_full)) {
+            return;
+        }
+    }
     ggml_backend_tensor_set_2d_async(backend_j, simple_tensor, (const char *) data + offset_j,
         i_start*chunk_size_j, chunk_size_j,
         i_stop - i_start, chunk_size_j, chunk_size_full);
@@ -5723,6 +5755,13 @@ static void ggml_backend_meta_set_tensor_async_impl(ggml_backend_t backend, ggml
     if (split_state.n_segments != 1 || split_state.nr[0] != 1) {
         for (const auto & p : ggml_backend_meta_copy_parts(tensor, split_state, n_backends, offset, size)) {
             if (p.nbytes > 0 && p.n_rows > 0) {
+                if (p.nbytes < 512 && p.n_rows >= 4096 && p.stride_simple == p.nbytes) {
+                    ggml_backend_synchronize(backend_j(p.j));
+                    if (ggml_backend_meta_set_narrow_rows(ggml_backend_meta_buffer_simple_tensor(tensor, p.j), data, p.data_off,
+                            p.simple_off, p.nbytes, p.n_rows, p.stride_simple, p.stride_data)) {
+                        continue;
+                    }
+                }
                 ggml_backend_tensor_set_2d_async(backend_j(p.j), ggml_backend_meta_buffer_simple_tensor(tensor, p.j),
                     (const char *) data + p.data_off, p.simple_off, p.nbytes, p.n_rows, p.stride_simple, p.stride_data);
             }

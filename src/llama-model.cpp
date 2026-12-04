@@ -484,6 +484,27 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
     }
 
+    // a PLE table on the devices: each device keeps the columns that its slice of ple_key's K reads, one head of it
+    if (ud->model->per_layer_tok_embd_split && tensor_name == "per_layer_token_embd.weight") {
+        const ggml_tensor * ple_key = nullptr;
+        for (const auto & layer : ud->model->layers) {
+            if (layer.ple_key != nullptr) {
+                ple_key = layer.ple_key;
+                break;
+            }
+        }
+        GGML_ASSERT(ple_key != nullptr);
+        ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(ple_key, userdata);
+        GGML_ASSERT(ss.axis == GGML_BACKEND_SPLIT_AXIS_0 && ss.n_segments == 1);
+        int64_t ne_sum = 0;
+        for (size_t j = 0; j < ud->n_devices; j++) {
+            ne_sum += ss.ne[j];
+        }
+        GGML_ASSERT(ne_sum == tensor->ne[0]);
+        ss.nr[0] = 1;
+        return ss;
+    }
+
     static const std::regex pattern_q_weight        ("blk\\.\\d*\\.attn_q.weight");
     // (attn_k_ctx / attn_v_ctx: the K/V of the target context in Inkling 2's DSpark head, split like K/V)
     static const std::regex pattern_kv_weight       ("blk\\.\\d*\\.attn_(k|v)(_ctx)?\\.weight");
@@ -535,6 +556,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_ssm_alpha       ("blk\\.\\d*\\.ssm_alpha.weight");
     static const std::regex pattern_ssm_beta        ("blk\\.\\d*\\.ssm_beta.weight");
     static const std::regex pattern_ssm_beta_alpha  ("blk\\.\\d*\\.ssm_ba.weight");
+    static const std::regex pattern_ple_kv          ("blk\\.\\d*\\.ple_(key|value)\\.weight");
     static const std::regex pattern_ssm_beta_alpha_cat("blk\\.\\d*\\.ssm_beta_alpha.weight");
     static const std::regex pattern_r_cache         ("cache_r_l\\d*");
     static const std::regex pattern_ple_r_cache     ("cache_ple_r_l\\d*");
@@ -805,6 +827,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         //   hparams to split by and are small, so replicate them
         if (tensor_name.compare(0, 4, "blk.") == 0 && std::stoul(tensor_name.substr(4)) >= hparams.n_layer_all) {
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
+        }
+        // ple_key / ple_value read a PLE table split over the devices: K split head by head, both like ple_key
+        if (ud->model->per_layer_tok_embd_split && std::regex_match(tensor_name, pattern_ple_kv)) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ple_key.weight");
         }
         // page statistics of page-sparse decode [4*d, n_head_kv, n_page] go with the K cache: split by kv head where
         //   it is split by head, mirrored where it is mirrored
@@ -1159,6 +1185,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     // if a model has fused tensors they need to be separated into "segments", see the comments on ggml_backend_meta_split_state struct
     auto get_split_segments = [&](int axis, uint32_t il) -> std::vector<std::pair<int64_t, uint32_t>> {
+        if (ud->model->per_layer_tok_embd_split && std::regex_match(tensor_name, pattern_ple_kv)) {
+            // K is the PLE heads one after the other
+            GGML_ASSERT(axis == 0 && tensor->ne[0] == (int64_t) hparams.ple_head_dim * hparams.ple_n_heads);
+            return {{(int64_t) hparams.ple_head_dim, hparams.ple_n_heads}};
+        }
         if (is_inkling2 && std::regex_match(tensor_name, pattern_s_cache)) {
             // the conv history of k, then that of v
             const int64_t kv_state_size = (hparams.n_shortconv_l_cache - 1) * hparams.n_embd_k_gqa(il);
@@ -1437,6 +1468,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     auto get_split_granularity = [&](int64_t blck_size, size_t type_size, uint32_t il, const std::vector<std::pair<int64_t, uint32_t>> & segments,
             bool offloaded) -> std::vector<int64_t> {
+        if (ud->model->per_layer_tok_embd_split && std::regex_match(tensor_name, pattern_ple_kv)) {
+            // whole blocks of the weight and of the table, nothing coarser: a head has only 128 columns
+            const int64_t g = std::lcm(blck_size, (int64_t) ggml_blck_size(ud->model->per_layer_tok_embd->type));
+            return std::vector<int64_t>(segments.size(), g);
+        }
         // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
         {
             // per-head graph inputs are shared by all layers, they need the head granularity of the recurrent layers
@@ -3409,8 +3445,13 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
+    // an input tensor the model wants on the devices goes with the first layer
+    const buft_list_t * buft_list_input = pimpl->dev_input.buft_list;
+    if ((flags & llama_model_loader::TENSOR_LAYER_DEVICE) && tn.bid == -1 && !pimpl->dev_layer.empty()) {
+        buft_list_input = pimpl->dev_layer.at(0).buft_list;
+    }
     ggml_tensor * t = ml.create_tensor(
-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+        hparams, &pimpl->cpu_buft_list, buft_list_input, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
@@ -5201,7 +5242,8 @@ llama_model_base::llama_model_base(const struct llama_model_params & params) : l
     TENSOR_SKIP_IF_VIRTUAL(llama_model_loader::TENSOR_SKIP_IF_VIRTUAL),
     TENSOR_ALLOW_RESHAPE  (llama_model_loader::TENSOR_ALLOW_RESHAPE),
     TENSOR_READ_LAZY      (llama_model_loader::TENSOR_READ_LAZY),
-    TENSOR_NO_SCALE       (llama_model_loader::TENSOR_NO_SCALE) {}
+    TENSOR_NO_SCALE       (llama_model_loader::TENSOR_NO_SCALE),
+    TENSOR_LAYER_DEVICE   (llama_model_loader::TENSOR_LAYER_DEVICE) {}
 
 ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     GGML_ASSERT(ml != nullptr);
