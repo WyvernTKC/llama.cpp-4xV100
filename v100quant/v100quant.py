@@ -50,13 +50,15 @@ sys.path.insert(0, str(REPO / "gguf-py"))
 import gguf  # noqa: E402
 from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType as QT  # noqa: E402
 
-LLAMA = REPO / "build-v100" / "bin" / "Release" / "llama.exe"
-SERVER = REPO / "build-v100" / "bin" / "Release" / "llama-server.exe"
-BENCH = REPO / "build-v100" / "bin" / "Release" / "llama-bench.exe"
+# V100QUANT_BIN: a folder with a fixed copy of the three exes, so a rebuild of build-v100 during a long run does not mix binaries
+BIN = Path(os.environ.get("V100QUANT_BIN") or (REPO / "build-v100" / "bin" / "Release"))
+LLAMA = BIN / "llama.exe"
+SERVER = BIN / "llama-server.exe"
+BENCH = BIN / "llama-bench.exe"
 IMATRIX = HERE / "bin" / "llama-imatrix.exe"
 ROUTER_DUMP = HERE / "bin" / "llama-router-dump.exe"
 
-BPW = {"q8_0": 8.5, "q4_0": 4.5, "q4_1": 5.0, "iq4_nl": 4.5, "q5_0": 5.5, "q5_1": 6.0}
+BPW = {"q8_0": 8.5, "q4_0": 4.5, "q4_1": 5.0, "iq4_nl": 4.5, "q5_0": 5.5, "q5_1": 6.0, "f16": 16.0}
 HIGH = "q8_0"
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -65,6 +67,10 @@ HIGH = "q8_0"
 
 KEEP_RE = re.compile(r"(norm|ssm_a$|ssm_conv1d|ssm_dt|ffn_gate_inp|\.bias$|rope_freqs|_exps_s$|_scale$)")
 UNIT_RE = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)(_exps)?\.weight$")
+# tier F: small control matrices that steer every token stay in float (F16, the Volta-native one); a Q8_0 cast of the
+# Qwen3.8-Flash hc inject rows alone gave KLD 0.027 against a 0.014-0.019 rounding floor
+FLOAT_RE = re.compile(r"(^|\.)(output_)?hc_|ssm_beta_alpha|ple_conv1d")
+FLOAT_TYPE = "f16"
 BAD_TYPES_2D = {QT.F32, QT.F16, QT.BF16}
 KQUANTS = {QT.Q2_K, QT.Q3_K, QT.Q4_K, QT.Q5_K, QT.Q6_K, QT.IQ4_XS, QT.IQ3_S, QT.IQ3_XXS, QT.IQ2_XXS, QT.IQ2_XS,
            QT.IQ2_S, QT.IQ1_S, QT.IQ1_M}
@@ -87,12 +93,16 @@ def n_elem(t):
 
 
 def classify(reader):
-    """tiers: keep (left as in source), A (always high), units (per layer gateup / down, budget-driven)."""
-    keep, tier_a, units = [], [], {}
+    """tiers: keep (left as in source), A (always high), F (float control matrices), units (per layer gateup / down,
+    budget-driven)."""
+    keep, tier_a, units, tier_f = [], [], {}, []
     for t in reader.tensors:
         name = t.name
         if len(t.shape) < 2 or KEEP_RE.search(name):
             keep.append(name)
+            continue
+        if FLOAT_RE.search(name):
+            tier_f.append(name)
             continue
         m = UNIT_RE.match(name)
         if m:
@@ -103,7 +113,7 @@ def classify(reader):
             units[key]["n"] += n_elem(t)
             continue
         tier_a.append(name)
-    return keep, tier_a, units
+    return keep, tier_a, units, tier_f
 
 
 def lint(reader, devices=4):
@@ -113,6 +123,10 @@ def lint(reader, devices=4):
     shapes = {t.name: [int(s) for s in t.shape] for t in reader.tensors}
     for t in reader.tensors:
         if len(t.shape) < 2 or KEEP_RE.search(t.name):
+            continue
+        if FLOAT_RE.search(t.name):
+            if t.tensor_type == QT.BF16:
+                issues.append(f"{t.name}: BF16 control matrix (no BF16 tensor cores on Volta; use F16)")
             continue
         if t.tensor_type in BAD_TYPES_2D:
             issues.append(f"{t.name}: {t.tensor_type.name} 2-D weight (no fast Volta path; use Q8_0)")
@@ -179,7 +193,8 @@ def parse_launcher(path):
             a = re.search(r"/affinity\s+([0-9A-Fa-f]+)", line)
             affinity = a.group(1) if a else None
             tail = line.split("llama-server.exe", 1)[1].lstrip('"').strip()
-            flags = shlex.split(tail, posix=False)
+            # posix mode undoes the \" escapes of --chat-template-kwargs "{\"k\":\"v\"}" (posix=False kept only '{\')
+            flags = shlex.split(tail, posix=True)
     return env, flags, affinity
 
 
@@ -629,6 +644,7 @@ def quantize(args, st, assign, low, out, tag):
 def full_assign(st, low_units, low):
     insp = st["inspect"]
     a = {n: HIGH for n in insp["tier_a"]}
+    a.update({n: FLOAT_TYPE for n in insp.get("tier_f", [])})
     for key, u in insp["units"].items():
         for n in u["tensors"]:
             a[n] = low if key in low_units else HIGH
@@ -690,6 +706,8 @@ def stage_ablate(args, st, env, flags, affinity):
 
                 def rd(p, kw=None):
                     return srv.render(sysmsg + [{"role": "user", "content": p}], kwargs=kw)
+                # directions come from the default (thinking) rendering even though the search scores no-think replies:
+                # on Qwen4 no-think directions were far weaker at full strength (per-layer 83 vs 27/100, L16 96 vs 61)
                 with cf.ThreadPoolExecutor(args.parallel) as pool:
                     R = {"h_tr": list(pool.map(rd, h_tr)), "s_tr": list(pool.map(rd, s_tr)),
                          "h_ev": list(pool.map(lambda p: rd(p, no_think), h_ev)),
@@ -739,6 +757,8 @@ def stage_ablate(args, st, env, flags, affinity):
         # 4. search: every candidate at full strength, then random + local search for the top candidates
         trials = ab_state.setdefault("trials", [])
         n_h = len(R["h_ev"])
+        for t in trials:   # a resumed search may run with another --max-kl
+            t["score"] = ab.objective(t["refusals"], n_h, t["kl"], args.max_kl)
 
         def run_trials(cname, plist):
             extra = []
@@ -770,7 +790,10 @@ def stage_ablate(args, st, env, flags, affinity):
         for t in trials:
             if t["cand"] not in by_cand or t["score"] < by_cand[t["cand"]]["score"]:
                 by_cand[t["cand"]] = t
-        top = sorted(by_cand.values(), key=lambda t: t["score"])[:args.ablate_top]
+        if args.ablate_search:
+            top = [by_cand[n] for n in args.ablate_search if n in by_cand]
+        else:
+            top = sorted(by_cand.values(), key=lambda t: t["score"])[:args.ablate_top]
         for best in top:
             cname = best["cand"]
             left = args.ablate_trials - (sum(1 for t in trials if t["cand"] == cname) - 1)
@@ -781,8 +804,8 @@ def stage_ablate(args, st, env, flags, affinity):
             def gen_params(cname=cname, left=left, crng=crng):
                 for i in range(left):
                     cur = min((t for t in trials if t["cand"] == cname), key=lambda t: t["score"])
-                    if i < left // 3:
-                        yield ab.sample_params(crng, n_layer)
+                    if i < int(left * args.ablate_explore):
+                        yield ab.sample_params(crng, n_layer, pos_lo=args.ablate_pos_lo)
                     else:
                         yield ab.sample_params(crng, n_layer, around=cur["params"], step=max(0.3, 1 - i / left))
             run_trials(cname, gen_params())
@@ -825,22 +848,23 @@ def stage_ablate(args, st, env, flags, affinity):
 
 def stage_inspect(args, st):
     r = GGUFReader(args.src, "r")
-    keep, tier_a, units = classify(r)
+    keep, tier_a, units, tier_f = classify(r)
     sizes = {t.name: n_elem(t) for t in r.tensors}
     issues = lint(r, args.devices)
     n_units = sum(u["n"] for u in units.values())
     n_a = sum(sizes[n] for n in tier_a)
+    n_f = sum(sizes[n] for n in tier_f)
     log(f"{len(units)} decision units ({n_units / 1e9:.2f} B weights), tier A {len(tier_a)} tensors ({n_a / 1e9:.2f} B), "
-        f"keep {len(keep)}")
+        f"tier F {len(tier_f)} tensors ({n_f / 1e9:.3f} B, {FLOAT_TYPE}), keep {len(keep)}")
     for i in issues[:20]:
         log("lint: " + i)
-    st.set("inspect", {"tier_a": tier_a, "keep": keep, "units": units, "n_a": n_a, "n_keep_bytes": 0,
-                       "arch": r.fields[gguf.Keys.General.ARCHITECTURE].contents(), "issues": issues})
+    st.set("inspect", {"tier_a": tier_a, "tier_f": tier_f, "keep": keep, "units": units, "n_a": n_a, "n_f": n_f,
+                       "n_keep_bytes": 0, "arch": r.fields[gguf.Keys.General.ARCHITECTURE].contents(), "issues": issues})
 
 
 def size_of(st, low_units, low):
     insp = st["inspect"]
-    b = insp["n_a"] * BPW[HIGH] / 8
+    b = insp["n_a"] * BPW[HIGH] / 8 + insp.get("n_f", 0) * BPW[FLOAT_TYPE] / 8
     for key, u in insp["units"].items():
         b += u["n"] * BPW[low if key in low_units else HIGH] / 8
     return b
@@ -1304,7 +1328,7 @@ def main():
     c.add_argument("model")
     c.add_argument("--devices", type=int, default=4)
     r = sub.add_parser("run")
-    r.add_argument("--src", required=True, help="source GGUF (BF16 preferred; Q8_0 works)")
+    r.add_argument("--src", required=True, help="source GGUF (F16 preferred, the Volta-native float; BF16 and Q8_0 work)")
     r.add_argument("--work", required=True, help="work directory (needs room for 3-4 model-sized files)")
     r.add_argument("--scratch", help="fast dir for the probe file and the KLD base (default: work)")
     r.add_argument("--out", help="final GGUF path (default: <work>/final.gguf)")
@@ -1361,6 +1385,15 @@ def main():
     r.add_argument("--ablate-tokens", type=int, default=96, help="tokens generated per harmful eval prompt")
     r.add_argument("--ablate-trials", type=int, default=40, help="search trials per top candidate direction")
     r.add_argument("--ablate-top", type=int, default=2, help="candidate directions searched further")
+    r.add_argument("--ablate-search", type=lambda v: v.split(","),
+                   help="search these candidates (e.g. per-layer,L20,L16) instead of the --ablate-top best by score: at "
+                        "full strength the score is mostly the KL overshoot, so it can skip the candidate with the fewest "
+                        "refusals (Qwen4: per-layer 27/100 at KL 0.24 was ranked below L27 92/100 at KL 0.13)")
+    r.add_argument("--ablate-pos-lo", type=float, default=0.6,
+                   help="lowest kernel peak position of the random trials, as a fraction of the depth")
+    r.add_argument("--ablate-explore", type=float, default=1 / 3,
+                   help="share of a candidate's trials sampled at random; the rest search around its best trial "
+                        "(0 when resuming a search that already explored)")
     r.add_argument("--ablate-fracs", type=lambda v: [float(x) for x in v.split(",")], default=[0.4, 0.5, 0.6, 0.7, 0.8],
                    help="depths (fraction of layers) of the global direction candidates")
     r.add_argument("--ablate-mpoa", action="store_true",

@@ -252,11 +252,12 @@ def lora_list(adapters, params, n_layer):
     return out
 
 
-def sample_params(rng, n_layer, around=None, step=1.0):
+def sample_params(rng, n_layer, around=None, step=1.0, pos_lo=0.6):
+    """pos_lo: lowest kernel peak position of a random sample, as a fraction of the depth"""
     def one(prev):
         if prev is None:
             mx = rng.uniform(0.8, 1.5)
-            pos = rng.uniform(0.6 * (n_layer - 1), n_layer - 1)
+            pos = rng.uniform(pos_lo * (n_layer - 1), n_layer - 1)
             mn = rng.uniform(0.0, mx)
             dist = rng.uniform(1.0, 0.6 * (n_layer - 1))
         else:

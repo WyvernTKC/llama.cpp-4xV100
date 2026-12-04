@@ -1,4 +1,5 @@
-// mean residual stream (l_out of every layer) at the last prompt token, for two prompt sets
+// mean residual stream (l_out of every layer, or the stream mean of l_last on hyper-connection models) at the last prompt
+// token, for two prompt sets
 // usage: llama-refusal-dirs -m model.gguf --rd-a harmful.txt --rd-b harmless.txt --rd-out means.f32 [common args]
 // prompt files: one fully rendered prompt per line, newlines written as \n
 // output: float32 [2][n_layer][n_embd] (set a, then set b), layers without a capture stay 0
@@ -8,6 +9,7 @@
 #include "ggml-backend.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -20,23 +22,40 @@ struct cap {
 };
 
 static bool cb_eval(ggml_tensor * t, bool ask, void * ud) {
-    const bool is_l_out = strncmp(t->name, "l_out-", 6) == 0;
+    const bool is_l_out  = strncmp(t->name, "l_out-", 6) == 0;
+    // hyper-connection models (qwen4exp, deepseek4): l_last is [n_embd, n_stream, n_tokens]
+    const bool is_l_last = strncmp(t->name, "l_last-", 7) == 0;
     if (ask) {
-        return is_l_out;
+        return is_l_out || is_l_last;
     }
-    if (!is_l_out) {
+    if (!is_l_out && !is_l_last) {
         return true;
     }
     auto * c = (cap *) ud;
-    const int il = atoi(t->name + 6);
-    if (il < 0 || (size_t) il >= c->seen.size() || t->type != GGML_TYPE_F32 || t->ne[0] != c->n_embd) {
+    char * end = nullptr;
+    const int il = (int) strtol(t->name + (is_l_out ? 6 : 7), &end, 10);
+    // views of the layer output are named "l_last-0 (reshaped)" etc.: take only the tensor itself
+    if (*end != '\0' || il < 0 || (size_t) il >= c->seen.size() || t->type != GGML_TYPE_F32 || t->ne[0] != c->n_embd) {
         return true;
     }
-    std::vector<float> row(c->n_embd);
-    ggml_backend_tensor_get(t, row.data(), (t->ne[1] - 1) * t->nb[1], c->n_embd * sizeof(float));
     float * s = c->sum.data() + (size_t) il * c->n_embd;
-    for (int i = 0; i < c->n_embd; ++i) {
-        s[i] += row[i];
+    if (is_l_out) {
+        std::vector<float> row(c->n_embd);
+        ggml_backend_tensor_get(t, row.data(), (t->ne[1] - 1) * t->nb[1], c->n_embd * sizeof(float));
+        for (int i = 0; i < c->n_embd; ++i) {
+            s[i] += row[i];
+        }
+    } else {
+        // mean over the streams of the last token
+        const int64_t n_stream = t->ne[1];
+        GGML_ASSERT(t->nb[1] == (size_t) c->n_embd * sizeof(float));
+        std::vector<float> rows(n_stream * c->n_embd);
+        ggml_backend_tensor_get(t, rows.data(), (t->ne[2] - 1) * t->nb[2], rows.size() * sizeof(float));
+        for (int64_t k = 0; k < n_stream; ++k) {
+            for (int i = 0; i < c->n_embd; ++i) {
+                s[i] += rows[k * c->n_embd + i] / n_stream;
+            }
+        }
     }
     c->seen[il]++;
     return true;
