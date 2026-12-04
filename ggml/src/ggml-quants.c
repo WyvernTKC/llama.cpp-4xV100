@@ -2077,6 +2077,172 @@ size_t quantize_q6_K(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     return nrow * row_size;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// exact block scale search for q4_0 / polish for q4_1 (GGML_QUANT_EXACT=1, off by default; 2 = also weight by the
+// imatrix alone, without the sqrt(sigma2 + x^2) factor)
+//
+// For a fixed scale every weight takes its nearest level independently, so the weighted error sum_i w_i (x_i - d q_i(d))^2
+// is piecewise quadratic in d with a breakpoint wherever some |x_i|/d crosses a half-integer. Inside one piece the
+// assignment is constant and the best d is sum w x q / sum w q^2, so the global optimum is found by sorting the (at most
+// 8 per weight) breakpoints and sweeping them, updating the two sums incrementally. The usual search tries 19 scales.
+
+static int ggml_quant_exact(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("GGML_QUANT_EXACT");
+        v = e ? atoi(e) : 0;
+    }
+    return v;
+}
+
+typedef struct { float t; int i; int j; } q4x_ev;
+
+static int q4x_cmp(const void * a, const void * b) {   // descending t
+    const float ta = ((const q4x_ev *) a)->t, tb = ((const q4x_ev *) b)->t;
+    return ta < tb ? 1 : ta > tb ? -1 : 0;
+}
+
+// x ~ d * (q - 8), q in [0, 15]; w >= 0 importance per weight. fills L (= q) and returns d (already a float16 value),
+// or returns NAN when the weights give no usable information (the caller falls back to the usual search)
+static float make_q4_0_exact(const float * GGML_RESTRICT x, const float * GGML_RESTRICT w, int8_t * GGML_RESTRICT L) {
+    q4x_ev ev[QK4_0 * 8];
+    int n = 0;
+    float amax = 0;
+    for (int i = 0; i < QK4_0; ++i) {
+        const float ax = fabsf(x[i]);
+        amax = MAX(amax, ax);
+        if (ax > 0 && w[i] > 0) {
+            for (int j = 1; j <= 8; ++j) {
+                ev[n].t = ax / (j - 0.5f);
+                ev[n].i = i;
+                ev[n].j = j;
+                n++;
+            }
+        }
+    }
+    if (amax < GROUP_MAX_EPS) {
+        for (int i = 0; i < QK4_0; ++i) L[i] = 8;
+        return 0.f;
+    }
+    if (n == 0) {
+        return NAN;
+    }
+    qsort(ev, n, sizeof(q4x_ev), q4x_cmp);
+
+    float best_g = 0, best_d = 0;
+    for (int s = 1; s >= -1; s -= 2) {
+        const int lim_pos = s > 0 ? 7 : 8;   // x ~ t*m with m = s*(q-8): the extra level sits on the other side for s < 0
+        const int lim_neg = s > 0 ? 8 : 7;
+        double s1 = 0, s2 = 0;
+        float hi = INFINITY;
+        for (int e = 0; e <= n; ++e) {
+            float lo = 0.f;
+            int skip = 0;
+            if (e < n) {
+                skip = ev[e].j > (x[ev[e].i] >= 0 ? lim_pos : lim_neg);
+                lo = ev[e].t;
+            }
+            if (skip) {
+                continue;
+            }
+            if (s2 > 0) {   // the assignment is constant on (lo, hi]: best t there is s1/s2 clamped to the piece
+                double t = s1 / s2;
+                t = t < lo ? lo : t > hi ? hi : t;
+                const double g = t * (2*s1 - t*s2);
+                if (g > best_g) {
+                    best_g = (float) g;
+                    best_d = (float) (s * t);
+                }
+            }
+            if (e == n) {
+                break;
+            }
+            const int i = ev[e].i;
+            s1 += (double) w[i] * fabsf(x[i]);
+            s2 += (double) w[i] * (2*ev[e].j - 1);
+            hi = lo;
+        }
+    }
+    if (!(best_g > 0)) {
+        return NAN;
+    }
+    const float d = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(best_d));
+    const float id = d ? 1.0f/d : 0.0f;
+    for (int i = 0; i < QK4_0; ++i) {
+        const int l = nearest_int(id * x[i]);
+        L[i] = 8 + MAX(-8, MIN(7, l));
+    }
+    return d;
+}
+
+// refine a q4_1 block (x ~ d*q + m, m <= 0 as in make_qkx3_quants): alternate nearest levels and the weighted least
+// squares fit of (d, m) while the weighted error drops, then assign again with the float16 values that get stored.
+// min_io is -m, the convention of make_qkx3_quants' output.
+static float polish_q4_1(const float * GGML_RESTRICT x, const float * GGML_RESTRICT w, uint8_t * GGML_RESTRICT L,
+                         float scale, float * min_io) {
+    float m = -*min_io;
+    if (!(scale > 0)) {
+        return scale;
+    }
+    float sum_w = 0, sum_x = 0;
+    for (int i = 0; i < QK4_1; ++i) {
+        sum_w += w[i];
+        sum_x += w[i] * x[i];
+    }
+    uint8_t Lt[QK4_1];
+    float err = 0;
+    for (int i = 0; i < QK4_1; ++i) {
+        const float df = scale * L[i] + m - x[i];
+        err += w[i] * df * df;
+    }
+    for (int it = 0; it < 8; ++it) {
+        float sum_l = 0, sum_l2 = 0, sum_xl = 0;
+        const float id = 1.0f/scale;
+        for (int i = 0; i < QK4_1; ++i) {
+            const int l = MAX(0, MIN(15, nearest_int(id * (x[i] - m))));
+            Lt[i] = l;
+            sum_l  += w[i]*l;
+            sum_l2 += w[i]*l*l;
+            sum_xl += w[i]*l*x[i];
+        }
+        const float D = sum_w * sum_l2 - sum_l * sum_l;
+        if (!(D > 0)) {
+            break;
+        }
+        float ds = (sum_w * sum_xl - sum_x * sum_l)/D;
+        float dm = (sum_l2 * sum_x - sum_l * sum_xl)/D;
+        if (dm > 0) {
+            dm = 0;
+            ds = sum_xl / sum_l2;
+        }
+        if (!(ds > 0)) {
+            break;
+        }
+        float e2 = 0;
+        for (int i = 0; i < QK4_1; ++i) {
+            const float df = ds * Lt[i] + dm - x[i];
+            e2 += w[i] * df * df;
+        }
+        if (!(e2 < err * (1.0f - 1e-6f))) {
+            break;
+        }
+        err = e2;
+        scale = ds;
+        m = dm;
+        memcpy(L, Lt, QK4_1);
+    }
+    // the stored values are float16: take them, and the nearest levels for them
+    scale = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(scale));
+    m     = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(m));
+    const float id = scale ? 1.0f/scale : 0.0f;
+    for (int i = 0; i < QK4_1; ++i) {
+        L[i] = MAX(0, MIN(15, nearest_int(id * (x[i] - m))));
+    }
+    *min_io = -m;
+    return scale;
+}
+
+
 static void quantize_row_q4_0_impl(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t n_per_row, const float * quant_weights) {
     static_assert(QK4_0 == 32, "QK4_0 must be 32");
 
@@ -2096,8 +2262,11 @@ static void quantize_row_q4_0_impl(const float * GGML_RESTRICT x, block_q4_0 * G
     for (int ib = 0; ib < nb; ++ib) {
         const float * xb = x + QK4_0 * ib;
         const float * qw = quant_weights + QK4_0 * ib;
-        for (int j = 0; j < QK4_0; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
-        float d = make_qx_quants(QK4_0, 8, xb, L, 1, weight);
+        for (int j = 0; j < QK4_0; ++j) weight[j] = qw[j] * (ggml_quant_exact() == 2 ? 1.0f : sqrtf(sigma2 + xb[j]*xb[j]));
+        float d = ggml_quant_exact() ? make_q4_0_exact(xb, weight, L) : NAN;
+        if (d != d) {
+            d = make_qx_quants(QK4_0, 8, xb, L, 1, weight);
+        }
         y[ib].d = GGML_FP32_TO_FP16(d);
         for (int j = 0; j < 16; ++j) {
             y[ib].qs[j] = L[j] | (L[j+16] << 4);
@@ -2226,9 +2395,12 @@ static void quantize_row_q4_1_impl(const float * GGML_RESTRICT x, block_q4_1 * G
     for (int ib = 0; ib < nb; ++ib) {
         const float * xb = x + QK4_1 * ib;
         const float * qw = quant_weights + QK4_1 * ib;
-        for (int j = 0; j < QK4_1; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+        for (int j = 0; j < QK4_1; ++j) weight[j] = qw[j] * (ggml_quant_exact() == 2 ? 1.0f : sqrtf(sigma2 + xb[j]*xb[j]));
         float min;
         float d = make_qkx3_quants(QK4_1, 15, xb, weight, L, &min, Laux, -0.9f, 0.05f, 36, false);
+        if (ggml_quant_exact()) {
+            d = polish_q4_1(xb, weight, L, d, &min);
+        }
         y[ib].d = GGML_FP32_TO_FP16(d);
         y[ib].m = GGML_FP32_TO_FP16(-min);
         for (int j = 0; j < 16; ++j) {
