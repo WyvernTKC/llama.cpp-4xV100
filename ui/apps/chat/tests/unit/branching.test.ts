@@ -167,3 +167,12 @@ describe('filterByLeafNodeId with parallel tool calls', () => {
 		]);
 	});
 });
+
+describe('filterByLeafNodeId', () => {
+	it('keeps the path order for messages of the same timestamp', () => {
+		// every message of the chain has timestamp 0, as parallel tool results can
+		const ids = filterByLeafNodeId(linearChain(3), 'm3').map((message) => message.id);
+
+		expect(ids).toEqual(['m0', 'm1', 'm2', 'm3']);
+	});
+});
