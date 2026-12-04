@@ -96,6 +96,7 @@
 
 /.venv
 __pycache__/
+/v100quant/bin/
 */poetry.lock
 poetry.toml
 poetry.lock

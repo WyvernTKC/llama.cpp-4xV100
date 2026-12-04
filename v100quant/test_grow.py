@@ -1,0 +1,117 @@
+"""Offline checks of the progressive allocation logic (grow_pick) against fake KLD models. No GPU, no model files."""
+import math
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import v100quant as vq  # noqa: E402
+
+LOW = "q4_1"
+LAYERS = 40
+UNITS = {}
+for l in range(LAYERS):
+    UNITS[f"{l}:down"] = {"layer": l, "kind": "down", "tensors": [], "n": 1_000_000}
+    UNITS[f"{l}:gateup"] = {"layer": l, "kind": "gateup", "tensors": [], "n": 2_000_000}
+ST = {"inspect": {"units": UNITS}}
+
+
+def cands(band):
+    out = []
+    for kind in ("down", "gateup"):
+        for i in range(0, LAYERS, band):
+            out.append({"name": f"{kind}-L{i}-{i + band - 1}", "units": [f"{l}:{kind}" for l in range(i, i + band)]})
+    return out
+
+
+def weight(u):   # early layers matter most, down matters more per unit
+    return (1.0 + 4.0 * math.exp(-UNITS[u]["layer"] / 6)) * (2.0 if u.endswith("down") else 1.0)
+
+
+def make_model(kind):
+    hi_k, lo_k = 0.0, 0.1
+    total = sum(weight(u) for u in UNITS)
+
+    def kld_of(high):
+        low_w = sum(weight(u) for u in UNITS if u not in high)
+        if kind == "saturating":   # sub-additive in the lowered weight
+            x = 1 - math.exp(-3.0 * low_w / total)
+            top = 1 - math.exp(-3.0)
+            m = lo_k * x / top
+        else:                       # additive
+            m = lo_k * low_w / total
+        return {"mean": m, "p999": 20 * m}
+    return {"mean": hi_k, "p999": hi_k}, {"mean": lo_k, "p999": 20 * lo_k}, kld_of
+
+
+def run(kind, band, max_gb, exact):
+    hik, lok, kld_of = make_model(kind)
+    calls = []
+
+    def evaluate(accepted, c):
+        calls.append(c["name"])
+        return kld_of(set(accepted) | set(c["units"]))
+    base = sum(u["n"] for u in UNITS.values()) * vq.BPW[LOW] / 8
+    acc, hist = vq.grow_pick(UNITS, LOW, cands(band), base, hik, lok, max_gb * 1e9, evaluate, 0.0, exact)
+    return acc, hist, len(calls), base
+
+
+def size(acc, base):
+    return base + sum(UNITS[u]["n"] for u in acc) * (vq.BPW[vq.HIGH] - vq.BPW[LOW]) / 8
+
+
+def main():
+    ok = True
+    for kind in ("saturating", "additive"):
+        base = sum(u["n"] for u in UNITS.values()) * vq.BPW[LOW] / 8
+        cap = (base + 0.30 * (base * (vq.BPW[vq.HIGH] - vq.BPW[LOW]) / vq.BPW[LOW])) / 1e9   # room for ~30% of units
+        a_lazy, h_lazy, n_lazy, _ = run(kind, 4, cap, False)
+        a_ex, h_ex, n_ex, _ = run(kind, 4, cap, True)
+        s = size(a_lazy, base)
+        _, hk, kf = make_model(kind)
+        # reference: the same measure for 2 alternatives at the same size: the best static order (additive truth) and random
+        same = a_lazy == a_ex
+        fits = s <= cap * 1e9
+        print(f"{kind:10s} lazy {n_lazy:4d} probes, exact {n_ex:4d} probes, same set: {same}, units high {len(a_lazy)}, "
+              f"size {s / 1e9:.3f}/{cap:.3f} GB, KLD {kf(a_lazy)['mean']:.5f}, steps {[h['name'] for h in h_lazy][:6]}...")
+        ok &= fits and (same or kind == "additive")
+        # singles reached the cap when bands no longer fit
+        if kind == "saturating":
+            ok &= len(a_lazy) >= 10
+        # KLD must be monotone down along history
+        ks = [h["kld"]["mean"] for h in h_lazy]
+        ok &= all(x > y for x, y in zip(ks, ks[1:]))
+    # gain <= 0 stops: constant KLD
+    def flat(accepted, c):
+        return {"mean": 0.05, "p999": 1.0}
+    base = sum(u["n"] for u in UNITS.values()) * vq.BPW[LOW] / 8
+    acc, hist = vq.grow_pick(UNITS, LOW, cands(4), base, {"mean": 0.0, "p999": 0.0}, {"mean": 0.05, "p999": 1.0}, 1e12, flat, 0.0, False)
+    print("flat model: accepted", len(acc), "(expect 0)")
+    ok &= len(acc) == 0
+    # cap below the first band: only singles can be taken
+    one = UNITS["0:down"]["n"] * (vq.BPW[vq.HIGH] - vq.BPW[LOW]) / 8
+    hik, lok, kf = make_model("saturating")
+    acc, hist = vq.grow_pick(UNITS, LOW, cands(4), base, hik, lok, base + 2.5 * one,
+                             lambda a, c: kf(set(a) | set(c["units"])), 0.0, False)
+    print("tiny cap: accepted", sorted(acc), "size ok:", size(acc, base) <= base + 2.5 * one)
+    ok &= size(acc, base) <= base + 2.5 * one and len(acc) >= 1
+    # KLD target: stops at the first accepted mix at or below it, and takes nothing if all-low already meets it
+    hik, lok, kf = make_model("saturating")
+    ev = lambda a, c: kf(set(a) | set(c["units"]))
+    full_acc, full_hist = vq.grow_pick(UNITS, LOW, cands(4), base, hik, lok, 1e12, ev, 0.0, False)
+    tgt = full_hist[2]["kld"]["mean"]
+    acc, hist = vq.grow_pick(UNITS, LOW, cands(4), base, hik, lok, 1e12, ev, 0.0, False, None, tgt)
+    print("target", f"{tgt:.5f}", "steps", len(hist), "(expect 3), last", f"{hist[-1]['kld']['mean']:.5f}")
+    ok &= len(hist) == 3 and hist[-1]["kld"]["mean"] <= tgt and all(h["kld"]["mean"] > tgt for h in hist[:-1])
+    acc, hist = vq.grow_pick(UNITS, LOW, cands(4), base, hik, lok, 1e12, ev, 0.0, False, None, lok["mean"])
+    ok &= len(acc) == 0
+    # chat term: scored with equal weight when all three measurements carry it, ignored otherwise
+    hi0, lo0, k0 = {"mean": 0.0, "p999": 0.0}, {"mean": 1.0, "p999": 1.0}, {"mean": 0.5, "p999": 0.5}
+    g1 = vq.gap_score(dict(k0, chat=0.8), dict(hi0, chat=0.0), dict(lo0, chat=1.0))
+    g2 = vq.gap_score(dict(k0, chat=0.8), hi0, dict(lo0, chat=1.0))
+    print("gap with chat", g1, "(expect 0.6), without", g2, "(expect 0.5)")
+    ok &= abs(g1 - 0.6) < 1e-12 and abs(g2 - 0.5) < 1e-12
+    print("ALL OK" if ok else "FAILED")
+    sys.exit(0 if ok else 1)
+
+
+main()
