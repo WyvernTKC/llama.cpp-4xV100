@@ -64,6 +64,9 @@ typedef void (*tensor_filler)(std::vector<float> & dst, const char * name, const
 static std::vector<float> g_normal_pool;
 static const size_t NORMAL_POOL_SIZE = 16 * 1024 * 1024;
 
+// --merged: the models hold the merged projections (attn_qkv_gate, ...) instead of the separate ones
+static bool g_merged = false;
+
 // fill the pool once; each tensor copies a slice of it
 static void init_normal_pool(const size_t seed, const float stdev) {
     g_normal_pool.resize(NORMAL_POOL_SIZE);
@@ -193,6 +196,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --merged                 Build the models with the merged projections the converters write\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -966,7 +970,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_XIELU_ALPHA_P,             1.0f);
     ms.add_kv(LLM_KV_XIELU_BETA,                1.0f);
     ms.add_kv(LLM_KV_XIELU_EPS,                 1.0e-7f);
-    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_ZONOS3 ? 256 : 2*n_embd);
+    // the Qwen 3.5 gated delta nets: 4 key heads and twice as many value heads, as in the real models, so that
+    //   the head ratio split rules see a ratio above 1 and each of 4 devices gets a key head
+    // TODO: Qwen 3 Next too, its [q|k|v] split of two segment sizes cannot take a weighted split at ratio 2 yet
+    const bool gdn_qwen = arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP;
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            gdn_qwen ? 1024 : arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_ZONOS3 ? 256 : 2*n_embd);
     ms.add_kv(LLM_KV_ROUTER_HIDDEN_SIZE,        n_embd);
     ms.add_kv(LLM_KV_SSM_CONV_KERNEL,           uint32_t(arch == LLM_ARCH_ZAYA1 ? 2 : 4)); // ZAYA CCA convs have kernel 2
     // Mamba-1 has a decay per state and the backends implement that variant only for the shape the real
@@ -978,9 +986,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     //   distribute over the devices and a head count that is a multiple of them
     const bool ssm_grouped = arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE ||
         arch == LLM_ARCH_MAMBA2 || arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_GRANITE_HYBRID;
-    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        ssm_grouped ? uint32_t(8) : n_head);
+    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        ssm_grouped || gdn_qwen ? uint32_t(8) : n_head);
     ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 :
-                                                    uint32_t(ssm_mamba1 ? 1 : (ssm_grouped ? 4 : 2)));
+                                                    uint32_t(ssm_mamba1 ? 1 : (ssm_grouped || gdn_qwen ? 4 : 2)));
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
     ms.add_kv(LLM_KV_KDA_SAFE_GATE,             true);
     ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,      -5.0f);
@@ -1015,6 +1023,19 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         gguf_add_tensor(ms.gguf_ctx, &t);
         ggml_format_name(&t, "convnext.%" PRIu32 ".dw.weight", il);
         gguf_add_tensor(ms.gguf_ctx, &t);
+    }
+    if (g_merged) {
+        // the merged projections the converters write: listed, the loader creates them instead of the separate ones
+        static const char * merged[] = { "attn_qkv_gate", "ssm_beta_alpha", "hc_attn_down_inject", "hc_ffn_down_inject" };
+        for (uint32_t il = 0; il < n_layer; il++) {
+            for (const char * name : merged) {
+                ggml_tensor t;
+                memset(&t, 0, sizeof(ggml_tensor));
+                t.type = GGML_TYPE_F32;
+                ggml_format_name(&t, "blk.%" PRIu32 ".%s.weight", il, name);
+                gguf_add_tensor(ms.gguf_ctx, &t);
+            }
+        }
     }
     return ret;
 }
@@ -2345,6 +2366,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--merged") == 0) {
+            g_merged = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);

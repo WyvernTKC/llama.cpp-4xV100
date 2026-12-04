@@ -1924,11 +1924,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         is_kv_rep ? hparams.n_head_kv(tn.bid) / hparams.n_head_kv_rep : 0, hparams.n_head_kv_rep };
 
     if (files.empty()) {
-        if (flags & TENSOR_SKIP_IF_VIRTUAL) {
+        const int64_t tid = gguf_find_tensor(metadata, tn.str().c_str());
+        // created only when the metadata lists it, e.g. a merged weight a test selects instead of the separate ones
+        if ((flags & TENSOR_SKIP_IF_VIRTUAL) && tid == -1) {
             return nullptr;
         }
         ggml_type type = GGML_TYPE_F32;
-        const int64_t tid = gguf_find_tensor(metadata, tn.str().c_str());
         if (tid != -1) {
             type = gguf_get_tensor_type(metadata, tid);
         }
