@@ -16628,6 +16628,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 16, 4, false, 64, 1, k));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 72, 1, k, {1, 1}, {1, 1}));
     }
+    // one token, rows of K 128 (CUDA on Volta: the warp quantizes y together; q4_0 / q4_1 experts take 8 lanes a row), a
+    //   last block of 8 rows
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1}) {
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, false, 72, 1, 128));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 72, 1, 128, {1, 1}, {1, 1}));
 
     // unary ops
     test_cases.emplace_back(new test_unary_softplus_neg());
