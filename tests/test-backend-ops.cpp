@@ -7792,6 +7792,7 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     const bool    gated;
     const bool    with_mm; // and a q8_0 matmul that reads the output, as a qwen4exp block does
     const int64_t up_k;    // the gate made by SCALE -> SILU -> a q8_0 up projection of a mix this wide, as qwen4exp does
+    const ggml_type up_type; // the type of that up projection
 
     ggml_tensor * mm = nullptr;
 
@@ -7807,6 +7808,9 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
         }
         if (up_k > 0) {
             s += "," + VARS_TO_STR1(up_k);
+        }
+        if (up_type != GGML_TYPE_Q8_0) {
+            s += "," + VARS_TO_STR1(up_type);
         }
         return s;
     }
@@ -7826,8 +7830,8 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     double max_nmse_err() override { return with_mm || up_k > 0 ? 5e-4 : 1e-7; }
 
     test_dsv4_hc_pre(int64_t n_embd = 31, int64_t n_hc = 4, int64_t n_tokens = 17, bool gated = false, bool with_mm = false,
-                     int64_t up_k = 0)
-        : n_embd(n_embd), n_hc(n_hc), n_tokens(n_tokens), gated(gated), with_mm(with_mm), up_k(up_k) {}
+                     int64_t up_k = 0, ggml_type up_type = GGML_TYPE_Q8_0)
+        : n_embd(n_embd), n_hc(n_hc), n_tokens(n_tokens), gated(gated), with_mm(with_mm), up_k(up_k), up_type(up_type) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
@@ -7838,7 +7842,7 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
             if (up_k > 0) {
                 ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, up_k, n_tokens);
                 ggml_set_name(lo, "lo");
-                ggml_tensor * wu = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, up_k, n_embd*n_hc);
+                ggml_tensor * wu = ggml_new_tensor_2d(ctx, up_type, up_k, n_embd*n_hc);
                 ggml_set_name(wu, "wu");
                 gate = ggml_mul_mat(ctx, wu, ggml_silu(ctx, ggml_scale(ctx, lo, 1.0f/n_hc)));
                 gate = ggml_reshape_3d(ctx, gate, n_embd, n_hc, n_tokens);
@@ -16944,6 +16948,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_pre(640,  4, 4, true,  true,  320));
     test_cases.emplace_back(new test_dsv4_hc_pre(640,  4, 5, true,  true,  320));
     test_cases.emplace_back(new test_dsv4_hc_pre(96,   4, 3, true,  true));
+    // the same with a q8_0, F16 or BF16 up projection of a 256 wide mix (Qwen4)
+    for (ggml_type up_type : {GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 1, true, true,  256, up_type));
+        test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 1, true, false, 256, up_type));
+        test_cases.emplace_back(new test_dsv4_hc_pre(640,  4, 1, true, true,  256, up_type));
+        test_cases.emplace_back(new test_dsv4_hc_pre(640,  4, 2, true, true,  256, up_type));
+        test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 3, true, false, 256, up_type));
+        test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 4, true, true,  256, up_type));
+        test_cases.emplace_back(new test_dsv4_hc_pre(640,  4, 4, true, true,  256, up_type));
+        test_cases.emplace_back(new test_dsv4_hc_pre(640,  4, 5, true, true,  256, up_type));
+        test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 1, true, true,  320, up_type));
+    }
     for (int64_t n_hc : {1, 2, 3, 5, 8, 65}) {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));

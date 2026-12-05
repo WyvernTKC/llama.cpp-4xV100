@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "unary.cuh"
+#include "convert.cuh"
 #include "dsv4-hc.cuh"
 
 
@@ -507,17 +508,24 @@ static __global__ void dsv4_hc_up_pre_q8_0(
 
     // a row starts on a word; a block of 34 bytes starts on one when its index is even
     const int * row = (const int *) rows_s4 + (s*WARP_SIZE + lane)*row_ints;
+    // rows of an even number of words (k = 256: 68) put lanes 32/nconf apart on one bank. Lane group g then starts its
+    //   row 2g blocks later (17g words, a bank of its own) and wraps around; that keeps the parity of each block. Rows of
+    //   an odd number of words (k = 320: 85) sum their blocks in order
+    constexpr int nconf = (row_ints & -row_ints) < WARP_SIZE ? (row_ints & -row_ints) : WARP_SIZE;
+    static_assert(nconf == 1 || 2*(nconf - 1) < k_blocks, "a lane group needs blocks of its own to start on");
+    const int rot = nconf > 1 ? 2*(lane / (WARP_SIZE/nconf)) : 0;
     float acc[ntok];
 #pragma unroll
     for (int t = 0; t < ntok; ++t) {
         acc[t] = 0.0f;
     }
 #pragma unroll
-    for (int b = 0; b < k_blocks; ++b) {
+    for (int b0 = 0; b0 < k_blocks; ++b0) {
+        const int b  = nconf > 1 ? (b0 + rot) % k_blocks : b0;
         const int w0 = b*(int) sizeof(block_q8_0)/(int) sizeof(int);
         int   q[QI8_0];
         float d;
-        if (b % 2 == 0) {
+        if (b0 % 2 == 0) { // the parity of b
             d = __half2float(__ushort_as_half((unsigned short) (row[w0] & 0xFFFF)));
 #pragma unroll
             for (int i = 0; i < QI8_0; ++i) {
@@ -569,8 +577,132 @@ static __global__ void dsv4_hc_up_pre_q8_0(
     }
 }
 
+// one step of a transposed warp sum of 2n values: a lane keeps n of them, those its partner at xor off does not keep, and
+//   adds the partner's copy of them
+template <int n, int off>
+static __device__ __forceinline__ void dsv4_hc_reduce_half(float * v, const int lane) {
+    const bool hi = lane & off;
+#pragma unroll
+    for (int i = 0; i < n; ++i) {
+        const float send = hi ? v[i]     : v[i + n];
+        const float keep = hi ? v[i + n] : v[i];
+        v[i] = keep + __shfl_xor_sync(0xFFFFFFFF, send, off, WARP_SIZE);
+    }
+}
+
+// qwen4exp, 1 to hc tokens: as dsv4_hc_up_pre_q8_0 for an F16 or BF16 up projection of k = 256 (a row is 512 bytes, one
+//   int4 for each lane). The rows go to registers, not shared memory: warp w sums 16 rows (32 columns of the hc streams
+//   over 8 warps), each lane the same 8 columns of each row, against the F32 SILU output (not rounded, as the unfused
+//   matmul reads it); a transposed shuffle tree sums the 16 rows in 16 shuffles. Not bitwise that of the three launches
+//   (summation order); a token's result does not depend on the other tokens.
+template <typename T, int hc, int k, int ntok>
+__launch_bounds__(WARP_SIZE*hc*WARP_SIZE/16, 1)
+static __global__ void dsv4_hc_up_pre_f16(
+        const float * lo, const char * w_up, const float * x, float * dst, block_q8_1 * q8, const float lo_scale,
+        const float lo_bias, const int n_embd, const int64_t sx1, const float scale, const int slo1, const int sx2,
+        const int sd1, const int q8_row_blocks, const int64_t nbw1) {
+    static_assert(ntok >= 1 && ntok <= hc, "a warp writes each token");
+    constexpr int rpw = 16;                            // rows of a warp
+    constexpr int ne  = (int) (sizeof(int4)/sizeof(T)); // weights of a lane in a row
+    static_assert(k*(int) sizeof(T) == WARP_SIZE*(int) sizeof(int4), "a lane loads one int4 of each row");
+    static_assert((hc*WARP_SIZE) % rpw == 0 && hc*WARP_SIZE/rpw >= ntok, "a block has a warp for each token");
+
+    __shared__ float g_s[ntok][hc][WARP_SIZE];
+
+    ggml_cuda_pdl_lc();
+    const int lane = threadIdx.x;
+    const int w    = threadIdx.y;
+    const int j0   = blockIdx.x*WARP_SIZE;
+
+    if (j0 >= n_embd) {
+        // the padding blocks of the q8_1 copy
+        if (q8 && w < ntok) {
+            quantize_q8_1_lane(0.0f, q8 + w*q8_row_blocks + blockIdx.x, lane);
+        }
+        return;
+    }
+
+    // the weights are not written by an earlier kernel: all 16 loads go out before the dependency wait
+    const int s  = w*rpw / WARP_SIZE; // the stream of this warp's rows
+    const int c0 = w*rpw % WARP_SIZE; // and the column of its first row in the block
+    const char * wp = w_up + ((int64_t) s*n_embd + j0 + c0)*nbw1 + lane*(int) sizeof(int4);
+    int4 wv[rpw];
+#pragma unroll
+    for (int r = 0; r < rpw; ++r) {
+        wv[r] = *(const int4 *) (wp + r*nbw1);
+    }
+
+    ggml_cuda_pdl_sync();
+    // the mixed values of token w, read by the epilogue
+    float xv[hc];
+    if (w < ntok) {
+#pragma unroll
+        for (int ih = 0; ih < hc; ++ih) {
+            xv[ih] = x[w*sx2 + j0 + lane + ih*sx1];
+        }
+    }
+    float y[ntok][ne];
+#pragma unroll
+    for (int t = 0; t < ntok; ++t) {
+#pragma unroll
+        for (int e = 0; e < ne; ++e) {
+            y[t][e] = ggml_cuda_op_silu_single(lo_scale*lo[t*slo1 + lane*ne + e] + lo_bias);
+        }
+    }
+
+    float acc[ntok][rpw];
+#pragma unroll
+    for (int r = 0; r < rpw; ++r) {
+        const T * wr = (const T *) &wv[r];
+        float wf[ne];
+#pragma unroll
+        for (int e = 0; e < ne; ++e) {
+            wf[e] = ggml_cuda_cast<float>(wr[e]);
+        }
+#pragma unroll
+        for (int t = 0; t < ntok; ++t) {
+            float a = 0.0f;
+#pragma unroll
+            for (int e = 0; e < ne; ++e) {
+                a = fmaf(wf[e], y[t][e], a);
+            }
+            acc[t][r] = a;
+        }
+    }
+    // lanes 2i and 2i+1 get the sum of row i
+#pragma unroll
+    for (int t = 0; t < ntok; ++t) {
+        dsv4_hc_reduce_half<8, 16>(acc[t], lane);
+        dsv4_hc_reduce_half<4,  8>(acc[t], lane);
+        dsv4_hc_reduce_half<2,  4>(acc[t], lane);
+        dsv4_hc_reduce_half<1,  2>(acc[t], lane);
+        acc[t][0] += __shfl_xor_sync(0xFFFFFFFF, acc[t][0], 1, WARP_SIZE);
+        if ((lane & 1) == 0) {
+            g_s[t][s][c0 + lane/2] = acc[t][0];
+        }
+    }
+    __syncthreads();
+
+    if (w < ntok) {
+        const int t = w;
+        const int j = j0 + lane;
+        float sum = 0.0f;
+#pragma unroll
+        for (int ih = 0; ih < hc; ++ih) {
+            const float gw = 1.0f / (1.0f + expf(-g_s[t][ih][lane]));
+            sum += xv[ih] * gw;
+        }
+        const float v = scale * sum;
+        dst[t*sd1 + j] = v;
+        if (q8) {
+            quantize_q8_1_lane(v, q8 + t*q8_row_blocks + blockIdx.x, lane);
+        }
+    }
+}
+
 static constexpr int DSV4_HC_UP_PRE_HC       = 4;
-static constexpr int DSV4_HC_UP_PRE_K_BLOCKS = 10;
+static constexpr int DSV4_HC_UP_PRE_K_BLOCKS = 10;  // q8_0 (Qwen3.8-Flash), and 8 (k = 256, Qwen4)
+static constexpr int DSV4_HC_UP_PRE_K_F16    = 256; // F16 or BF16 (Qwen4)
 
 bool ggml_cuda_should_fuse_dsv4_hc_up_pre(const ggml_tensor * scale, const ggml_tensor * silu, const ggml_tensor * mm,
         const ggml_tensor * pre) {
@@ -585,16 +717,26 @@ bool ggml_cuda_should_fuse_dsv4_hc_up_pre(const ggml_tensor * scale, const ggml_
     const ggml_tensor * g  = pre->src[1];
     const int64_t n_embd = x->ne[0];
 
-    // the gate is the matmul output read as n_embd x hc; the rows of 32 columns of a stream load as whole int4
-    return (g == mm || (g->view_src == mm && g->view_offs == 0)) && ggml_is_contiguous(g) && ggml_is_contiguous(mm) &&
+    // q8_0: the rows of 32 columns of a stream load to shared memory as whole int4; F16 and BF16: each row loads as
+    //   int4. GGML_CUDA_NO_HC_UP_PRE_F16 keeps the three launches for F16 and BF16 (A/B in one build)
+    static const bool no_f16 = getenv("GGML_CUDA_NO_HC_UP_PRE_F16") != nullptr;
+    bool w_ok = false;
+    if (w->type == GGML_TYPE_Q8_0) {
+        w_ok = (w->ne[0] == DSV4_HC_UP_PRE_K_BLOCKS*QK8_0 || w->ne[0] == 8*QK8_0) &&
+            (n_embd*w->nb[1]) % 16 == 0 && (WARP_SIZE*w->nb[1]) % 16 == 0;
+    } else if (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) {
+        w_ok = !no_f16 && w->ne[0] == DSV4_HC_UP_PRE_K_F16 && w->nb[1] % 16 == 0;
+    }
+
+    // the gate is the matmul output read as n_embd x hc
+    return w_ok && (g == mm || (g->view_src == mm && g->view_offs == 0)) && ggml_is_contiguous(g) && ggml_is_contiguous(mm) &&
         lo->type == GGML_TYPE_F32 && scale->type == GGML_TYPE_F32 && silu->type == GGML_TYPE_F32 &&
-        mm->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && pre->type == GGML_TYPE_F32 &&
-        w->type == GGML_TYPE_Q8_0 && w->ne[0] == DSV4_HC_UP_PRE_K_BLOCKS*QK8_0 && ggml_is_contiguous(w) &&
+        mm->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && pre->type == GGML_TYPE_F32 && ggml_is_contiguous(w) &&
         x->ne[1] == DSV4_HC_UP_PRE_HC && x->ne[2] == mm->ne[1] && x->ne[3] == 1 && w->ne[1] == n_embd*DSV4_HC_UP_PRE_HC &&
         mm->ne[1] >= 1 && mm->ne[1] <= DSV4_HC_UP_PRE_HC && mm->ne[2] == 1 && mm->ne[3] == 1 &&
         ggml_is_contiguous(lo) && ggml_nelements(lo) == w->ne[0]*mm->ne[1] && pre->ne[1] == mm->ne[1] &&
         x->nb[0] == sizeof(float) && pre->nb[0] == sizeof(float) && n_embd % WARP_SIZE == 0 && n_embd <= INT_MAX &&
-        (uintptr_t) w->data % 16 == 0 && (n_embd*w->nb[1]) % 16 == 0 && (WARP_SIZE*w->nb[1]) % 16 == 0 &&
+        (uintptr_t) w->data % 16 == 0 &&
         !ggml_cuda_tensors_overlap(pre, lo) && !ggml_cuda_tensors_overlap(pre, x) && !ggml_cuda_tensors_overlap(pre, w);
 }
 
@@ -615,8 +757,41 @@ void ggml_cuda_op_dsv4_hc_up_pre(ggml_backend_cuda_context & ctx, const ggml_ten
     int64_t      ne_padded = 0;
     block_q8_1 * q8        = (block_q8_1 *) ctx.q8_1_emit_alloc(pre, ne_padded, ntok);
 
-    const dim3 block_dims(WARP_SIZE, DSV4_HC_UP_PRE_HC*(ntok > 1 ? 2 : 1), 1);
     const dim3 grid_dims(std::max<int64_t>(n_embd, ne_padded)/WARP_SIZE, 1, 1);
+
+    if (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) {
+        const dim3 block_dims(WARP_SIZE, DSV4_HC_UP_PRE_HC*WARP_SIZE/16, 1);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+        const auto launch = [&](auto kernel) {
+            ggml_cuda_kernel_launch(kernel, launch_params,
+                    (const float *) lo->data, (const char *) w->data, (const float *) x->data, (float *) pre->data, q8,
+                    lo_scale, lo_bias, n_embd, (int64_t) (x->nb[1] / sizeof(float)), ggml_get_op_params_f32(pre, 0),
+                    (int) w->ne[0], (int) (x->nb[2] / sizeof(float)), (int) (pre->nb[1] / sizeof(float)), (int) (ne_padded / QK8_1),
+                    (int64_t) w->nb[1]);
+        };
+        constexpr int hc = DSV4_HC_UP_PRE_HC;
+        constexpr int k  = DSV4_HC_UP_PRE_K_F16;
+        if (w->type == GGML_TYPE_F16) {
+            switch (ntok) {
+                case 1: launch(dsv4_hc_up_pre_f16<half, hc, k, 1>); break;
+                case 2: launch(dsv4_hc_up_pre_f16<half, hc, k, 2>); break;
+                case 3: launch(dsv4_hc_up_pre_f16<half, hc, k, 3>); break;
+                case 4: launch(dsv4_hc_up_pre_f16<half, hc, k, 4>); break;
+                default: GGML_ABORT("dsv4_hc_up_pre: %d tokens", ntok);
+            }
+        } else {
+            switch (ntok) {
+                case 1: launch(dsv4_hc_up_pre_f16<nv_bfloat16, hc, k, 1>); break;
+                case 2: launch(dsv4_hc_up_pre_f16<nv_bfloat16, hc, k, 2>); break;
+                case 3: launch(dsv4_hc_up_pre_f16<nv_bfloat16, hc, k, 3>); break;
+                case 4: launch(dsv4_hc_up_pre_f16<nv_bfloat16, hc, k, 4>); break;
+                default: GGML_ABORT("dsv4_hc_up_pre: %d tokens", ntok);
+            }
+        }
+        return;
+    }
+
+    const dim3 block_dims(WARP_SIZE, DSV4_HC_UP_PRE_HC*(ntok > 1 ? 2 : 1), 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
     const auto launch = [&](auto kernel) {
         ggml_cuda_kernel_launch(kernel, launch_params,
@@ -624,6 +799,16 @@ void ggml_cuda_op_dsv4_hc_up_pre(ggml_backend_cuda_context & ctx, const ggml_ten
                 lo_scale, lo_bias, n_embd, (int64_t) (x->nb[1] / sizeof(float)), ggml_get_op_params_f32(pre, 0),
                 (int) w->ne[0], (int) (x->nb[2] / sizeof(float)), (int) (pre->nb[1] / sizeof(float)), (int) (ne_padded / QK8_1));
     };
+    if (w->ne[0] == 8*QK8_0) {
+        switch (ntok) {
+            case 1: launch(dsv4_hc_up_pre_q8_0<DSV4_HC_UP_PRE_HC, 8, 1>); break;
+            case 2: launch(dsv4_hc_up_pre_q8_0<DSV4_HC_UP_PRE_HC, 8, 2>); break;
+            case 3: launch(dsv4_hc_up_pre_q8_0<DSV4_HC_UP_PRE_HC, 8, 3>); break;
+            case 4: launch(dsv4_hc_up_pre_q8_0<DSV4_HC_UP_PRE_HC, 8, 4>); break;
+            default: GGML_ABORT("dsv4_hc_up_pre: %d tokens", ntok);
+        }
+        return;
+    }
     switch (ntok) {
         case 1: launch(dsv4_hc_up_pre_q8_0<DSV4_HC_UP_PRE_HC, DSV4_HC_UP_PRE_K_BLOCKS, 1>); break;
         case 2: launch(dsv4_hc_up_pre_q8_0<DSV4_HC_UP_PRE_HC, DSV4_HC_UP_PRE_K_BLOCKS, 2>); break;
