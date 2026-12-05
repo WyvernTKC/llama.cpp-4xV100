@@ -20231,6 +20231,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 8192,  2, 1, 1 }, 2051, true));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 33024, 4, 1, 1 }, 2051, true));
 
+    // CUDA one-block select for rows of 4097 to 32768 keys (the QSA pick): each width
+    //   instance, the tail of a thread's keys, rows that are not 16-byte aligned, k from 1 to near the row length,
+    //   and the rows and widths just past it
+    for (int64_t cols : {4097, 8192, 9216, 9219, 16384, 16385, 24577, 32768, 32769}) {
+        for (int64_t nrows : {1, 3, 16, 17}) {
+            for (int k : {1, 40, 2051}) {
+                test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { cols, nrows, 1, 1 }, k));
+            }
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { cols, nrows, 1, 1 }, 2051, true));
+        }
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { cols, 2, 1, 1 }, (int) cols - 5, true));
+    }
+    test_cases.emplace_back(new test_top_k_inf({ 9216, 3, 1, 1 }, 40));
+    // and rows of 1025 to 4096 keys, with the bound on the row count at 2048 keys
+    for (auto ne : std::vector<std::array<int64_t, 2>>{{1025, 1}, {1536, 16}, {2048, 256}, {2048, 257}, {2049, 300}, {4096, 1024}, {9216, 1024}}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { ne[0], ne[1], 1, 1 }, 1000));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { ne[0], ne[1], 1, 1 }, 1000, true));
+    }
+
     // rows that CUDA processes in several chunks (bitonic, radix)
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 500,  40000, 1, 1 }, 16));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1100, 33000, 1, 1 }, 16));
@@ -20240,6 +20259,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_topk_qsa(512,  2048,  2, 1, 1500));
     test_cases.emplace_back(new test_topk_qsa(256,  2048,  4, 2, 2000));
     test_cases.emplace_back(new test_topk_qsa(64,   256,   2, 1, 200));  // small k: unfused fallback
+    // runs of 4 equal cells (the CUDA one-block select merges them), the budget on a block boundary so the set is unique
+    test_cases.emplace_back(new test_topk_qsa(2304, 9216,  1, 1, 2048, true));
+    test_cases.emplace_back(new test_topk_qsa(2304, 9216,  3, 1, 2048, true));
+    test_cases.emplace_back(new test_topk_qsa(4100, 16400, 2, 1, 1024, true));
+    test_cases.emplace_back(new test_topk_qsa(8192, 32768, 1, 1, 2048, true));
 
 
     // exhaustive top_k tests
@@ -22463,11 +22487,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     // qwen4exp sparse-attention indexer: nrows = n_tokens/n_stream, so tg gives nrows==1.
     // Sweep nrows to expose how much of the device a single row leaves idle.
-    for (auto cols : {8192, 32768, 131072}) {
+    for (auto cols : {8192, 9216, 16384, 32768, 131072}) {
         for (auto nrows : {1, 2, 4, 8, 16, 32}) {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 2048));
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 2048, true));
         }
+    }
+    // CUDA one-block select: short rows against the 256-thread select, many rows (prefill) against the multi-block passes
+    for (int64_t cols : {1536, 2048, 3072, 4096}) {
+        for (int64_t nrows : {1, 16, 256}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 512));
+        }
+    }
+    for (int64_t cols : {2048, 9216, 16384}) {
+        for (int64_t nrows : {64, 256, 1024}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, (int) std::min<int64_t>(cols, 2051), true));
+        }
+    }
+    // decode rows of the QSA pick at 8k / 16k / 32k depth: runs of 4 equal cells
+    for (int64_t n_kv : {9216, 16384, 32768}) {
+        test_cases.emplace_back(new test_topk_qsa(n_kv/4, n_kv, 1, 1, 2051, true));
     }
     for (int n_tps : {1, 16, 64}) {
         test_cases.emplace_back(new test_topk_qsa(516, 33024, n_tps, 1, 2051, true));

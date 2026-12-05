@@ -540,6 +540,224 @@ static void top_k_radix_small_cuda(const float * src, int * dst, int ncols, int 
     }
 }
 
+// Rows of 1025 to 32768 columns: one block per row in one launch, in place of the 7 launches of top_k_radix_cuda (2-3x
+//   faster on a V100) or the 256 threads of top_k_radix_small. Each thread keeps NPER adjacent columns in registers,
+//   so that one block scan gives each thread its place in the output. 11-bit digits: 3 passes. The kernel is bound by
+//   the instructions it issues, so the warp sums go through shuffles and the atomics and stores have no branches. The
+//   indices and their order are the same as those of top_k_radix_cuda: the keys above the k-th first, then the first
+//   rank keys equal to it, each in column order.
+template<int BLOCK_SIZE, int NPER>
+static __global__ void __launch_bounds__(BLOCK_SIZE, 1) top_k_radix_wide(
+        const float * __restrict__ src,
+        int * __restrict__ dst,
+        int ncols,
+        int k) {
+    constexpr int RADIX_BITS      = 11;
+    constexpr int NBINS           = 1 << RADIX_BITS;
+    constexpr int BINS_PER_THREAD = NBINS / BLOCK_SIZE;
+    constexpr int NWARPS          = BLOCK_SIZE / WARP_SIZE;
+    constexpr int NPASSES         = (32 + RADIX_BITS - 1) / RADIX_BITS;
+    static_assert(NBINS % BLOCK_SIZE == 0, "NBINS must be a multiple of BLOCK_SIZE");
+    static_assert(NWARPS <= WARP_SIZE, "one warp holds the sums of all warps");
+    static_assert(NPER % 4 == 0, "the keys are read 4 at a time");
+    static_assert(BLOCK_SIZE*NPER < 65536, "the counts of the output scan have 16 bits");
+
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+    const float * row_src = src + (size_t) blockIdx.x * ncols;
+    int * row_dst = dst + (size_t) blockIdx.x * k;
+
+    // a key that is not counted adds to the word of its lane after the bins, so the atomics need no branch
+    __shared__ int histogram[NBINS + WARP_SIZE];
+    __shared__ int warp_sums[NWARPS];
+    __shared__ uint32_t sel_prefix;
+    __shared__ int sel_rank;
+
+    // this thread holds the columns [col0, col0 + n); warps with no columns skip the key loops
+    const int col0 = tid*NPER;
+    const int n    = max(0, min(NPER, ncols - col0));
+    uint32_t key[NPER];
+    if (n == NPER && (uintptr_t) (row_src + col0) % 16 == 0) {
+#pragma unroll
+        for (int i = 0; i < NPER; i += 4) {
+            const float4 v = *(const float4 *) (row_src + col0 + i);
+            key[i + 0] = top_k_float_to_ordered(v.x);
+            key[i + 1] = top_k_float_to_ordered(v.y);
+            key[i + 2] = top_k_float_to_ordered(v.z);
+            key[i + 3] = top_k_float_to_ordered(v.w);
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < NPER; ++i) {
+            key[i] = i < n ? top_k_float_to_ordered(row_src[col0 + i]) : 0;
+        }
+    }
+
+    uint32_t prefix      = 0;
+    uint32_t prefix_mask = 0;
+    int      rank        = k;
+#pragma unroll 1
+    for (int pass = 0; pass < NPASSES; ++pass) {
+        // when RADIX_BITS does not divide 32, the last digit overlaps bits the prefix already holds, which is harmless
+        const int shift = max(32 - (pass + 1)*RADIX_BITS, 0);
+#pragma unroll
+        for (int j = 0; j < BINS_PER_THREAD; ++j) {
+            histogram[j*BLOCK_SIZE + tid] = 0;
+        }
+        __syncthreads();
+        if (n > 0) {
+#pragma unroll
+            for (int i = 0; i < NPER; ++i) {
+                const bool counted = i < n && (key[i] & prefix_mask) == prefix;
+                atomicAdd(&histogram[counted ? (int) ((key[i] >> shift) & (NBINS - 1)) : NBINS + lane], 1);
+            }
+        }
+        __syncthreads();
+
+        // thread tid owns a contiguous run of bins; ge counts the keys in its run and every run above it
+        int h[BINS_PER_THREAD];
+        int own = 0;
+#pragma unroll
+        for (int j = 0; j < BINS_PER_THREAD; ++j) {
+            h[j] = histogram[tid*BINS_PER_THREAD + j];
+            own += h[j];
+        }
+        int ge = own;
+#pragma unroll
+        for (int offset = 1; offset < WARP_SIZE; offset *= 2) {
+            const int y = __shfl_down_sync(0xFFFFFFFF, ge, offset, WARP_SIZE);
+            ge += lane + offset < WARP_SIZE ? y : 0;
+        }
+        if (lane == 0) {
+            warp_sums[warp] = ge;
+        }
+        __syncthreads();
+        // add the keys of the warps above: a suffix sum over the warp sums, one per lane
+        {
+            const int ws = lane < NWARPS ? warp_sums[lane] : 0;
+            int sfx = ws;
+#pragma unroll
+            for (int offset = 1; offset < WARP_SIZE; offset *= 2) {
+                const int y = __shfl_down_sync(0xFFFFFFFF, sfx, offset, WARP_SIZE);
+                sfx += lane + offset < WARP_SIZE ? y : 0;
+            }
+            ge += __shfl_sync(0xFFFFFFFF, sfx - ws, warp, WARP_SIZE);
+        }
+
+        // exactly one run holds the key of the wanted rank; in that run, the highest bins first
+        if (ge - own < rank && rank <= ge) {
+            int  r     = rank - (ge - own);
+            int  sel   = 0;
+            bool found = false;
+#pragma unroll
+            for (int j = BINS_PER_THREAD - 1; j >= 0; --j) {
+                if (!found) {
+                    if (r <= h[j]) {
+                        sel   = j;
+                        found = true;
+                    } else {
+                        r -= h[j];
+                    }
+                }
+            }
+            sel_prefix = prefix | (uint32_t) (tid*BINS_PER_THREAD + sel) << shift;
+            sel_rank   = r;
+        }
+        __syncthreads();
+        prefix       = sel_prefix;
+        rank         = sel_rank;
+        prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+    }
+
+    // prefix is now the k-th key and rank the number of keys equal to it that are taken
+    int greater = 0;
+    int equal   = 0;
+    if (n > 0) {
+#pragma unroll
+        for (int i = 0; i < NPER; ++i) {
+            greater += i < n && key[i] >  prefix;
+            equal   += i < n && key[i] == prefix;
+        }
+    }
+    // the place of this thread: an exclusive scan of greater | equal << 16 over the block
+    int pos;
+    {
+        const int v = greater | equal << 16;
+        int x = v;
+#pragma unroll
+        for (int offset = 1; offset < WARP_SIZE; offset *= 2) {
+            const int y = __shfl_up_sync(0xFFFFFFFF, x, offset, WARP_SIZE);
+            x += lane >= offset ? y : 0;
+        }
+        if (lane == WARP_SIZE - 1) {
+            warp_sums[warp] = x;
+        }
+        __syncthreads();
+        const int ws = lane < NWARPS ? warp_sums[lane] : 0;
+        int wx = ws;
+#pragma unroll
+        for (int offset = 1; offset < WARP_SIZE; offset *= 2) {
+            const int y = __shfl_up_sync(0xFFFFFFFF, wx, offset, WARP_SIZE);
+            wx += lane >= offset ? y : 0;
+        }
+        pos = __shfl_sync(0xFFFFFFFF, wx - ws, warp, WARP_SIZE) + x - v;
+    }
+    if (n > 0) {
+        int n_greater = pos & 0xFFFF;
+        int n_equal   = pos >> 16;
+#pragma unroll
+        for (int i = 0; i < NPER; ++i) {
+            const bool g = i < n && key[i] >  prefix;
+            const bool e = i < n && key[i] == prefix;
+            if (g || (e && n_equal < rank)) {
+                row_dst[g ? n_greater : k - rank + n_equal] = col0 + i;
+            }
+            n_greater += g;
+            n_equal   += e;
+        }
+    }
+}
+
+// false: not taken
+static bool top_k_radix_wide_cuda(const float * src, int * dst, int ncols, int nrows, int k, cudaStream_t stream) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    // not measured there
+    GGML_UNUSED_VARS(src, dst, ncols, nrows, k, stream);
+    return false;
+#else
+    constexpr int BLOCK_SIZE = 1024;
+    constexpr int MAX_NPER   = 32;
+    // GGML_CUDA_TOPK_WIDE=0 turns it off
+    static const bool disabled = [] {
+        const char * env = getenv("GGML_CUDA_TOPK_WIDE");
+        return env != nullptr && atoi(env) == 0;
+    }();
+    // many rows of up to 2048 keys pack tighter into the blocks of 256 threads of top_k_radix_small
+    if (disabled || ncols <= 1024 || ncols > BLOCK_SIZE*MAX_NPER || (ncols <= 2048 && nrows > 256)) {
+        return false;
+    }
+    const int nper = (ncols + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    auto launch = [&](auto kernel) {
+        kernel<<<nrows, BLOCK_SIZE, 0, stream>>>(src, dst, ncols, k);
+    };
+    if (nper <= 4) {
+        launch(top_k_radix_wide<BLOCK_SIZE, 4>);
+    } else if (nper <= 8) {
+        launch(top_k_radix_wide<BLOCK_SIZE, 8>);
+    } else if (nper <= 12) {
+        launch(top_k_radix_wide<BLOCK_SIZE, 12>);
+    } else if (nper <= 16) {
+        launch(top_k_radix_wide<BLOCK_SIZE, 16>);
+    } else if (nper <= 24) {
+        launch(top_k_radix_wide<BLOCK_SIZE, 24>);
+    } else {
+        launch(top_k_radix_wide<BLOCK_SIZE, 32>);
+    }
+    return true;
+#endif
+}
+
 // Two launches for long rows with a small k (the backend sampler over the vocab). STAGE 1: block b of a row takes the
 //   top k of its chunk of columns, as keys and columns in column order. The top k of the row are in the union of these,
 //   and the chunks are in column order too, so STAGE 2 selects over the candidates of the row in one block and writes
@@ -698,7 +916,14 @@ static bool top_k_two_stage_cuda(
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int nrows, int k, cudaStream_t stream) {
+    // up to 16384 keys one block beats the two launches of a small k too
+    if (ncols <= 16384 && top_k_radix_wide_cuda(src, dst, ncols, nrows, k, stream)) {
+        return;
+    }
     if (top_k_two_stage_cuda(pool, src, dst, ncols, nrows, k, stream)) {
+        return;
+    }
+    if (top_k_radix_wide_cuda(src, dst, ncols, nrows, k, stream)) {
         return;
     }
     // 11-bit digits need 3 passes instead of 4, but the select block reads 8x the bins per histogram block,
@@ -768,6 +993,10 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
     // up to 4096 keys a row fits one block, so the select is a single launch: on a V100 2-6x the argsort for one
     //   row and 10x for a thousand rows of 1024. Only many rows of a few keys pack tighter into the bitonic sort below.
+    // rows of 1025 to 4096 keys take one block of 1024 threads, see top_k_radix_wide
+    if (top_k_radix_wide_cuda(src0_d, dst_d, ncols, nrows, k, stream)) {
+        return;
+    }
     if (ncols > 64 || nrows <= 64) {
         top_k_radix_small_cuda(src0_d, dst_d, ncols, nrows, k, stream);
         return;
