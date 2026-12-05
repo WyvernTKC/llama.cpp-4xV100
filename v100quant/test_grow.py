@@ -110,6 +110,21 @@ def main():
     g2 = vq.gap_score(dict(k0, chat=0.8), hi0, dict(lo0, chat=1.0))
     print("gap with chat", g1, "(expect 0.6), without", g2, "(expect 0.5)")
     ok &= abs(g1 - 0.6) < 1e-12 and abs(g2 - 0.5) < 1e-12
+    # batched measuring (width > 1, as on several GPU groups): same picks, every batch fits, fewer rounds
+    for kind in ("saturating", "additive"):
+        hik, lok, kf = make_model(kind)
+        cap = base + 0.3 * (base * (vq.BPW[vq.HIGH] - vq.BPW[LOW]) / vq.BPW[LOW])
+        single = vq.grow_pick(UNITS, LOW, cands(4), base, hik, lok, cap, lambda a, c: kf(set(a) | set(c["units"])), 0.0, False)
+        rounds = []
+
+        def many(a, cs):
+            rounds.append(len(cs))
+            return [kf(set(a) | set(c["units"])) for c in cs]
+        wide = vq.grow_pick(UNITS, LOW, cands(4), base, hik, lok, cap, lambda a, c: many(a, [c])[0], 0.0, False,
+                            width=lambda size: 4, evaluate_many=many)
+        same = single[0] == wide[0] and [h["name"] for h in single[1]] == [h["name"] for h in wide[1]]
+        print(f"width 4 ({kind}): same picks {same}, {len(rounds)} measuring rounds for {sum(rounds)} probes, max batch {max(rounds)}")
+        ok &= same and max(rounds) <= 4
     print("ALL OK" if ok else "FAILED")
     sys.exit(0 if ok else 1)
 

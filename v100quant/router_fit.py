@@ -6,7 +6,8 @@ and of the student over the same tokens. For every layer the teacher's routing d
 target; the student's router W is fitted so that softmax(Xq @ W^T) matches it (KL), starting from the student's own
 router, regularized towards the teacher's, with early stopping on held-out chunks. A layer is only changed when the
 held-out KL and top-k agreement both improve. The shared-expert gate (ffn_gate_inp_shexp, one vector) gets the same
-treatment on sigmoid(Xq @ w) vs sigmoid(Xt @ wt) when --gate is given. Only F32 router tensors change: no extra bytes, no kernel change.
+treatment on sigmoid(Xq @ w) vs sigmoid(Xt @ wt) when --gate is given. Only the float router tensors change (in their own
+F32 / F16 type): no extra bytes, no kernel change.
 
   router_fit.py diag --teacher T.gguf --student S.gguf --teacher-dump DT --student-dump DS
   router_fit.py fit  --teacher T.gguf --student S.gguf --teacher-dump DT --student-dump DS --out S.router.gguf
@@ -138,17 +139,19 @@ def fit_gate(torch, xq, gt, w0, split, iters, dev):
 
 
 def patch_f32(src, out, tensors):
-    """copy src to out and overwrite the data of the named F32 tensors in place (every other byte is identical)"""
+    """copy src to out and overwrite the data of the named F32 / F16 tensors in place, in their own type (every other byte
+    is identical)"""
     r = GGUFReader(src, "r")
     by = {t.name: t for t in r.tensors}
     shutil.copyfile(src, out)
     with open(out, "r+b") as f:
         for name, arr in tensors.items():
             t = by[name]
-            if t.tensor_type.name != "F32" or tuple(arr.shape) != tuple(t.data.shape):
+            if t.tensor_type.name not in ("F32", "F16") or tuple(arr.shape) != tuple(t.data.shape):
                 raise RuntimeError(f"{name}: type {t.tensor_type.name} shape {t.data.shape} vs {arr.shape}")
+            tensors[name] = arr = np.ascontiguousarray(arr, dtype=t.data.dtype)
             f.seek(int(t.data_offset))
-            f.write(np.ascontiguousarray(arr, dtype=np.float32).tobytes())
+            f.write(arr.tobytes())
     chk = GGUFReader(out, "r")
     cb = {t.name: t for t in chk.tensors}
     for name, arr in tensors.items():

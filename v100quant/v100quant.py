@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""V100 quant mix pipeline: Q8_0 for sensitive tensors, a 32-block 4-bit type for the rest.
+"""V100 quant mix pipeline: Q8_0 for sensitive tensors, Q4_1 for the rest (never Q4_0).
+
+Types, lowest to highest: Q4_1 where possible (IQ4_NL instead when it is measured no slower and better), Q8_0 where
+needed, F16 if required, F32 only if absolutely necessary (1-D vectors, kernels that take only F32, F16 overflow). No other
+type ends up in a file this script builds (check_types).
 
 Stages (each one records its result in <work>/state.json and is skipped on a rerun):
   inspect  read the source header, classify tensors into tiers and decision units, lint for V100 traps
@@ -11,7 +15,19 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
            the reply ("chat") and the top-token flips, and the progressive pick scores mean, 99.9% and chat with equal
            weight (measured from a one-slot server: batching with other slots moves the numbers by ~10% of the
            Q8_0..Q4_1 gap)
-  arms     build all-high (Q8_0) and all-low arms (Q4_0, Q4_1, optional IQ4_NL), KLD + speed; pick the low type
+  prep     kept float types: tensors llama-quantize copies unchanged keep F16 / F32; BF16 ones become F16 when every op
+           that reads them is a matmul / row-gather weight operand (the compute graph's "uses"; lossless), F32 otherwise.
+           F32 ones of that kind (MoE routers) become F16 only with --f16-floats: on Ornith that cost KLD +5%, p99.9
+           +12..17% for pp +6%, so F32 counts as necessary there.
+           (--fold / --imatrix-shrink) function-preserving rewrites of the float source before any quantization, read
+           from the model's own compute graph so they work for any architecture (fold.py, tools/fold-map): AWQ-style
+           column scales folded into the preceding norm weight / the up rows of a GLU (per expert), alpha searched on
+           the quantizer's own weighted error; per-expert imatrix entries pulled toward their pool so rarely routed
+           experts do not quantize against a handful of tokens. Every later quantization uses the rewritten source and
+           imatrix; the KLD references stay those of the original source
+  arms     build the all-high (Q8_0) and all-low arms (Q4_1, and IQ4_NL unless --no-iq4nl), KLD + speed. The low type is
+           Q4_1, or IQ4_NL if its tg is within --iq4nl-tol % of Q4_1 and its KLD is lower. Never Q4_0 (Q4_1 is better for
+           little extra size or speed)
   probe    (--mode additive) splice band probes (one band of units low, rest high), KLD each
   alloc    (--mode additive) greedy allocation by KLD saved per byte under --max-size and --max-slowdown; frontier table
   grow     (--mode progressive, default) start from the all-low arm and raise bands to Q8_0 one at a time; every candidate is
@@ -21,6 +37,16 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
            inputs of both over the same calibration chunks, fit each layer's router to the teacher's routing distribution
            (router_fit.py), patch only those F32 tensors, KLD again. No size or speed change.
   build    quantize the chosen mix, KLD + speed ABBA against the all-high arm, write report.md
+  q8diag   (--stage q8diag only) the all-high arm dequantized to F16 and measured again: splits its KLD into weight
+           rounding (what is left) and the q8_1 activation rounding of the quantized matmul kernels (what disappears)
+
+Measuring (arms, probe, grow, control, build): every KLD is a perplexity job plus the chat prompts cut into slices for
+one-slot servers, and the jobs run at once on groups of GPUs that each hold the model (--gpu-groups, auto: as many as
+fit). One stream under -sm layer works one GPU at a time, so a group of one or two GPUs measures as fast as all four, and
+the per-prompt numbers do not depend on the group or the slicing. Mixes are not copied: each arm is cut once into one
+GGUF split per decision unit (<scratch>/store/<arm>), and a mix loads as one arm's split set with --shard splits of the
+other. Grow measures as many stale candidates per round as there are groups. Arms quantize at once; prep (CPU) runs
+beside kldbase/chatbase (GPU).
 
 Usage:
   python v100quant.py run   --src model.gguf --work E:/vq/model --launcher path/to/server-start-X.bat --max-size 24G --max-slowdown 10
@@ -38,6 +64,7 @@ import shutil
 import shlex
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -47,6 +74,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 sys.path.insert(0, str(REPO / "gguf-py"))
+sys.path.insert(0, str(HERE))   # sibling modules (fold, ablate, router_fit) also under python -I
 import gguf  # noqa: E402
 from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType as QT  # noqa: E402
 
@@ -58,8 +86,10 @@ BENCH = BIN / "llama-bench.exe"
 IMATRIX = HERE / "bin" / "llama-imatrix.exe"
 ROUTER_DUMP = HERE / "bin" / "llama-router-dump.exe"
 
-BPW = {"q8_0": 8.5, "q4_0": 4.5, "q4_1": 5.0, "iq4_nl": 4.5, "q5_0": 5.5, "q5_1": 6.0, "f16": 16.0}
+BPW = {"iq4_nl": 4.5, "q4_1": 5.0, "q8_0": 8.5, "f16": 16.0, "f32": 32.0}
+ALLOWED = {QT.IQ4_NL, QT.Q4_1, QT.Q8_0, QT.F16, QT.F32}   # lowest to highest (user 12-05); F32 only if absolutely necessary
 HIGH = "q8_0"
+LOW = "q4_1"   # the default 4-bit type of a mix; IQ4_NL only if measured no slower (user 12-05: no Q4_0)
 
 # ---------------------------------------------------------------------------------------------------------------------
 # tensor classification
@@ -136,7 +166,7 @@ def lint(reader, devices=4):
             if "ffn" in t.name and per_dev % 256 != 0:
                 issues.append(f"{t.name}: {t.tensor_type.name} 256-block on K={k}: {k // 256} split units over {devices} GPUs")
             else:
-                issues.append(f"{t.name}: {t.tensor_type.name} K-quant (slower than Q8_0/Q4_0 class on V100)")
+                issues.append(f"{t.name}: {t.tensor_type.name} K-quant (slower than the 32-block Q8_0/Q4_1 types on V100)")
     for pat, other in GROUPS:
         for name, ty in types.items():
             m = re.match(pat, name)
@@ -155,13 +185,17 @@ class State:
     def __init__(self, work):
         self.path = Path(work) / "state.json"
         self.d = json.loads(self.path.read_text()) if self.path.exists() else {}
+        self.lock = threading.RLock()   # measurement and prep threads save results too
 
     def done(self, stage):
         return stage in self.d
 
     def set(self, stage, value):
-        self.d[stage] = value
-        self.path.write_text(json.dumps(self.d, indent=1))
+        with self.lock:
+            self.d[stage] = value
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(json.dumps(self.d, indent=1))
+            tmp.replace(self.path)
 
     def __getitem__(self, k):
         return self.d[k]
@@ -544,51 +578,71 @@ def stage_chatbase(args, st, env, flags, affinity):
             finally:
                 srv.stop()
                 time.sleep(3)
-        probs = chat_probs(args, args.src, prompts, work / "server.log")
+        probs = chat_probs_sliced(args, env, args.src, prompts)
     f.write_text(json.dumps({"prompts": prompts, "probs": [{str(k): v for k, v in d.items()} for d in probs]}),
                  encoding="utf-8")
     log(f"chatbase: {len(prompts)} user turns -> {f}")
     st.set("chatbase", {"file": str(f), "n": len(prompts)})
 
 
-def chat_probs(args, model, prompts, log_file):
+class GpuOOM(RuntimeError):
+    pass
+
+
+OOM_RE = re.compile(r"out of memory|cudaMalloc failed|failed to allocate|unable to allocate", re.I)
+
+
+def oom_in(log_file, start=0):
+    """did the run that wrote log_file from byte `start` on run out of memory"""
+    try:
+        with open(log_file, "rb") as f:
+            f.seek(start)
+            return bool(OOM_RE.search(f.read().decode("utf-8", "replace")))
+    except OSError:
+        return False
+
+
+def chat_probs(args, model, prompts, log_file, devs=None, port=None):
     """first-token distributions of model on prompts from a one-slot server, one request at a time. With several slots
     a prompt's logits depend on what it is batched with: two 8-slot passes over one Q4_1 file gave chat KL 0.00369 and
-    0.00389 (~10% of the Q8_0..Q4_1 gap, enough to reorder growth candidates); one slot is bit-identical run to run."""
+    0.00389 (~10% of the Q8_0..Q4_1 gap, enough to reorder growth candidates); one slot is bit-identical run to run.
+    devs: CUDA_VISIBLE_DEVICES of the server (default the launcher's); model: a path or a split set (model_cli)."""
     env, flags, affinity = args.launch
-    srv = Server(str(model), env, flags, affinity, args.port, 1, 4096, log_file, sm="layer")
+    path, menv = model_cli(model)
+    e = {**env, **menv, **({"CUDA_VISIBLE_DEVICES": devs} if devs else {})}
+    log_file = Path(log_file)
+    start = log_file.stat().st_size if log_file.exists() else 0
+    srv = Server(path, e, flags, affinity, port or args.port, 1, 4096, log_file, sm="layer")
     try:
-        srv.wait()
+        try:
+            srv.wait()
+        except RuntimeError:
+            if oom_in(log_file, start):
+                raise GpuOOM(f"chat server out of GPU memory on {devs}")
+            raise
         return first_token_probs(srv, prompts, 1)
     finally:
         srv.stop()
         time.sleep(3)
 
 
-def chat_term(args, st, model, tag):
-    """first-token KL of the reply vs the source on the chatbase prompts (the caller holds the GPU lock)"""
-    cb = st.d.get("chatbase") or {}
-    if not cb.get("n"):
-        return {}
-    d = json.loads(Path(cb["file"]).read_text(encoding="utf-8"))
-    ref = [{int(k): v for k, v in x.items()} for x in d["probs"]]
-    probs = chat_probs(args, model, d["prompts"], Path(args.work) / "chat-server.log")
-    m, flips = chat_kl(ref, probs)
-    log(f"chat {tag}: first-token KL {m:.5f}, top token changed on {flips}/{len(ref)}")
-    return {"chat": m, "chat_flips": flips}
+def chat_probs_sliced(args, env, model, prompts):
+    """chat_probs with the prompts cut into one slice per GPU group that holds the model"""
+    nb = model_bytes(model)
+    n = len(gpu_groups(args, env, nb))
+    step = -(-len(prompts) // n)
+    work = Path(args.work)
+    jobs = [lambda devs, slot, j=j: chat_probs(args, model, prompts[j * step:(j + 1) * step], work / f"chat-server-{slot}.log",
+                                               devs, args.port + slot) for j in range(n)]
+    return [p for part in gpu_map(args, env, jobs, nb) for p in part]
 
 
 KLD_KEYS = {"mean": r"Mean\s+KLD:\s+([-\d.e]+)", "p99": r"99\.0%\s+KLD:\s+([-\d.e]+)", "p999": r"99\.9%\s+KLD:\s+([-\d.e]+)",
             "max": r"Maximum KLD:\s+([-\d.e]+)", "same_top": r"Same top p:\s+([\d.]+)"}
 
 
-def kld(args, st, env, model, tag):
-    work = Path(args.work)
-    lf = work / f"kld-{tag}.log"
-    lf.unlink(missing_ok=True)
-    run(ppl_args(model, args.kld_ctx, ["--kl-divergence-base", st["kldbase"]["file"], "--kl-divergence"]),
-        common_env(env), None, lf)
-    text = lf.read_text(encoding="utf-8", errors="replace")
+def parse_kld(lf, tag):
+    text = Path(lf).read_text(encoding="utf-8", errors="replace")
     res = {}
     for k, pat in KLD_KEYS.items():
         m = re.findall(pat, text)
@@ -596,8 +650,171 @@ def kld(args, st, env, model, tag):
             raise RuntimeError(f"no '{k}' in {lf}")
         res[k] = float(m[-1])
     log(f"KLD {tag}: mean {res['mean']:.5f} p99.9 {res['p999']:.4f} same-top {res['same_top']:.2f}%")
-    res.update(chat_term(args, st, model, tag))
     return res
+
+
+SPLIT_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
+
+
+def model_cli(model):
+    """the -m path and extra env of a model to measure: a GGUF path, or a split set (main split, [shard paths]) whose
+    shards replace the main set's splits of the same file name (llama-model-loader, --shard / LLAMA_ARG_SHARD)"""
+    if isinstance(model, (str, Path)):
+        return str(model), {}
+    main, shards = model
+    return str(main), ({"LLAMA_ARG_SHARD": ",".join(str(x) for x in shards)} if shards else {})
+
+
+def model_bytes(model):
+    """file bytes of a model; a split set counts its main set with the shards swapped in"""
+    if isinstance(model, (str, Path)):
+        return Path(model).stat().st_size
+    main, shards = Path(model[0]), {Path(x).name: Path(x) for x in model[1]}
+    m = SPLIT_RE.match(main.name)
+    n = int(m.group(3))
+    names = [f"{m.group(1)}-{i:05d}-of-{n:05d}.gguf" for i in range(1, n + 1)]
+    return sum((shards.get(x) or main.with_name(x)).stat().st_size for x in names)
+
+
+GPU_BYTES = 32e9     # what one V100 32 GB holds after the CUDA context
+GPU_FIXED = 2.5e9    # per GPU: compute buffers + KV of the KLD and chat runs; once more for the output logits
+
+
+def gpu_devices(env):
+    return [d.strip() for d in env.get("CUDA_VISIBLE_DEVICES", "0,1,2,3").split(",") if d.strip()]
+
+
+def gpu_groups(args, env, nbytes):
+    """the launcher's GPUs cut into equal groups that each hold a model of nbytes, as many as possible (--gpu-groups
+    auto) or at most --gpu-groups N; sizes that ran out of memory before (gpu_nofit) are skipped"""
+    devs = gpu_devices(env)
+    want = str(getattr(args, "gpu_groups", "1"))
+    nofit = getattr(args, "gpu_nofit", {})
+    for n in sorted((d for d in range(1, len(devs) + 1) if len(devs) % d == 0), reverse=True):
+        k = len(devs) // n
+        ok = nbytes < nofit.get(k, float("inf"))
+        if want == "auto":
+            ok = ok and nbytes * 1.03 + GPU_FIXED * (k + 1) <= k * GPU_BYTES
+        else:
+            ok = ok and n <= int(want)
+        if ok:
+            return [",".join(devs[i * k:(i + 1) * k]) for i in range(n)]
+    return [",".join(devs)]
+
+
+def gpu_map(args, env, jobs, nbytes):
+    """run jobs [fn(devs, slot) -> result] at once on GPU groups that each hold nbytes, one job per group at a time, in
+    list order; results in job order. Jobs that run out of memory (GpuOOM) run again on fewer, larger groups, and that
+    group size is not used again for models this large."""
+    results, todo = [None] * len(jobs), list(range(len(jobs)))
+    if not hasattr(args, "gpu_nofit"):
+        args.gpu_nofit = {}
+    while todo:
+        groups = gpu_groups(args, env, nbytes)
+        queue, lock, failed, errors = list(todo), threading.Lock(), [], []
+
+        def worker(slot):
+            while True:
+                with lock:
+                    if not queue or errors:
+                        return
+                    j = queue.pop(0)
+                try:
+                    results[j] = jobs[j](groups[slot], slot)
+                except GpuOOM as ex:
+                    log(f"out of GPU memory on {groups[slot]}: {ex}")
+                    with lock:
+                        failed.append(j)
+                except BaseException as ex:   # noqa: B036 - re-raised in the caller's thread
+                    with lock:
+                        errors.append(ex)
+
+        threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(len(groups))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if errors:
+            raise errors[0]
+        if failed:
+            k = len(groups[0].split(","))
+            if len(groups) == 1:
+                raise RuntimeError(f"out of GPU memory on all GPUs ({groups[0]})")
+            args.gpu_nofit[k] = min(args.gpu_nofit.get(k, float("inf")), nbytes)
+            log(f"{len(failed)} jobs ran out of memory on {k}-GPU groups; running them on larger groups")
+        todo = sorted(failed)
+    return results
+
+
+def measure_many(args, st, env, items, on_done=None):
+    """KLD (+ chat term) of several models at once: items [(model, tag)] -> results in item order; on_done(i, result)
+    is called (under a lock) as each one completes, to save partial state. Each item is one perplexity job plus its chat
+    prompts in slices for one-slot servers (one slice, or one per GPU group when there are fewer items than groups);
+    gpu_map runs the jobs on groups that hold the largest item."""
+    work = Path(args.work)
+    cb = st.d.get("chatbase") or {}
+    prompts, ref = [], []
+    if cb.get("n"):
+        d = json.loads(Path(cb["file"]).read_text(encoding="utf-8"))
+        prompts, ref = d["prompts"], [{int(k): v for k, v in x.items()} for x in d["probs"]]
+    nbytes = max(model_bytes(m) for m, _ in items)
+    n_groups = len(gpu_groups(args, env, nbytes))
+    n_slices = min((n_groups if len(items) < n_groups else 1) if prompts else 0, len(prompts))
+    step = -(-len(prompts) // max(n_slices, 1))
+    parts = [{} for _ in items]
+    left = [1 + n_slices for _ in items]
+    out = [None] * len(items)
+    lock = threading.Lock()
+
+    def finish(i, key, value):
+        with lock:
+            parts[i][key] = value
+            left[i] -= 1
+            if left[i]:
+                return
+            res = dict(parts[i]["ppl"])
+            if n_slices:
+                m, flips = chat_kl(ref, [p for j in range(n_slices) for p in parts[i][j]])
+                log(f"chat {items[i][1]}: first-token KL {m:.5f}, top token changed on {flips}/{len(ref)}")
+                res.update({"chat": m, "chat_flips": flips})
+            out[i] = res
+            if on_done:
+                on_done(i, res)
+
+    def ppl_job(i):
+        model, tag = items[i]
+
+        def job(devs, slot):
+            path, menv = model_cli(model)
+            lf = work / f"kld-{tag}.log"
+            lf.unlink(missing_ok=True)
+            try:
+                run(ppl_args(path, args.kld_ctx, ["--kl-divergence-base", st["kldbase"]["file"], "--kl-divergence"]),
+                    {**common_env(env), **menv, "CUDA_VISIBLE_DEVICES": devs}, None, lf)
+            except RuntimeError:
+                if oom_in(lf):
+                    raise GpuOOM(f"KLD {tag}")
+                raise
+            finish(i, "ppl", parse_kld(lf, tag))
+        return job
+
+    def chat_job(i, j):
+        def job(devs, slot):
+            finish(i, j, chat_probs(args, items[i][0], prompts[j * step:(j + 1) * step], work / f"chat-server-{slot}.log",
+                                    devs, args.port + slot))
+        return job
+
+    jobs = []
+    for i in range(len(items)):
+        jobs += [ppl_job(i)] + [chat_job(i, j) for j in range(n_slices)]
+    if len(items) > 1 or n_groups > 1:
+        log(f"measuring {len(items)} models: {len(jobs)} jobs on {n_groups} GPU groups")
+    gpu_map(args, env, jobs, nbytes)
+    return out
+
+
+def kld(args, st, env, model, tag):
+    return measure_many(args, st, env, [(model, tag)])[0]
 
 
 def bench(args, env, flags, affinity, model, tag):
@@ -630,15 +847,25 @@ def write_tt(path, assign):
             f.write(f"^{re.escape(name)}$={ty}\n")
 
 
-def quantize(args, st, assign, low, out, tag):
+def quantize(args, st, assign, low, out, tag, threads=None):
     """assign: tensor name -> type for every quantized tensor; tensors in 'keep' are left as in the source."""
     work = Path(args.work)
     tt = work / f"tt-{tag}.txt"
     write_tt(tt, assign)
-    run([LLAMA, "quantize", "--allow-requantize", "--pure", "--imatrix", st["imatrix"]["file"], "--tensor-type-file", tt,
-         "--output-tensor-type", HIGH, "--token-embedding-type", HIGH, args.src, out, low.upper(), str(args.threads)],
+    prep = st.d.get("prep") or {}
+    src, imat = prep.get("src") or args.src, prep.get("imatrix") or st["imatrix"]["file"]
+    run([LLAMA, "quantize", "--allow-requantize", "--pure", "--imatrix", imat, "--tensor-type-file", tt,
+         "--output-tensor-type", HIGH, "--token-embedding-type", HIGH, src, out, low.upper(), str(threads or args.threads)],
         {"GGML_QUANT_EXACT": "2"} if getattr(args, "exact_scales", False) else None, None, work / f"quantize-{tag}.log")
+    check_types(out)
     return out
+
+
+def check_types(path):
+    """every tensor of a built file is one of ALLOWED (IQ4_NL, Q4_1, Q8_0, F16, F32)"""
+    bad = [f"{t.name} {t.tensor_type.name}" for t in GGUFReader(path, "r").tensors if t.tensor_type not in ALLOWED]
+    if bad:
+        raise RuntimeError(f"{path}: {len(bad)} tensors outside IQ4_NL/Q4_1/Q8_0/F16/F32, e.g. {bad[:6]}")
 
 
 def full_assign(st, low_units, low):
@@ -651,28 +878,76 @@ def full_assign(st, low_units, low):
     return a
 
 
-def splice(hi_path, lo_path, low_tensors, out):
-    """a GGUF with the tensors in low_tensors taken from lo_path and every other tensor from hi_path (byte copy)."""
-    hi, lo = GGUFReader(hi_path, "r"), GGUFReader(lo_path, "r")
-    lo_t = {t.name: t for t in lo.tensors}
-    arch = hi.fields[gguf.Keys.General.ARCHITECTURE].contents()
-    w = GGUFWriter(out, arch, endianess=hi.endianess)
-    for f in hi.fields.values():
-        if f.name == gguf.Keys.General.ARCHITECTURE or f.name.startswith("GGUF."):
-            continue
-        vt = f.types[0]
-        w.add_key_value(f.name, f.contents(), vt, sub_type=f.types[-1] if vt == gguf.GGUFValueType.ARRAY else None)
-    plan = []
-    for t in hi.tensors:
-        src = lo_t[t.name] if t.name in low_tensors else t
-        w.add_tensor_info(src.name, src.data.shape, src.data.dtype, src.data.nbytes, src.tensor_type)
-        plan.append(src)
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_ti_data_to_file()
-    for src in plan:
-        w.write_tensor_data(src.data, tensor_endianess=hi.endianess)
-    w.close()
+def explode(path, out_dir, groups, threads=8):
+    """path cut into numbered GGUF splits: split 1 = the metadata + every tensor outside the groups, split i + 2 =
+    groups[i]. Two files of one model cut with the same groups have interchangeable splits, so a mix of them loads as one
+    split set (model_cli) instead of a spliced copy. Byte copy; returns the split paths."""
+    r = GGUFReader(path, "r")
+    n = len(groups) + 1
+    where = {name: i + 1 for i, g in enumerate(groups) for name in g}
+    parts = [[] for _ in range(n)]
+    for t in r.tensors:
+        parts[where.get(t.name, 0)].append(t)
+    arch = r.fields[gguf.Keys.General.ARCHITECTURE].contents()
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths = [out_dir / f"m-{i + 1:05d}-of-{n:05d}.gguf" for i in range(n)]
+
+    def write(i):
+        tmp = paths[i].with_name(paths[i].name + ".tmp")
+        w = GGUFWriter(tmp, arch, endianess=r.endianess)
+        if i == 0:
+            for f in r.fields.values():
+                if f.name == gguf.Keys.General.ARCHITECTURE or f.name.startswith(("GGUF.", "split.")):
+                    continue
+                vt = f.types[0]
+                w.add_key_value(f.name, f.contents(), vt, sub_type=f.types[-1] if vt == gguf.GGUFValueType.ARRAY else None)
+        w.add_uint16(gguf.Keys.Split.LLM_KV_SPLIT_NO, i)
+        w.add_uint16(gguf.Keys.Split.LLM_KV_SPLIT_COUNT, n)
+        w.add_int32(gguf.Keys.Split.LLM_KV_SPLIT_TENSORS_COUNT, len(r.tensors))
+        for t in parts[i]:
+            w.add_tensor_info(t.name, t.data.shape, t.data.dtype, t.data.nbytes, t.tensor_type)
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_ti_data_to_file()
+        for t in parts[i]:
+            w.write_tensor_data(t.data, tensor_endianess=r.endianess)
+        w.close()
+        tmp.replace(paths[i])
+
+    with cf.ThreadPoolExecutor(threads) as pool:
+        list(pool.map(write, range(n)))
+    return paths
+
+
+def stores(args, st, tags):
+    """split stores of the arms in tags (one split per decision unit; built at once, rebuilt when the arm file changed):
+    [{"main": split 1, "split": {unit: path}}]"""
+    units = st["inspect"]["units"]
+    keys = sorted(units, key=lambda u: (units[u]["layer"], u))
+    n = len(keys) + 1
+
+    def one(tag):
+        f = Path(st["arms"]["arms"][tag]["file"])
+        d = Path(args.scratch or args.work) / "store" / tag
+        stamp = [f.stat().st_size, int(f.stat().st_mtime)]
+        paths = [d / f"m-{i + 1:05d}-of-{n:05d}.gguf" for i in range(n)]
+        rec = st.d.get("stores", {}).get(tag)
+        if not (rec and rec["stamp"] == stamp and all(p.exists() for p in paths)):
+            log(f"split store {tag}: {f} -> {d} ({n} splits)")
+            shutil.rmtree(d, ignore_errors=True)
+            paths = explode(f, d, [set(units[u]["tensors"]) for u in keys])
+            with st.lock:
+                st.set("stores", {**st.d.get("stores", {}), tag: {"dir": str(d), "stamp": stamp}})
+        return {"main": str(paths[0]), "split": {u: str(p) for u, p in zip(keys, paths[1:])}}
+
+    with cf.ThreadPoolExecutor(len(tags)) as pool:
+        return list(pool.map(one, tags))
+
+
+def mix(base, other, units):
+    """the split set of store `base` with the splits of `units` taken from store `other`"""
+    return base["main"], [other["split"][u] for u in sorted(units)]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -858,6 +1133,9 @@ def stage_inspect(args, st):
         f"tier F {len(tier_f)} tensors ({n_f / 1e9:.3f} B, {FLOAT_TYPE}), keep {len(keep)}")
     for i in issues[:20]:
         log("lint: " + i)
+    odd = [f"{t.name} {t.tensor_type.name}" for t in r.tensors if t.name in set(keep) and t.tensor_type not in (QT.F16, QT.F32)]
+    if odd:   # llama-quantize copies these unchanged; prep turns float ones into F16/F32, other types cannot be fixed
+        log(f"{len(odd)} kept tensors are neither F16 nor F32 (e.g. {odd[:4]}): prep rewrites them")
     st.set("inspect", {"tier_a": tier_a, "tier_f": tier_f, "keep": keep, "units": units, "n_a": n_a, "n_f": n_f,
                        "n_keep_bytes": 0, "arch": r.fields[gguf.Keys.General.ARCHITECTURE].contents(), "issues": issues})
 
@@ -870,34 +1148,138 @@ def size_of(st, low_units, low):
     return b
 
 
+def stage_prep(args, st, env, flags, affinity):
+    """rewrites of the float source and the imatrix before any quantization (see fold.py): kept float types, AWQ fold,
+    imatrix shrinkage"""
+    import fold as fd
+    keep = set(st["inspect"]["keep"])
+    floats = args.f16_floats or fd.has_bf16(GGUFReader(args.src, "r"), keep)
+    if not (args.fold or args.imatrix_shrink > 0 or floats):
+        st.set("prep", {})
+        return
+    work = Path(args.work)
+    res = {}
+    fmap = None
+    if args.fold or floats:
+        fmap = fd.run_fold_map(args.src, work / "fold-map.json", args.threads, log,
+                               run=lambda c: run(c, None, None, work / "fold-map.log"))
+    plan = {"col": {}, "row": {}, "div": {}}
+    if floats:
+        f16, f32, other = fd.float_plan(GGUFReader(args.src, "r"), keep, fmap.get("uses", {}), args.f16_floats)
+        if other:
+            raise RuntimeError(f"kept tensors that are not float, so they cannot become F16/F32: {other[:6]}")
+        plan.update({"f16": f16, "f32": f32})
+        log(f"kept float types: {len(f16)} tensors to F16 (read only as matmul / row-gather weights"
+            f"{'' if args.f16_floats else ', BF16 ones'}), {len(f32)} BF16 to F32")
+        res["floats"] = {"f16": f16, "f32": f32}
+    imat = fd.Imatrix(st["imatrix"]["file"])
+    if args.imatrix_shrink > 0:
+        n = imat.shrink(args.imatrix_shrink)
+        log(f"imatrix: {n} per-expert entries shrunk toward their pool (k = {args.imatrix_shrink:g} tokens)")
+        res["shrink"] = {"k": args.imatrix_shrink, "entries": n}
+    src = args.src
+    if args.fold:
+        insp = st["inspect"]
+        low_types = [fd.QTYPES[t] for t in (args.fold_types.split(",") if args.fold_types else [HIGH] + arm_tags(args)[1:])]
+        tier_a = set(insp["tier_a"])
+        units = {n for u in insp["units"].values() for n in u["tensors"]}
+
+        def types_of(name):   # the types a tensor can end up in; float-kept tensors are scaled but not scored
+            return low_types if name in units else [fd.QTYPES[HIGH]] if name in tier_a else []
+
+        cache = work / "fold-plan.npz"
+        if cache.exists():
+            scales, rep = fd.load_plan(cache)
+            log(f"fold: scales from {cache}")
+        else:
+            scales, rep = fd.plan_scales(args.src, fmap, imat, types_of, threads=args.fold_threads, log=log)
+            fd.save_plan(cache, scales, rep)
+        (work / "fold-report.json").write_text(json.dumps(rep, indent=1))
+        plan.update(scales)
+        fd.update_imatrix(imat, plan)
+        res["fold"] = {"norm": sum(1 for x in rep["norm"] if x["alpha"] > 0), "norm_groups": len(fmap["norm"]),
+                       "glu": sum(1 for x in rep["glu"] if x.get("alpha_mean", 0) > 0), "glu_groups": len(fmap["glu"]),
+                       "skipped": len(fmap["skipped"])}
+    if plan["col"] or plan["row"] or plan["div"] or plan.get("f16") or plan.get("f32"):
+        out = Path(args.fold_out or (work / "prep.gguf"))
+        tmp = out.with_name(out.name + ".tmp")
+        fd.apply_plan(args.src, tmp, plan, log)
+        tmp.replace(out)
+        src = str(out)
+    imat_out = work / "imatrix-prep.gguf"
+    imat.write(imat_out)
+    res.update({"src": src, "imatrix": str(imat_out)})
+    st.set("prep", res)
+
+
+def stage_q8diag(args, st, env, flags, affinity):
+    """the all-high arm with its weights dequantized to F16: same weight rounding, no q8_1 activation rounding"""
+    work = Path(args.work)
+    hi = st["arms"]["arms"]["hi"]
+    out = Path(args.scratch or args.work) / "arm-hi-f16.gguf"
+    run([LLAMA, "quantize", "--allow-requantize", hi["file"], out, "F16", str(args.threads)], None, None,
+        work / "quantize-hi-f16.log")
+    try:
+        with GpuLock("v100quant-q8diag", not args.no_lock):
+            k = kld(args, st, env, out, "hi-f16")
+    finally:
+        out.unlink(missing_ok=True)
+    h = hi["kld"]
+    log(f"q8diag: all-Q8_0 KLD {h['mean']:.5f} -> {k['mean']:.5f} with the same weights in F16 "
+        f"({100 * (1 - k['mean'] / max(h['mean'], 1e-12)):.0f}% of it is activation rounding)")
+    st.set("q8diag", {"hi": h, "hi_f16": k})
+
+
+def arm_tags(args):
+    return ["hi", LOW] + (["iq4_nl"] if getattr(args, "iq4nl", False) else [])
+
+
+def build_arms(args, st):
+    """quantize the arms that do not exist yet, all at once with the threads shared (quantize works per row, so the
+    files do not depend on the thread count); main() runs this beside kldbase/chatbase"""
+    work = Path(args.work)
+    all_units = set(st["inspect"]["units"])
+    todo = [t for t in arm_tags(args) if not (work / f"arm-{t}.gguf").exists()]
+
+    def build(tag):
+        low = HIGH if tag == "hi" else tag
+        out, tmp = work / f"arm-{tag}.gguf", work / f"arm-{tag}.tmp.gguf"
+        quantize(args, st, full_assign(st, set() if tag == "hi" else all_units, low), low, tmp, tag,
+                 threads=max(4, args.threads // len(todo)))
+        tmp.replace(out)
+
+    if todo:
+        with cf.ThreadPoolExecutor(len(todo)) as pool:
+            list(pool.map(build, todo))
+
+
 def stage_arms(args, st, env, flags, affinity):
     work = Path(args.work)
-    insp = st["inspect"]
-    all_units = set(insp["units"])
-    arms = {"hi": None}
-    lows = ["q4_0", "q4_1"] + (["iq4_nl"] if args.ref_iq4nl else [])
-    for low in lows:
-        arms[low] = None
+    tags = arm_tags(args)
     res = st.d.get("arms_partial", {})
-    for tag in arms:
-        out = work / f"arm-{tag}.gguf"
-        if not out.exists():
-            assign = full_assign(st, set() if tag == "hi" else all_units, HIGH if tag == "hi" else tag)
-            quantize(args, st, assign, HIGH if tag == "hi" else tag, out, tag)
+    build_arms(args, st)
     with GpuLock("v100quant-arms", not args.no_lock):
-        for tag in arms:
-            if tag in res:
-                continue
-            out = work / f"arm-{tag}.gguf"
-            r = {"file": str(out), "kld": kld(args, st, env, out, tag), "size": out.stat().st_size}
-            r["bench"] = bench(args, env, flags, affinity, out, tag)
-            res[tag] = r
+        new = [t for t in tags if t not in res]
+
+        def done(i, k):
+            out = work / f"arm-{new[i]}.gguf"
+            res[new[i]] = {"file": str(out), "kld": k, "size": out.stat().st_size}
             st.set("arms_partial", res)
-    q40, q41 = res["q4_0"], res["q4_1"]
-    use_q41 = q41["bench"]["tg"] >= (1 - args.q41_tol / 100) * q40["bench"]["tg"] and q41["kld"]["mean"] < q40["kld"]["mean"]
-    low = "q4_1" if use_q41 else "q4_0"
-    log(f"low type: {low} (q4_1 tg {q41['bench']['tg']:.1f} vs q4_0 {q40['bench']['tg']:.1f}, "
-        f"KLD {q41['kld']['mean']:.5f} vs {q40['kld']['mean']:.5f})")
+
+        if new:
+            measure_many(args, st, env, [(work / f"arm-{t}.gguf", t) for t in new], done)
+        for t in tags:   # speed one at a time on every GPU, as the launcher runs
+            if "bench" not in res[t]:
+                res[t]["bench"] = bench(args, env, flags, affinity, Path(res[t]["file"]), t)
+                st.set("arms_partial", res)
+    res = {t: res[t] for t in tags}   # a Q4_0 arm from an older run is not carried over
+    low = LOW
+    if "iq4_nl" in res:   # IQ4_NL only when it costs no real speed and is better
+        nl, q = res["iq4_nl"], res[LOW]
+        if nl["bench"]["tg"] >= (1 - args.iq4nl_tol / 100) * q["bench"]["tg"] and nl["kld"]["mean"] < q["kld"]["mean"]:
+            low = "iq4_nl"
+        log(f"low type: {low} (iq4_nl tg {nl['bench']['tg']:.1f} vs q4_1 {q['bench']['tg']:.1f}, "
+            f"KLD {nl['kld']['mean']:.5f} vs {q['kld']['mean']:.5f})")
     st.set("arms", {"arms": res, "low": low})
 
 
@@ -914,23 +1296,16 @@ def bands(st, band):
 
 
 def stage_probe(args, st, env, flags, affinity):
-    work = Path(args.work)
-    arms = st["arms"]["arms"]
     low = st["arms"]["low"]
-    hi_file, lo_file = arms["hi"]["file"], arms[low]["file"]
-    units = st["inspect"]["units"]
     res = st.d.get("probe_partial", {})
-    probe_file = Path(args.scratch or args.work) / "probe.gguf"
     todo = [b for b in bands(st, args.band) if b["name"] not in res]
     if todo:
+        hi_s, lo_s = stores(args, st, ["hi", low])
         with GpuLock("v100quant-probe", not args.no_lock):
-            for b in todo:
-                lowt = {n for k in b["units"] for n in units[k]["tensors"]}
-                log(f"probe {b['name']}: {len(lowt)} tensors low")
-                splice(hi_file, lo_file, lowt, probe_file)
-                res[b["name"]] = {"units": b["units"], "kld": kld(args, st, env, probe_file, "probe-" + b["name"])}
+            def done(i, k):
+                res[todo[i]["name"]] = {"units": todo[i]["units"], "kld": k}
                 st.set("probe_partial", res)
-    probe_file.unlink(missing_ok=True)
+            measure_many(args, st, env, [(mix(hi_s, lo_s, b["units"]), "probe-" + b["name"]) for b in todo], done)
     st.set("probe", res)
 
 
@@ -1026,7 +1401,8 @@ def gap_score(k, hi, lo):
     return sum((k[s] - hi[s]) / max(lo[s] - hi[s], 1e-12) for s in keys) / len(keys)
 
 
-def grow_pick(units, low, cands, start, hik, lok, max_size, evaluate, min_gain=0.0, exact=False, log_fn=None, target=None):
+def grow_pick(units, low, cands, start, hik, lok, max_size, evaluate, min_gain=0.0, exact=False, log_fn=None, target=None,
+              width=1, evaluate_many=None):
     """Lazy-greedy growth of the high set. Pure logic (no files), so it can be tested with a fake `evaluate`.
 
     cands: [{"name", "units"}]; start: bytes of the all-low file; evaluate(accepted_units, cand) -> KLD dict of
@@ -1035,6 +1411,9 @@ def grow_pick(units, low, cands, start, hik, lok, max_size, evaluate, min_gain=0
     and it is taken once it is still on top. exact=True re-measures every remaining candidate each round instead.
     A candidate that no longer fits --max-size is split into single units that are tried the same way.
     target: stop once the accepted mix measures a KLD mean <= target.
+    width (int, or a function of the mix size in bytes) + evaluate_many(accepted, [cand, ...]) -> [KLD dict, ...]: measure
+    that many stale candidates at once, the top entry and the ones below it down to the first that is fresh or does not
+    fit. The extra measurements only replace bounds by current values, so the pick is the width=1 pick while gains shrink.
     Returns (accepted_units, history); history[i] = {"name", "units", "kld", "size", "gain"}."""
     import heapq
     per_byte = (BPW[HIGH] - BPW[low]) / 8
@@ -1051,12 +1430,20 @@ def grow_pick(units, low, cands, start, hik, lok, max_size, evaluate, min_gain=0
                 for u in c["units"]:
                     heapq.heappush(heap, (neg, u, -1, {"name": u, "units": [u]}))
             continue
-        if stamp != len(history):   # measured against an older mix: measure again
-            k = evaluate(accepted, c)
-            gain = gap_score(cur, hik, lok) - gap_score(k, hik, lok)
-            if log_fn:
-                log_fn(f"  {name}: gain {gain:+.4f} of the gap ({gain / extra * 1e9:+.5f} per GB), KLD mean {k['mean']:.5f}")
-            heapq.heappush(heap, (-gain / extra, name, len(history), {**c, "kld": k, "gain": gain}))
+        if stamp != len(history):   # measured against an older mix: measure again (with the next stale ones if width > 1)
+            w = width(size + extra) if callable(width) else width
+            batch = [(name, c)]
+            while evaluate_many and len(batch) < w and heap and heap[0][2] != len(history) \
+                    and size + nbytes(heap[0][3]["units"]) <= max_size:
+                _, n2, _, c2 = heapq.heappop(heap)
+                batch.append((n2, c2))
+            ks = evaluate_many(accepted, [b[1] for b in batch]) if len(batch) > 1 else [evaluate(accepted, c)]
+            for (n2, c2), k in zip(batch, ks):
+                ex2 = nbytes(c2["units"])
+                gain = gap_score(cur, hik, lok) - gap_score(k, hik, lok)
+                if log_fn:
+                    log_fn(f"  {n2}: gain {gain:+.4f} of the gap ({gain / ex2 * 1e9:+.5f} per GB), KLD mean {k['mean']:.5f}")
+                heapq.heappush(heap, (-gain / ex2, n2, len(history), {**c2, "kld": k, "gain": gain}))
             continue
         if c["gain"] <= min_gain:   # best measured candidate does not help any more
             break
@@ -1076,7 +1463,6 @@ def stage_grow(args, st, env, flags, affinity):
     work = Path(args.work)
     arms = st["arms"]["arms"]
     low = st["arms"]["low"]
-    hi_file, lo_file = arms["hi"]["file"], arms[low]["file"]
     units = st["inspect"]["units"]
     hik, lok = arms["hi"]["kld"], arms[low]["kld"]
     max_size = parse_size(args.max_size) if args.max_size else float("inf")
@@ -1084,29 +1470,35 @@ def stage_grow(args, st, env, flags, affinity):
     if base > max_size:
         raise RuntimeError("--max-size is below the all-low size")
     cache = st.d.get("grow_cache", {})   # (current mix, candidate) -> KLD; makes a rerun resume where it stopped
-    probe_file = Path(args.scratch or args.work) / "grow.gguf"
+    lo_s, hi_s = stores(args, st, [low, "hi"])
     stack = contextlib.ExitStack()
     locked = []
 
-    def evaluate(accepted, c):
-        key = ",".join(sorted(accepted)) + "|" + c["name"]
-        if key not in cache:
+    def evaluate_many(accepted, cs):
+        keys = [",".join(sorted(accepted)) + "|" + c["name"] for c in cs]
+        todo = [(k, c) for k, c in zip(keys, cs) if k not in cache]
+        if todo:
             if not locked:
                 locked.append(stack.enter_context(GpuLock("v100quant-grow", not args.no_lock)))
-            high_t = {n for u in set(accepted) | set(c["units"]) for n in units[u]["tensors"]}
-            log(f"probe +{c['name']} on {len(accepted)} high units: {len(high_t)} tensors high")
-            splice(lo_file, hi_file, high_t, probe_file)   # base all-low, the high set from the Q8_0 arm
-            cache[key] = kld(args, st, env, probe_file, f"grow-{len(accepted)}-{re.sub(r'[^A-Za-z0-9-]', '_', c['name'])}")
-            st.set("grow_cache", cache)
-        return cache[key]
+            items = []
+            for k, c in todo:
+                high = set(accepted) | set(c["units"])
+                log(f"probe +{c['name']} on {len(accepted)} high units: {sum(len(units[u]['tensors']) for u in high)} tensors high")
+                items.append((mix(lo_s, hi_s, high), f"grow-{len(accepted)}-{re.sub(r'[^A-Za-z0-9-]', '_', c['name'])}"))
+
+            def done(i, r):
+                cache[todo[i][0]] = r
+                st.set("grow_cache", cache)
+            measure_many(args, st, env, items, done)
+        return [cache[k] for k in keys]
 
     cands = [{"name": b["name"], "units": b["units"]} for b in bands(st, args.band)]
     try:
-        accepted, history = grow_pick(units, low, cands, base, hik, lok, max_size, evaluate, args.grow_min_gain,
-                                      args.grow_exact, log, args.target_kld)
+        accepted, history = grow_pick(units, low, cands, base, hik, lok, max_size, lambda a, c: evaluate_many(a, [c])[0],
+                                      args.grow_min_gain, args.grow_exact, log, args.target_kld,
+                                      width=lambda size: len(gpu_groups(args, env, size)), evaluate_many=evaluate_many)
     finally:
         stack.close()
-        probe_file.unlink(missing_ok=True)
     low_units = set(units) - accepted
     cur = history[-1]["kld"] if history else lok
     p = {**perf(st, low_units), "mean": cur["mean"], "p999": cur["p999"]}
@@ -1133,9 +1525,7 @@ def stage_control(args, st, env, flags, affinity):
     if args.control_n <= 0:
         st.set("control", {})
         return
-    arms = st["arms"]["arms"]
     low = st["arms"]["low"]
-    hi_file, lo_file = arms["hi"]["file"], arms[low]["file"]
     units = st["inspect"]["units"]
     al = st["alloc"]
     n_high = len(units) - len(al["low_units"])
@@ -1155,17 +1545,15 @@ def stage_control(args, st, env, flags, affinity):
         chosen, *_ = additive_choice(args, st)
         sets["additive"] = set(units) - chosen
     res = st.d.get("control_partial", {})
-    probe_file = Path(args.scratch or args.work) / "control.gguf"
-    with GpuLock("v100quant-control", not args.no_lock):
-        for name, hi_units in sets.items():
-            if name in res:
-                continue
-            high_t = {n for u in hi_units for n in units[u]["tensors"]}
-            splice(lo_file, hi_file, high_t, probe_file)
-            res[name] = {"n_high": len(hi_units), "size": size_of(st, set(units) - hi_units, low),
-                         "kld": kld(args, st, env, probe_file, "control-" + name)}
-            st.set("control_partial", res)
-    probe_file.unlink(missing_ok=True)
+    todo = [k for k in sets if k not in res]
+    if todo:
+        lo_s, hi_s = stores(args, st, [low, "hi"])
+        with GpuLock("v100quant-control", not args.no_lock):
+            def done(i, k):
+                hi_units = sets[todo[i]]
+                res[todo[i]] = {"n_high": len(hi_units), "size": size_of(st, set(units) - hi_units, low), "kld": k}
+                st.set("control_partial", res)
+            measure_many(args, st, env, [(mix(lo_s, hi_s, sets[k]), "control-" + k) for k in todo], done)
     log(f"control (allocation has {n_high} units high, KLD mean {al['predicted']['mean']:.5f}): " +
         ", ".join(f"{k} {v['kld']['mean']:.5f}" for k, v in res.items()))
     st.set("control", res)
@@ -1263,7 +1651,8 @@ def report(args, st):
     def chat_cols(k):   # "" when the run has no chat term
         return f" {k['chat']:.5f} | {k['chat_flips']} |" if has_chat and "chat" in k else (" - | - |" if has_chat else "")
     L = [f"# v100quant report: {Path(args.src).name}", "",
-         f"Low type: **{low}** (Q4_1 kept only if within {args.q41_tol}% of Q4_0 tg and lower KLD). High type: q8_0.", ""]
+         f"Low type: **{low}** (IQ4_NL only if its tg is within {args.iq4nl_tol}% of Q4_1 and its KLD lower). High type: "
+         f"q8_0.", ""]
     if has_chat:
         L += [f"Chat = mean first-token KL of the reply over {n_chat} self-generated user turns (vs the source), flips = "
               f"turns whose top first token changed.", ""]
@@ -1318,7 +1707,8 @@ def report(args, st):
     log(f"report -> {work / 'report.md'}")
 
 
-STAGES = ["ablate", "inspect", "gen", "imatrix", "kldbase", "chatbase", "arms", "probe", "alloc", "grow", "control", "build", "router"]
+STAGES = ["ablate", "inspect", "gen", "imatrix", "kldbase", "chatbase", "prep", "arms", "probe", "alloc", "grow", "control", "build",
+          "router", "q8diag"]
 
 
 def main():
@@ -1343,8 +1733,23 @@ def main():
                    help="progressive: grow the Q8_0 set from the all-low arm, re-measuring candidates against the current mix "
                         "(stage grow). additive: probe bands lowered from all-high once, add the values up (stages probe + alloc)")
     r.add_argument("--exact-scales", action="store_true",
-                   help="quantize the q4_0/q4_1 tensors with GGML_QUANT_EXACT=2: exact block scale search / refinement on the "
+                   help="quantize the q4_1 tensors with GGML_QUANT_EXACT=2: exact block scale search / refinement on the "
                         "imatrix-only weights (test-ornith all-q4_1 arm: KLD mean 0.02131 -> 0.02066, same speed and size)")
+    r.add_argument("--fold", action="store_true",
+                   help="prep: fold AWQ-style column scales into norm weights / GLU up rows before quantizing (exact rewrite, "
+                        "found from the compute graph; needs a float source, writes <work>/prep.gguf)")
+    r.add_argument("--fold-types",
+                   help="prep: quant types the scale search scores for tensors whose type the mix decides (default: q8_0 and "
+                        "the low-type candidates)")
+    r.add_argument("--fold-threads", type=int, default=16, help="prep: worker processes of the scale search")
+    r.add_argument("--fold-out", help="prep: path of the rewritten source (default <work>/prep.gguf)")
+    r.add_argument("--f16-floats", action="store_true",
+                   help="prep: F32 tensors that llama-quantize copies unchanged and that only matmuls / row gathers read "
+                        "(MoE routers) become F16 (Ornith: KLD +5%%, p99.9 +12..17%%, pp +6%%, tg flat; off by default). "
+                        "BF16 ones are always retyped: F16 for those, F32 for the rest")
+    r.add_argument("--imatrix-shrink", type=float, default=0.0,
+                   help="prep: pull each expert's imatrix toward the pool of all experts with this many pseudo-tokens "
+                        "(0 = off; rarely routed experts otherwise quantize against a handful of tokens)")
     r.add_argument("--router", action="store_true", help="after build: calibrate the F32 routers against the all-high arm")
     r.add_argument("--router-chunks", type=int, default=24, help="2048-token calibration chunks dumped (x 2048 x 4 B x layers on disk)")
     r.add_argument("--router-rounds", type=int, default=1, help="dump + fit rounds (each re-dumps the patched student)")
@@ -1370,10 +1775,14 @@ def main():
                         "in every KLD (0 = text KLD only)")
     r.add_argument("--bench-pp", type=int, default=4096)
     r.add_argument("--parallel", type=int, default=8)
-    r.add_argument("--port", type=int, default=18199)
+    r.add_argument("--port", type=int, default=18199, help="first port of the one-slot chat servers (one per GPU group)")
+    r.add_argument("--gpu-groups", default="auto",
+                   help="measure on this many GPU groups at once (auto: as many as hold the model; 1 = all GPUs, one job "
+                        "at a time)")
     r.add_argument("--threads", type=int, default=36)
-    r.add_argument("--q41-tol", type=float, default=1.5)
-    r.add_argument("--ref-iq4nl", action="store_true", help="also build an all-IQ4_NL reference arm")
+    r.add_argument("--iq4nl", action=argparse.BooleanOptionalAction, default=True,
+                   help="also build an all-IQ4_NL arm; it replaces Q4_1 as the low type only if no slower and better")
+    r.add_argument("--iq4nl-tol", type=float, default=2.0, help="tg loss vs the Q4_1 arm that IQ4_NL may cost, percent")
     r.add_argument("--no-lock", action="store_true", help="do not use the GPU 0-3 ticket queue")
     r.add_argument("--abliterate", action="store_true", help="heretic-style refusal ablation before quantizing")
     r.add_argument("--harmful", help="harmful prompts, one per line (abliterate)")
@@ -1417,6 +1826,7 @@ def main():
     st = State(a.work)
     env, flags, affinity = parse_launcher(a.launcher)
     a.launch = (env, flags, affinity)   # kld() starts a server for the chat term
+    a.gpu_nofit = {}                    # GPU group size -> smallest model bytes that ran out of memory on it
     for tool in (LLAMA, SERVER, BENCH, IMATRIX):
         if not tool.exists():
             sys.exit(f"missing {tool}")
@@ -1425,17 +1835,33 @@ def main():
         drop = {"probe", "alloc"} if a.mode == "progressive" else {"grow"}
         if not a.router:
             drop = drop | {"router"}
+        drop = drop | {"q8diag"}
         stages = [x for x in stages if x not in drop]
     if not a.abliterate:
         stages = [x for x in stages if x != "ablate"]
     elif not (a.harmful and a.harmless) and not st.done("ablate"):
         sys.exit("--abliterate needs --harmful and --harmless prompt files")
+    bg = {}
     for s in stages:
         if st.done("ablate") and s != "ablate":
             a.src = st["ablate"]["file"]
+        if s in bg:
+            log(f"stage {s}: waiting for its background part")
+            bg.pop(s).result()
+            if s == "prep":
+                continue
         if st.done(s) and not (a.redo and a.stage):
             log(f"stage {s}: done, skipped")
             continue
+        if s in ("kldbase", "chatbase") and not bg and st.done("imatrix"):
+            # CPU work beside these GPU stages, in order: prep (rewrites the source), then the arm quantizations
+            ex = cf.ThreadPoolExecutor(1)
+            if "prep" in stages and not st.done("prep"):
+                log("stage prep: started in the background")
+                bg["prep"] = ex.submit(stage_prep, a, st, env, flags, affinity)
+            if "arms" in stages and not st.done("arms"):
+                log("arm quantization: started in the background")
+                bg["arms"] = ex.submit(build_arms, a, st)
         log(f"stage {s}")
         if s == "inspect":
             stage_inspect(a, st)
