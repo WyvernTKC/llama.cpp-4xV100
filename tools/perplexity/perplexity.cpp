@@ -180,6 +180,8 @@ struct kl_divergence_result {
     double sum_nll_nll_base = 0.0;
     double sum_kld          = 0.0;
     double sum_kld2         = 0.0;
+    double sum_tv           = 0.0;
+    double sum_tv2          = 0.0;
     double sum_p_diff       = 0.0;
     double sum_p_diff2      = 0.0;
     double sum_p_diff4      = 0.0;
@@ -219,6 +221,9 @@ static std::pair<double, float> log_softmax(int n_vocab, const float * logits, c
 
     max_logit += log_sum_exp;
     double sum = 0;
+    // total variation 0.5*sum|p_base - p| = sum max(p_base - p, 0) (both sum to 1), over the tokens the saved
+    // log-probs resolve (above e^-16; the 16-bit encoding clamps the rest to one floor)
+    double tv = 0;
     int imax_base = -1;
     float p_log_base_max = 0;
     for (int i = 0; i < n_vocab; ++i) {
@@ -230,10 +235,13 @@ static std::pair<double, float> log_softmax(int n_vocab, const float * logits, c
         if (p_log_base > -16.f) {
             const float p_base = expf(p_log_base);
             sum += p_base * (p_log_base - logits[i] + max_logit);
+            tv  += std::max(p_base - expf(logits[i] - max_logit), 0.0f);
         }
     }
     kld.sum_kld  += sum;
     kld.sum_kld2 += sum*sum;
+    kld.sum_tv   += tv;
+    kld.sum_tv2  += tv*tv;
     ++kld.count;
     if (imax == imax_base) {
         ++kld.n_same_top;
@@ -270,6 +278,8 @@ static void process_logits(int n_vocab, const float * logits, const int * tokens
                 kld.sum_nll_nll_base += local_kld.sum_nll_nll_base;
                 kld.sum_kld          += local_kld.sum_kld;
                 kld.sum_kld2         += local_kld.sum_kld2;
+                kld.sum_tv           += local_kld.sum_tv;
+                kld.sum_tv2          += local_kld.sum_tv2;
                 kld.sum_p_diff       += local_kld.sum_p_diff;
                 kld.sum_p_diff2      += local_kld.sum_p_diff2;
                 kld.sum_p_diff4      += local_kld.sum_p_diff4;
@@ -1928,6 +1938,8 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
     LOG("====== KL divergence statistics ======\n");
     auto kl_div = mean_and_uncertainty(kld.sum_kld, kld.sum_kld2, kld.count);
     LOG("Mean    KLD: %10.6lf ± %10.6lf\n", kl_div.first, kl_div.second);
+    auto tv_mean = mean_and_uncertainty(kld.sum_tv, kld.sum_tv2, kld.count);
+    LOG("Mean     TV: %10.6lf ± %10.6lf\n", tv_mean.first, tv_mean.second);
     auto kld_median = kld_values.size()%2 == 0 ? 0.5f*(kld_values[kld_values.size()/2] + kld_values[kld_values.size()/2-1])
                                                : kld_values[kld_values.size()/2];
 

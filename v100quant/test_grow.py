@@ -104,12 +104,20 @@ def main():
     ok &= len(hist) == 3 and hist[-1]["kld"]["mean"] <= tgt and all(h["kld"]["mean"] > tgt for h in hist[:-1])
     acc, hist = vq.grow_pick(UNITS, LOW, cands(4), base, hik, lok, 1e12, ev, 0.0, False, None, lok["mean"])
     ok &= len(acc) == 0
-    # chat term: scored with equal weight when all three measurements carry it, ignored otherwise
-    hi0, lo0, k0 = {"mean": 0.0, "p999": 0.0}, {"mean": 1.0, "p999": 1.0}, {"mean": 0.5, "p999": 0.5}
-    g1 = vq.gap_score(dict(k0, chat=0.8), dict(hi0, chat=0.0), dict(lo0, chat=1.0))
-    g2 = vq.gap_score(dict(k0, chat=0.8), hi0, dict(lo0, chat=1.0))
-    print("gap with chat", g1, "(expect 0.6), without", g2, "(expect 0.5)")
+    # score = mean + TV when all three measurements carry TV, mean alone otherwise; p99.9 and chat are guards, not scored
+    hi0, lo0, k0 = {"mean": 0.0, "p999": 0.0}, {"mean": 1.0, "p999": 1.0}, {"mean": 0.5, "p999": 0.9}
+    g1 = vq.gap_score(dict(k0, tv=0.7, chat=0.8), dict(hi0, tv=0.0, chat=0.0), dict(lo0, tv=1.0, chat=1.0))
+    g2 = vq.gap_score(dict(k0, tv=0.7, chat=0.8), hi0, dict(lo0, tv=1.0, chat=1.0))
+    print("gap with tv", g1, "(expect 0.6), without", g2, "(expect 0.5)")
     ok &= abs(g1 - 0.6) < 1e-12 and abs(g2 - 0.5) < 1e-12
+    r = vq.guard_rises(dict(k0, chat=0.2), dict(k0, p999=1.5, chat=0.5), dict(hi0, chat=0.0), dict(lo0, chat=1.0))
+    print("guard rises", r, "(expect p999 0.6, chat 0.3)")
+    ok &= abs(r["p999"] - 0.6) < 1e-12 and abs(r["chat"] - 0.3) < 1e-12
+    # saturating predictor: passes through the all-low arm, equals the plain sum for small sums
+    f = {"c": 0.08}
+    s_all = 0.08 * 0.0363 / (0.08 - 0.0363)   # sum whose saturated value is the all-low gap
+    print("saturate", vq.saturate(s_all, f), "(expect 0.0363)", vq.saturate(1e-5, f), "(expect ~1e-5)")
+    ok &= abs(vq.saturate(s_all, f) - 0.0363) < 1e-12 and abs(vq.saturate(1e-5, f) - 1e-5) < 1e-8
     # batched measuring (width > 1, as on several GPU groups): same picks, every batch fits, fewer rounds
     for kind in ("saturating", "additive"):
         hik, lok, kf = make_model(kind)

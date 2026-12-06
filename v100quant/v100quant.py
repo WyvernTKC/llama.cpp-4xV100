@@ -12,9 +12,8 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
   kldbase  source-model logits over the eval chats (reference for every KLD); template markers are parsed as special tokens
   chatbase first-token distributions of the source on --chat-prompts self-generated user turns (half short instructions,
            no-think, rendered with the launcher's template kwargs): every KLD then also reports the mean first-token KL of
-           the reply ("chat") and the top-token flips, and the progressive pick scores mean, 99.9% and chat with equal
-           weight (measured from a one-slot server: batching with other slots moves the numbers by ~10% of the
-           Q8_0..Q4_1 gap)
+           the reply ("chat") and the top-token flips (measured from a one-slot server: batching with other slots moves
+           the numbers by ~10% of the Q8_0..Q4_1 gap). Chat is a guard, not a score term (see Score below)
   prep     kept float types: tensors llama-quantize copies unchanged keep F16 / F32; BF16 ones become F16 when every op
            that reads them is a matmul / row-gather weight operand (the compute graph's "uses"; lossless), F32 otherwise.
            F32 ones of that kind (MoE routers) become F16 only with --f16-floats: on Ornith that cost KLD +5%, p99.9
@@ -29,7 +28,10 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
            Q4_1, or IQ4_NL if its tg is within --iq4nl-tol % of Q4_1 and its KLD is lower. Never Q4_0 (Q4_1 is better for
            little extra size or speed)
   probe    (--mode additive) splice band probes (one band of units low, rest high), KLD each
-  alloc    (--mode additive) greedy allocation by KLD saved per byte under --max-size and --max-slowdown; frontier table
+  alloc    (--mode additive) greedy allocation by score saved per byte under --max-size and --max-slowdown; frontier
+           table. Predicted KLD of a mix: the sum of its units' single-band costs through a saturating curve
+           S / (1 + S/c), c fitted so the all-low sum lands on the all-low arm (Qwen4-35B, 5..12 bands: KLD within -2..+3%;
+           the old all-low scaling was 10% low on the built mix, the plain sum is +36% of the gap at 12 bands, +83% at 20)
   grow     (--mode progressive, default) start from the all-low arm and raise bands to Q8_0 one at a time; every candidate is
            measured against the current mix (lazy greedy, --grow-exact re-measures all), single units fill the size cap
   control  same-size random mixes (and the additive pick if its probes exist) measured like the final mix
@@ -40,14 +42,21 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
            logits over --gptq-chunks calibration chunks, then re-round, with error feedback in llama-quantize's own block
            formats, the Q4_1 gate/up of the routed experts and every tensor of the dense glu groups (shared experts).
            The routed down keeps its blocks (GPTQ there raised the 99.9% tail +35%), and Q8_0 experts are not touched
-           (worse on every Q8_0 variant). KLD again; the result is kept only if the score (mean, 99.9%, chat as
-           fractions of the hi..low gap) improves. Skipped for files without Q4_1 experts. Ornith-1.5 / Qwen4-35B
+           (worse on every Q8_0 variant). KLD again; the result is kept only if the score improves and no guard
+           rises by more than --guard-gap. Skipped for files without Q4_1 experts. Ornith-1.5 / Qwen4-35B
            all-Q4_1: KLD mean -8.0% / -9.5%, 99.9% flat, about 4 min on 4 V100. Needs a torch with sm_70 kernels in
            --gptq-python ($V100QUANT_TORCH_PYTHON; cu126 wheels, cu128 has none), else the slow CPU path. No size or
            speed change.
   build    quantize the chosen mix, KLD + speed ABBA against the all-high arm, write report.md
   q8diag   (--stage q8diag only) the all-high arm dequantized to F16 and measured again: splits its KLD into weight
            rounding (what is left) and the q8_1 activation rounding of the quantized matmul kernels (what disappears)
+
+Score (--score, default mean,tv): each term as the fraction of the all-high..all-low gap still open, averaged. TV is the
+mean total variation 0.5 * sum |p - q| per token (llama perplexity prints it beside the KLD). Measured on Qwen4-35B with a
+paired bootstrap over the 10k eval tokens / 512 chat prompts: TV +-13% and mean +-25% on a whole mix, while 99.9% (about
+10 tokens) and the chat term (2-4 flips) could not tell an 8-band mix from all-Q8_0, and 8 of 20 single-band chat gaps
+came out negative. So 99.9% and chat are guards (--guard-gap): reported everywhere, and a GPTQ step that raises one of
+them by more than that share of its gap is rejected. Results measured before the TV line score on mean alone.
 
 Measuring (arms, probe, grow, control, build): every KLD is a perplexity job plus the chat prompts cut into slices for
 one-slot servers, and the jobs run at once on groups of GPUs that each hold the model (--gpu-groups, auto: as many as
@@ -439,17 +448,17 @@ def gen_user_message(srv, rng, seed, short=False):
 def gen_conversation(srv, rng, seed):
     q, n0 = gen_user_message(srv, rng, seed)
     if len(q) < 8:
-        return "", n0
+        return "", 0
     msgs = [{"role": "user", "content": q}]
     if rng.random() < 0.3:
         msgs.insert(0, {"role": "system", "content": "You are a helpful, precise assistant."})
     turns = 1 + (rng.random() < 0.45)
-    total, doc = n0, ""
+    total, doc = 0, ""
     for turn in range(turns):
         prompt = srv.render(msgs)
         out, n = srv.complete(prompt, 1536 if turn == 0 else 1024, 0.8, seed + 7919 * (turn + 1))
-        total += n
-        doc = prompt + out
+        total = n   # the file keeps only the last turn's prompt + reply (earlier turns and the user-message request
+        doc = prompt + out   # used to be added too: eval.txt held ~60% of --eval-tokens)
         msgs.append({"role": "assistant", "content": strip_think(out)})
         msgs.append({"role": "user", "content": rng.choice(FOLLOWUPS)})
     return doc, total
@@ -647,7 +656,14 @@ def chat_probs_sliced(args, env, model, prompts):
 
 
 KLD_KEYS = {"mean": r"Mean\s+KLD:\s+([-\d.e]+)", "p99": r"99\.0%\s+KLD:\s+([-\d.e]+)", "p999": r"99\.9%\s+KLD:\s+([-\d.e]+)",
-            "max": r"Maximum KLD:\s+([-\d.e]+)", "same_top": r"Same top p:\s+([\d.]+)"}
+            "max": r"Maximum KLD:\s+([-\d.e]+)", "same_top": r"Same top p:\s+([\d.]+)", "tv": r"Mean\s+TV:\s+([-\d.e]+)"}
+KLD_OPTIONAL = {"tv"}   # printed by llama perplexity since 12-06
+KLD_SHOW = (("mean", "mean", 5), ("tv", "TV", 5), ("p999", "p99.9", 4), ("chat", "chat", 5))
+
+
+def kld_str(k):
+    """'mean 0.03903 TV 0.08120 p99.9 2.0610 chat 0.02016' for the terms a KLD dict carries"""
+    return " ".join(f"{n} {k[s]:.{d}f}" for s, n, d in KLD_SHOW if s in k)
 
 
 def parse_kld(lf, tag):
@@ -656,9 +672,11 @@ def parse_kld(lf, tag):
     for k, pat in KLD_KEYS.items():
         m = re.findall(pat, text)
         if not m:
+            if k in KLD_OPTIONAL:
+                continue
             raise RuntimeError(f"no '{k}' in {lf}")
         res[k] = float(m[-1])
-    log(f"KLD {tag}: mean {res['mean']:.5f} p99.9 {res['p999']:.4f} same-top {res['same_top']:.2f}%")
+    log(f"KLD {tag}: {kld_str(res)} same-top {res['same_top']:.2f}%")
     return res
 
 
@@ -1318,31 +1336,44 @@ def stage_probe(args, st, env, flags, affinity):
     st.set("probe", res)
 
 
-SCORE_KEYS = ("mean", "p999")
+SCORE_KEYS = ("mean", "tv")       # --score
+GUARD_KEYS = ("p999", "chat")     # reported; a GPTQ step may not raise them by more than --guard-gap of their gap
+
+
+def score_keys(*ks):
+    """the score terms every one of these KLD dicts carries; mean alone for results measured before the TV line"""
+    keys = [s for s in SCORE_KEYS if all(s in k for k in ks)]
+    return keys or ["mean"]
+
+
+def saturate(s, f):
+    """predicted gap of a mix whose units' single-band costs sum to s (fit from unit_values)"""
+    return s / (1 + s / f["c"]) if "c" in f else s * f["scale"]
 
 
 def unit_values(st):
-    """per-unit KLD cost of going low, from the band probes, scaled so that the sum matches the all-low arm."""
+    """per-unit cost of going low: each band probe's gap over its units (clipped at 0), and per score term the fit of
+    the saturating curve through the all-low arm: sum over all units S, gap G; c = G*S/(S-G) when S > G (sub-additive,
+    the usual case), else a linear scale G/S. A unit's "score" is its share of the summed cost, averaged over the terms."""
     arms = st["arms"]["arms"]
     low = st["arms"]["low"]
     hi, lo = arms["hi"]["kld"], arms[low]["kld"]
+    keys = score_keys(hi, lo, *(b["kld"] for b in st["probe"].values()))
     val = {}
-    sums = {k: 0.0 for k in SCORE_KEYS}
+    sums = {k: 0.0 for k in keys}
     for b in st["probe"].values():
-        for k in SCORE_KEYS:
+        for k in keys:
             d = max(b["kld"][k] - hi[k], 0.0) / len(b["units"])
             for u in b["units"]:
                 val.setdefault(u, {})[k] = d
             sums[k] += d * len(b["units"])
-    scale = {k: (lo[k] - hi[k]) / sums[k] if sums[k] > 0 else 1.0 for k in SCORE_KEYS}
+    fit = {}
+    for k in keys:
+        s, g = sums[k], lo[k] - hi[k]
+        fit[k] = {"sum": s, "gap": g, "c": g * s / (s - g)} if s > g > 0 else {"sum": s, "gap": g, "scale": g / s if s > 0 else 1.0}
     for u in val:
-        for k in SCORE_KEYS:
-            val[u][k] *= scale[k]
-    # one score: each metric relative to its whole hi..lo gap, weighted equally (mean KLD + tail KLD)
-    gap = {k: max(lo[k] - hi[k], 1e-12) for k in SCORE_KEYS}
-    for u in val:
-        val[u]["score"] = sum(val[u][k] / gap[k] for k in SCORE_KEYS) / len(SCORE_KEYS)
-    return val, scale
+        val[u]["score"] = sum(val[u][k] / max(sums[k], 1e-12) for k in keys) / len(keys)
+    return val, fit
 
 
 def perf(st, low_units):
@@ -1358,46 +1389,48 @@ def perf(st, low_units):
             "size": size_of(st, low_units, low)}
 
 
-def predict(st, val, low_units):
+def predict(st, val, fit, low_units):
     hi = st["arms"]["arms"]["hi"]
-    r = {k: hi["kld"][k] + sum(val[u][k] for u in low_units) for k in SCORE_KEYS}
+    r = {k: hi["kld"][k] + saturate(sum(val[u][k] for u in low_units if u in val), f) for k, f in fit.items()}
     r.update(perf(st, low_units))
     return r
 
 
 def additive_choice(args, st):
     """the one-shot additive pick: band probes lowered from all-high, promote by score per byte until --max-size."""
-    val, scale = unit_values(st)
+    val, fit = unit_values(st)
     low = st["arms"]["low"]
     units = st["inspect"]["units"]
     max_size = parse_size(args.max_size) if args.max_size else float("inf")
     # start all low, promote by score per byte
-    order = sorted(units, key=lambda u: -val[u]["score"] / (units[u]["n"] * (BPW[HIGH] - BPW[low]) / 8))
+    order = sorted(units, key=lambda u: -val.get(u, {}).get("score", 0.0) / (units[u]["n"] * (BPW[HIGH] - BPW[low]) / 8))
     low_units = set(units)
-    frontier = [("all-low", 0, predict(st, val, low_units))]
-    chosen = set(low_units) if predict(st, val, low_units)["size"] <= max_size else None
+    frontier = [("all-low", 0, predict(st, val, fit, low_units))]
+    chosen = set(low_units) if frontier[0][2]["size"] <= max_size else None
     for i, u in enumerate(order, 1):
         low_units.discard(u)
-        p = predict(st, val, low_units)
+        p = predict(st, val, fit, low_units)
         frontier.append((u, i, p))
         if p["size"] <= max_size:
             chosen = set(low_units)
     if chosen is None:
         raise RuntimeError("--max-size is below the all-low size")
-    return chosen, order, frontier, val, scale
+    return chosen, order, frontier, val, fit
 
 
 def stage_alloc(args, st):
-    chosen, order, frontier, val, scale = additive_choice(args, st)
+    chosen, order, frontier, val, fit = additive_choice(args, st)
     units = st["inspect"]["units"]
     hi = st["arms"]["arms"]["hi"]
     tg_min = (1 - args.max_slowdown / 100) * hi["bench"]["tg"]
-    p = predict(st, val, chosen)
+    p = predict(st, val, fit, chosen)
     feasible = p["tg"] >= tg_min
-    log(f"chosen: {len(units) - len(chosen)} of {len(units)} units high, size {p['size'] / 1e9:.2f} GB, predicted KLD mean "
-        f"{p['mean']:.5f} p99.9 {p['p999']:.4f}, tg {p['tg']:.1f} (min {tg_min:.1f}){'' if feasible else ' -> SPEED TARGET MISSED'}")
+    log(f"chosen: {len(units) - len(chosen)} of {len(units)} units high, size {p['size'] / 1e9:.2f} GB, predicted KLD "
+        f"{kld_str(p)}, tg {p['tg']:.1f} (min {tg_min:.1f}){'' if feasible else ' -> SPEED TARGET MISSED'}")
+    log("fit: " + ", ".join(f"{k} sum {f['sum']:.5f} gap {f['gap']:.5f} " + (f"c {f['c']:.5f}" if "c" in f else f"scale {f['scale']:.3f}")
+                            for k, f in fit.items()))
     st.set("alloc", {"mode": "additive", "low_units": sorted(chosen), "predicted": p, "speed_ok": feasible, "order": order,
-                     "scale": scale, "values": val, "frontier": [{"promoted": u, "n": i, **q} for u, i, q in frontier]})
+                     "fit": fit, "values": val, "frontier": [{"promoted": u, "n": i, **q} for u, i, q in frontier]})
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1405,9 +1438,14 @@ def stage_alloc(args, st):
 
 
 def gap_score(k, hi, lo):
-    """fraction of the hi..lo KLD gap still open: 1 = as bad as all-low, 0 = as good as all-high (mean + tail, equal weight)"""
-    keys = [s for s in SCORE_KEYS + ("chat",) if s in k and s in hi and s in lo]
+    """fraction of the hi..lo gap still open, averaged over the score terms: 1 = as bad as all-low, 0 = as good as all-high"""
+    keys = score_keys(k, hi, lo)
     return sum((k[s] - hi[s]) / max(lo[s] - hi[s], 1e-12) for s in keys) / len(keys)
+
+
+def guard_rises(before, after, hi, lo):
+    """{guard term: rise from before to after as a fraction of its hi..lo gap} for the guards all four carry"""
+    return {s: (after[s] - before[s]) / max(lo[s] - hi[s], 1e-12) for s in GUARD_KEYS if all(s in x for x in (before, after, hi, lo))}
 
 
 def grow_pick(units, low, cands, start, hik, lok, max_size, evaluate, min_gain=0.0, exact=False, log_fn=None, target=None,
@@ -1460,7 +1498,7 @@ def grow_pick(units, low, cands, start, hik, lok, max_size, evaluate, min_gain=0
         cur, size = c["kld"], size + extra
         history.append({"name": name, "units": list(c["units"]), "kld": cur, "size": size, "gain": c["gain"]})
         if log_fn:
-            log_fn(f"accept {name}: {len(accepted)} units high, {size / 1e9:.2f} GB, KLD mean {cur['mean']:.5f} p99.9 {cur['p999']:.4f}")
+            log_fn(f"accept {name}: {len(accepted)} units high, {size / 1e9:.2f} GB, KLD {kld_str(cur)}")
         if exact:   # forget every bound: all remaining candidates are measured again before the next pick
             heap = [(float("-inf"), n, -1, {k2: v for k2, v in cc.items() if k2 not in ("kld", "gain")}) for _, n, _, cc in heap]
             heapq.heapify(heap)
@@ -1510,22 +1548,21 @@ def stage_grow(args, st, env, flags, affinity):
         stack.close()
     low_units = set(units) - accepted
     cur = history[-1]["kld"] if history else lok
-    p = {**perf(st, low_units), "mean": cur["mean"], "p999": cur["p999"]}
+    shown = lambda k: {s: k[s] for s, _, _ in KLD_SHOW if s in k}
+    p = {**perf(st, low_units), **shown(cur)}
     tg_min = (1 - args.max_slowdown / 100) * arms["hi"]["bench"]["tg"]
     feasible = p["tg"] >= tg_min
     n_eval = len(cache)
-    log(f"chosen: {len(accepted)} of {len(units)} units high, size {p['size'] / 1e9:.2f} GB, measured KLD mean {p['mean']:.5f} "
-        f"p99.9 {p['p999']:.4f}, tg {p['tg']:.1f} (min {tg_min:.1f}){'' if feasible else ' -> SPEED TARGET MISSED'}; "
-        f"{n_eval} probes in total")
-    frontier = [{"promoted": "all-low", "n": 0, "mean": lok["mean"], "p999": lok["p999"], **perf(st, set(units))}]
+    log(f"chosen: {len(accepted)} of {len(units)} units high, size {p['size'] / 1e9:.2f} GB, measured KLD {kld_str(p)}, "
+        f"tg {p['tg']:.1f} (min {tg_min:.1f}){'' if feasible else ' -> SPEED TARGET MISSED'}; {n_eval} probes in total")
+    frontier = [{"promoted": "all-low", "n": 0, **shown(lok), **perf(st, set(units))}]
     hi_now = set()
     for h in history:
         hi_now |= set(h["units"])
-        frontier.append({"promoted": h["name"], "n": len(hi_now), "mean": h["kld"]["mean"], "p999": h["kld"]["p999"],
-                         **perf(st, set(units) - hi_now)})
+        frontier.append({"promoted": h["name"], "n": len(hi_now), **shown(h["kld"]), **perf(st, set(units) - hi_now)})
     order = [u for h in history for u in h["units"]] + sorted(low_units, key=lambda u: (units[u]["layer"], u))
     st.set("alloc", {"mode": "progressive", "low_units": sorted(low_units), "predicted": p, "speed_ok": feasible, "order": order,
-                     "scale": {}, "values": {}, "frontier": frontier, "history": history, "probes": n_eval})
+                     "fit": {}, "values": {}, "frontier": frontier, "history": history, "probes": n_eval})
 
 
 def stage_control(args, st, env, flags, affinity):
@@ -1627,7 +1664,7 @@ def stage_router(args, st, env, flags, affinity):
     with GpuLock("v100quant-router-k", not args.no_lock):
         k = kld(args, st, env, cur, "router")
     st.set("router", {"file": cur, "kld": k, "kld_before": st["build"]["kld"], "rounds": rounds})
-    log(f"router: KLD mean {st['build']['kld']['mean']:.5f} -> {k['mean']:.5f}, p99.9 {st['build']['kld']['p999']:.4f} -> {k['p999']:.4f}")
+    log(f"router: KLD {kld_str(st['build']['kld'])} -> {kld_str(k)}")
 
 
 def gptq_targets(fmap, path):
@@ -1696,14 +1733,20 @@ def stage_gptq(args, st, env, flags, affinity):
         k = kld(args, st, env, out, "gptq")
     arms, low = st["arms"]["arms"], st["arms"]["low"]
     s0, s1 = (gap_score(x, arms["hi"]["kld"], arms[low]["kld"]) for x in (before["kld"], k))
+    rises = guard_rises(before["kld"], k, arms["hi"]["kld"], arms[low]["kld"])
+    broken = {g: r for g, r in rises.items() if args.guard_gap > 0 and r > args.guard_gap}
+    kept = s1 < s0 and not broken
     rep = json.loads((work / "gptq-report.json").read_text())
-    res = {"file": str(out) if s1 < s0 else cur, "gptq_file": str(out), "kept": s1 < s0, "kld": k,
-           "kld_before": before["kld"], "score": s1, "score_before": s0, "routed_groups": len(routed),
+    res = {"file": str(out) if kept else cur, "gptq_file": str(out), "kept": kept, "kld": k,
+           "kld_before": before["kld"], "score": s1, "score_before": s0, "score_keys": score_keys(before["kld"], k),
+           "guard_rises": rises, "guards_broken": sorted(broken), "routed_groups": len(routed),
            "dense_groups": len(dense), "tensors": len(rep["tensors"]), "seconds": rep["seconds"]}
     st.set("gptq", res)
-    log(f"gptq: {res['tensors']} tensors; KLD mean {before['kld']['mean']:.5f} -> {k['mean']:.5f}, p99.9 "
-        f"{before['kld']['p999']:.4f} -> {k['p999']:.4f}; score {s0:.4f} -> {s1:.4f}: "
-        f"{'KEPT' if res['kept'] else 'rejected, the file before GPTQ stays the result'}")
+    why = "KEPT" if kept else ("rejected (guard " + ", ".join(f"{g} +{r:.2f} of its gap" for g, r in broken.items()) + ")"
+                               if s1 < s0 else "rejected") + ", the file before GPTQ stays the result"
+    log(f"gptq: {res['tensors']} tensors; KLD {kld_str(before['kld'])} -> {kld_str(k)}; score "
+        f"({'+'.join(res['score_keys'])}) {s0:.4f} -> {s1:.4f}; guards " +
+        ", ".join(f"{g} {r:+.2f}" for g, r in rises.items()) + f" of the gap: {why}")
     report(args, st)
 
 
@@ -1737,39 +1780,48 @@ def report(args, st):
 
     def chat_cols(k):   # "" when the run has no chat term
         return f" {k['chat']:.5f} | {k['chat_flips']} |" if has_chat and "chat" in k else (" - | - |" if has_chat else "")
+
+    def num(k, s, d):   # a KLD term, or - when the measurement predates it
+        return f"{k[s]:.{d}f}" if s in k else "-"
     L = [f"# v100quant report: {Path(args.src).name}", "",
          f"Low type: **{low}** (IQ4_NL only if its tg is within {args.iq4nl_tol}% of Q4_1 and its KLD lower). High type: "
          f"q8_0.", ""]
     if has_chat:
         L += [f"Chat = mean first-token KL of the reply over {n_chat} self-generated user turns (vs the source), flips = "
               f"turns whose top first token changed.", ""]
-    L += ["| file | size GB | KLD mean | KLD 99.9% | same top % |" + (" chat KL | flips |" if has_chat else "") + " tg t/s | pp t/s |",
-          "|---|---|---|---|---|" + ("---|---|" if has_chat else "") + "---|---|"]
+    L += [f"Score: {' + '.join(score_keys(b['kld'], *(r['kld'] for r in arms.values())))} as fractions of the all-high.."
+          f"all-low gap; guards (reported, GPTQ may not raise them by more than {args.guard_gap} of their gap): "
+          f"{', '.join(GUARD_KEYS)}. TV = mean total variation per token.", ""]
+    L += ["| file | size GB | KLD mean | TV | KLD 99.9% | same top % |" + (" chat KL | flips |" if has_chat else "") + " tg t/s | pp t/s |",
+          "|---|---|---|---|---|---|" + ("---|---|" if has_chat else "") + "---|---|"]
     for tag, r in arms.items():
-        L.append(f"| arm {tag} | {r['size'] / 1e9:.2f} | {r['kld']['mean']:.5f} | {r['kld']['p999']:.4f} | "
+        L.append(f"| arm {tag} | {r['size'] / 1e9:.2f} | {r['kld']['mean']:.5f} | {num(r['kld'], 'tv', 5)} | {r['kld']['p999']:.4f} | "
                  f"{r['kld']['same_top']:.2f} |{chat_cols(r['kld'])} {r['bench']['tg']:.1f} | {r['bench']['pp']:.0f} |")
-    L.append(f"| **final** | {b['size'] / 1e9:.2f} | {b['kld']['mean']:.5f} | {b['kld']['p999']:.4f} | {b['kld']['same_top']:.2f} |"
+    L.append(f"| **final** | {b['size'] / 1e9:.2f} | {b['kld']['mean']:.5f} | {num(b['kld'], 'tv', 5)} | {b['kld']['p999']:.4f} | "
+             f"{b['kld']['same_top']:.2f} |"
              f"{chat_cols(b['kld'])} {b['tg']:.1f} (hi {b['tg_hi']:.1f}, {100 * (b['tg'] / b['tg_hi'] - 1):+.1f}%) | {b['pp']:.0f} |")
     p = al["predicted"]
-    L += ["", f"Predicted for the final mix: KLD mean {p['mean']:.5f}, 99.9% {p['p999']:.4f}, tg {p['tg']:.1f}, "
+    L += ["", f"Predicted for the final mix: KLD {kld_str(p)}, tg {p['tg']:.1f}, "
               f"size {p['size'] / 1e9:.2f} GB. Speed target {'met' if b['tg'] >= (1 - args.max_slowdown / 100) * b['tg_hi'] else 'MISSED'} "
               f"(max slowdown {args.max_slowdown}%).", "",
           "## Units kept at q8_0 (most valuable first)", ""]
     high = [u for u in al["order"] if u not in set(al["low_units"])]
     L.append(", ".join(high) if high else "(none)")
-    L += ["", "## Frontier (predicted)", "", "| units high | size GB | KLD mean | KLD 99.9% | tg |", "|---|---|---|---|---|"]
+    L += ["", "## Frontier (" + ("measured" if al.get("mode") == "progressive" else "predicted") + ")", "",
+          "| units high | size GB | KLD mean | TV | KLD 99.9% | tg |", "|---|---|---|---|---|---|"]
     fr = al["frontier"]
     step = max(1, len(fr) // 16)
     for f in fr[::step] + ([fr[-1]] if (len(fr) - 1) % step else []):
-        L.append(f"| {f['n']} | {f['size'] / 1e9:.2f} | {f['mean']:.5f} | {f['p999']:.4f} | {f['tg']:.1f} |")
+        L.append(f"| {f['n']} | {f['size'] / 1e9:.2f} | {f['mean']:.5f} | {num(f, 'tv', 5)} | {num(f, 'p999', 4)} | {f['tg']:.1f} |")
     rt = st.d.get("router")
     if rt:
         L += ["", "## Router calibration", "",
               f"F32 routers refitted to the all-high arm's routing ({len(rt['rounds'])} round(s), "
               f"{sum(r['layers_changed'] for r in rt['rounds'])} router changes), file `{rt['file']}`.", "",
-              "| | KLD mean | KLD 99.9% | same top % |", "|---|---|---|---|",
-              f"| before | {rt['kld_before']['mean']:.5f} | {rt['kld_before']['p999']:.4f} | {rt['kld_before']['same_top']:.2f} |",
-              f"| after | {rt['kld']['mean']:.5f} | {rt['kld']['p999']:.4f} | {rt['kld']['same_top']:.2f} |"]
+              "| | KLD mean | TV | KLD 99.9% | same top % |", "|---|---|---|---|---|",
+              f"| before | {rt['kld_before']['mean']:.5f} | {num(rt['kld_before'], 'tv', 5)} | {rt['kld_before']['p999']:.4f} | "
+              f"{rt['kld_before']['same_top']:.2f} |",
+              f"| after | {rt['kld']['mean']:.5f} | {num(rt['kld'], 'tv', 5)} | {rt['kld']['p999']:.4f} | {rt['kld']['same_top']:.2f} |"]
     gq = st.d.get("gptq")
     if gq and gq.get("skipped"):
         L += ["", "## GPTQ", "", f"Skipped: {gq['skipped']}."]
@@ -1777,30 +1829,31 @@ def report(args, st):
         L += ["", "## GPTQ", "",
               f"Arm-calibrated GPTQ on {gq['tensors']} tensors (Q4_1 gate/up of {gq['routed_groups']} routed groups, "
               f"{gq['dense_groups']} dense groups), {gq['seconds']:.0f} s: "
-              f"**{'kept' if gq['kept'] else 'rejected'}** (score {gq['score_before']:.4f} -> {gq['score']:.4f}), "
+              f"**{'kept' if gq['kept'] else 'rejected'}** (score {gq['score_before']:.4f} -> {gq['score']:.4f}"
+              + (f"; guard {', '.join(gq['guards_broken'])} broken" if gq.get("guards_broken") else "") + "), "
               f"file `{gq['gptq_file']}`.", "",
-              "| | KLD mean | KLD 99.9% | same top % |" + (" chat KL | flips |" if has_chat else ""),
-              "|---|---|---|---|" + ("---|---|" if has_chat else "")]
+              "| | KLD mean | TV | KLD 99.9% | same top % |" + (" chat KL | flips |" if has_chat else ""),
+              "|---|---|---|---|---|" + ("---|---|" if has_chat else "")]
         for name, k in (("before", gq["kld_before"]), ("after", gq["kld"])):
-            L.append(f"| {name} | {k['mean']:.5f} | {k['p999']:.4f} | {k['same_top']:.2f} |{chat_cols(k)}")
+            L.append(f"| {name} | {k['mean']:.5f} | {num(k, 'tv', 5)} | {k['p999']:.4f} | {k['same_top']:.2f} |{chat_cols(k)}")
     ctl = st.d.get("control") or {}
     if ctl:
         L += ["", f"## Control: same-size mixes (allocation mode: {al.get('mode', 'additive')}, "
                   f"{al.get('probes', 'n/a')} probes)", "",
-              "| mix | units high | size GB | KLD mean | KLD 99.9% |" + (" chat KL | flips |" if has_chat else ""),
-              "|---|---|---|---|---|" + ("---|---|" if has_chat else ""),
+              "| mix | units high | size GB | KLD mean | TV | KLD 99.9% |" + (" chat KL | flips |" if has_chat else ""),
+              "|---|---|---|---|---|---|" + ("---|---|" if has_chat else ""),
               f"| **allocation** (measured on the final file) | {len(units) - len(al['low_units'])} | {b['size'] / 1e9:.2f} | "
-              f"{b['kld']['mean']:.5f} | {b['kld']['p999']:.4f} |{chat_cols(b['kld'])}"]
+              f"{b['kld']['mean']:.5f} | {num(b['kld'], 'tv', 5)} | {b['kld']['p999']:.4f} |{chat_cols(b['kld'])}"]
         for name, c in ctl.items():
-            L.append(f"| {name} | {c['n_high']} | {c['size'] / 1e9:.2f} | {c['kld']['mean']:.5f} | {c['kld']['p999']:.4f} |"
-                     f"{chat_cols(c['kld'])}")
+            L.append(f"| {name} | {c['n_high']} | {c['size'] / 1e9:.2f} | {c['kld']['mean']:.5f} | {num(c['kld'], 'tv', 5)} | "
+                     f"{c['kld']['p999']:.4f} |{chat_cols(c['kld'])}")
     if al.get("history"):
         L += ["", "## Growth steps (progressive)", "",
-              "| step | candidate | units | gap closed | KLD mean |" + (" chat KL | flips |" if has_chat else "") + " size GB |",
-              "|---|---|---|---|---|" + ("---|---|" if has_chat else "") + "---|"]
+              "| step | candidate | units | gap closed | KLD mean | TV |" + (" chat KL | flips |" if has_chat else "") + " size GB |",
+              "|---|---|---|---|---|---|" + ("---|---|" if has_chat else "") + "---|"]
         for i, h in enumerate(al["history"], 1):
-            L.append(f"| {i} | {h['name']} | {len(h['units'])} | {h['gain']:.4f} | {h['kld']['mean']:.5f} |{chat_cols(h['kld'])} "
-                     f"{h['size'] / 1e9:.2f} |")
+            L.append(f"| {i} | {h['name']} | {len(h['units'])} | {h['gain']:.4f} | {h['kld']['mean']:.5f} | {num(h['kld'], 'tv', 5)} |"
+                     f"{chat_cols(h['kld'])} {h['size'] / 1e9:.2f} |")
     L += ["", "## Lint of the source", ""] + [f"- {i}" for i in st["inspect"]["issues"][:40]]
     _ = units
     (work / "report.md").write_text("\n".join(L) + "\n", encoding="utf-8")
@@ -1878,9 +1931,18 @@ def main():
     r.add_argument("--control-n", type=int, default=1,
                    help="random same-size allocations measured as a control (0 = skip); also the additive pick when "
                         "its band probes exist")
-    r.add_argument("--calib-tokens", type=int, default=400_000)
-    r.add_argument("--eval-tokens", type=int, default=32_000)
+    r.add_argument("--calib-tokens", type=int, default=250_000,
+                   help="tokens of calibration chats (the file's own tokens; before 12-06 the count also took the earlier "
+                        "turns, and 400k gave ~245k)")
+    r.add_argument("--eval-tokens", type=int, default=32_000,
+                   help="tokens of eval chats: 32k = 15 chunks of 2048 (10 before 12-06, when the same setting wrote ~21k)")
     r.add_argument("--kld-ctx", type=int, default=2048)
+    r.add_argument("--score", type=lambda v: tuple(x for x in v.split(",") if x), default=("mean", "tv"),
+                   help="KLD terms of the allocation / growth / GPTQ score, each as a fraction of its hi..low gap, averaged "
+                        "(mean, tv, p99, p999, max, chat); default mean,tv")
+    r.add_argument("--guard-gap", type=float, default=0.5,
+                   help="GPTQ is rejected when it raises p99.9 or chat by more than this share of their hi..low gap, even "
+                        "if the score improves (Qwen4 noise: whole-mix 95%% intervals reach about 0.3); 0 = off")
     r.add_argument("--chat-prompts", type=int, default=512,
                    help="self-generated user turns (half of them one-sentence instructions) whose first reply token is scored "
                         "in every KLD (0 = text KLD only)")
@@ -1925,6 +1987,12 @@ def main():
                    help="render eval prompts with enable_thinking=false")
     a = ap.parse_args()
 
+    if a.cmd == "run":
+        global SCORE_KEYS
+        bad = [s for s in a.score if s not in KLD_KEYS and s != "chat" or s == "same_top"]
+        if bad or not a.score:
+            sys.exit(f"--score: unknown terms {bad}; use mean, tv, p99, p999, max, chat")
+        SCORE_KEYS = a.score
     if a.cmd == "check":
         rd = GGUFReader(a.model, "r")
         issues = lint(rd, a.devices)
