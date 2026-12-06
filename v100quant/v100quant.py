@@ -36,6 +36,15 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
   router   (--router, after build) calibrate the F32 MoE routers of the final file against the all-high arm: dump the router
            inputs of both over the same calibration chunks, fit each layer's router to the teacher's routing distribution
            (router_fit.py), patch only those F32 tensors, KLD again. No size or speed change.
+  gptq     (--gptq, after build and router) arm-calibrated GPTQ (gptq.py): dump the file's own FFN inputs and router
+           logits over --gptq-chunks calibration chunks, then re-round, with error feedback in llama-quantize's own block
+           formats, the Q4_1 gate/up of the routed experts and every tensor of the dense glu groups (shared experts).
+           The routed down keeps its blocks (GPTQ there raised the 99.9% tail +35%), and Q8_0 experts are not touched
+           (worse on every Q8_0 variant). KLD again; the result is kept only if the score (mean, 99.9%, chat as
+           fractions of the hi..low gap) improves. Skipped for files without Q4_1 experts. Ornith-1.5 / Qwen4-35B
+           all-Q4_1: KLD mean -8.0% / -9.5%, 99.9% flat, about 4 min on 4 V100. Needs a torch with sm_70 kernels in
+           --gptq-python ($V100QUANT_TORCH_PYTHON; cu126 wheels, cu128 has none), else the slow CPU path. No size or
+           speed change.
   build    quantize the chosen mix, KLD + speed ABBA against the all-high arm, write report.md
   q8diag   (--stage q8diag only) the all-high arm dequantized to F16 and measured again: splits its KLD into weight
            rounding (what is left) and the q8_1 activation rounding of the quantized matmul kernels (what disappears)
@@ -1563,15 +1572,16 @@ def stage_control(args, st, env, flags, affinity):
 # router calibration: the routers stay F32, so they can be re-fitted to the teacher for free
 
 
-def router_dump(args, env, model, calib, outdir, tag):
+def router_dump(args, env, model, calib, outdir, tag, chunks=None, logits=False):
     outdir = Path(outdir)
     if (outdir / "meta.txt").exists():
         return
     outdir.mkdir(parents=True, exist_ok=True)
     for p in outdir.glob("*.f32"):
         p.unlink()
-    run([ROUTER_DUMP, "-m", model, "--rd-text", calib, "--rd-out", outdir, "--rd-chunks", str(args.router_chunks), "-c", "2048",
-         "-b", "2048", "-ngl", "999", "-sm", "layer", "-fa", "on", "-lm", "none", "--fit", "off"],
+    run([ROUTER_DUMP, "-m", model, "--rd-text", calib, "--rd-out", outdir, "--rd-chunks", str(chunks or args.router_chunks)]
+        + (["--rd-logits"] if logits else []) + ["-c", "2048", "-b", "2048", "-ngl", "999", "-sm", "layer", "-fa", "on",
+                                                 "-lm", "none", "--fit", "off"],
         common_env(env), None, Path(args.work) / f"router-dump-{tag}.log")
 
 
@@ -1618,6 +1628,83 @@ def stage_router(args, st, env, flags, affinity):
         k = kld(args, st, env, cur, "router")
     st.set("router", {"file": cur, "kld": k, "kld_before": st["build"]["kld"], "rounds": rounds})
     log(f"router: KLD mean {st['build']['kld']['mean']:.5f} -> {k['mean']:.5f}, p99.9 {st['build']['kld']['p999']:.4f} -> {k['p999']:.4f}")
+
+
+def gptq_targets(fmap, path):
+    """(routed glu groups with a Q4_1 gate/up in the file, dense glu groups) from a fold map: what stage gptq rewrites"""
+    types_ = {t.name: t.tensor_type for t in GGUFReader(path, "r").tensors}
+    glu = [g for g in fmap["glu"] if g.get("act") and g.get("gate")]
+    routed = [g for g in glu if g["experts"] and any(types_.get(n) == QT.Q4_1 for n in (g["up"], g["gate"]))]
+    return routed, [g for g in glu if not g["experts"]]
+
+
+def gptq_device(args, env):
+    """--gptq-device auto: every launcher GPU when --gptq-python's torch runs a kernel on them, else the CPU (numba)"""
+    if args.gptq_device != "auto":
+        return args.gptq_device
+    devs = gpu_devices(env)
+    p = subprocess.run([args.gptq_python, "-c", "import torch; torch.zeros(1, device='cuda').add_(1); "
+                                                "print(torch.cuda.device_count())"],
+                       env={**os.environ, "CUDA_VISIBLE_DEVICES": ",".join(devs)}, capture_output=True, text=True)
+    if p.returncode == 0 and p.stdout.strip().isdigit() and int(p.stdout.strip()) >= 1:
+        return ",".join(f"cuda:{i}" for i in range(min(len(devs), int(p.stdout.strip()))))
+    lines = (p.stderr or p.stdout or "").strip().splitlines()
+    why = next((ln for ln in lines if "Error" in ln), lines[-1] if lines else f"exit {p.returncode}")
+    log(f"gptq: {args.gptq_python} cannot run torch on the GPUs ({why.strip()}); "
+        f"using the CPU path (numba, much slower). Pass --gptq-python with a torch that has sm_70 kernels (cu126 wheels).")
+    return "cpu"
+
+
+def stage_gptq(args, st, env, flags, affinity):
+    """arm-calibrated GPTQ on the file the build (and router) stages left: the routed experts' gate/up where they are
+    Q4_1, and every tensor of the dense glu groups (shared experts); the routed down keeps llama-quantize's blocks.
+    Measured on the eval text + chat and kept only if the score (mean, p99.9, chat as fractions of the hi..low gap)
+    improves. Ornith-1.5 / Qwen4-35B Q4_1 arms: KLD mean -8.0% / -9.5%, p99.9 flat; Q8_0 experts got worse, hence the
+    Q4_1 filter and the measured accept."""
+    import fold as fd
+    work = Path(args.work)
+    gdir = work / "gptq"
+    gdir.mkdir(exist_ok=True)
+    before = st.d.get("router") or st["build"]
+    cur = before["file"]
+    fmap_path = gdir / "fold-map.json"
+    if not fmap_path.exists():
+        fd.run_fold_map(cur, fmap_path, args.threads, log, lambda c: run(c, None, None, work / "gptq-fold-map.log"))
+    fmap = json.loads(fmap_path.read_text())
+    if fmap["glu"] and not any(g.get("act") for g in fmap["glu"]):
+        sys.exit(f"{fd.FOLD_MAP} predates glu gate/act output: rebuild llama-fold-map")
+    routed, dense = gptq_targets(fmap, cur)
+    if not routed:
+        st.set("gptq", {"skipped": "no Q4_1 routed experts", "file": cur})
+        log("gptq: skipped, the file has no Q4_1 routed experts (GPTQ made Q8_0 experts worse)")
+        return
+    out = work / f"{Path(cur).stem}.gptq.gguf"
+    dump = gdir / "dump"
+    prep = st.d.get("prep") or {}
+    src, imat = prep.get("src") or args.src, prep.get("imatrix") or st["imatrix"]["file"]
+    if not out.exists():
+        with GpuLock("v100quant-gptq", not args.no_lock):
+            router_dump(args, env, cur, st["gen_calib"]["file"], dump, "gptq", chunks=args.gptq_chunks, logits=True)
+            dev = gptq_device(args, env)
+            run([args.gptq_python, HERE / "gptq.py", "run", src, fmap_path, dump, imat, "--arm", f"{cur}={out}",
+                 "--device", dev, "--dk", str(args.gptq_dk), "--down", "dense", "--routed-types", "q4_1",
+                 "--report", work / "gptq-report.json"],
+                {"CUDA_VISIBLE_DEVICES": ",".join(gpu_devices(env))} if dev != "cpu" else None, None, work / "gptq.log")
+        shutil.rmtree(dump, ignore_errors=True)   # tens of GB
+    check_types(out)
+    with GpuLock("v100quant-gptq-k", not args.no_lock):
+        k = kld(args, st, env, out, "gptq")
+    arms, low = st["arms"]["arms"], st["arms"]["low"]
+    s0, s1 = (gap_score(x, arms["hi"]["kld"], arms[low]["kld"]) for x in (before["kld"], k))
+    rep = json.loads((work / "gptq-report.json").read_text())
+    res = {"file": str(out) if s1 < s0 else cur, "gptq_file": str(out), "kept": s1 < s0, "kld": k,
+           "kld_before": before["kld"], "score": s1, "score_before": s0, "routed_groups": len(routed),
+           "dense_groups": len(dense), "tensors": len(rep["tensors"]), "seconds": rep["seconds"]}
+    st.set("gptq", res)
+    log(f"gptq: {res['tensors']} tensors; KLD mean {before['kld']['mean']:.5f} -> {k['mean']:.5f}, p99.9 "
+        f"{before['kld']['p999']:.4f} -> {k['p999']:.4f}; score {s0:.4f} -> {s1:.4f}: "
+        f"{'KEPT' if res['kept'] else 'rejected, the file before GPTQ stays the result'}")
+    report(args, st)
 
 
 def stage_build(args, st, env, flags, affinity):
@@ -1683,6 +1770,19 @@ def report(args, st):
               "| | KLD mean | KLD 99.9% | same top % |", "|---|---|---|---|",
               f"| before | {rt['kld_before']['mean']:.5f} | {rt['kld_before']['p999']:.4f} | {rt['kld_before']['same_top']:.2f} |",
               f"| after | {rt['kld']['mean']:.5f} | {rt['kld']['p999']:.4f} | {rt['kld']['same_top']:.2f} |"]
+    gq = st.d.get("gptq")
+    if gq and gq.get("skipped"):
+        L += ["", "## GPTQ", "", f"Skipped: {gq['skipped']}."]
+    elif gq:
+        L += ["", "## GPTQ", "",
+              f"Arm-calibrated GPTQ on {gq['tensors']} tensors (Q4_1 gate/up of {gq['routed_groups']} routed groups, "
+              f"{gq['dense_groups']} dense groups), {gq['seconds']:.0f} s: "
+              f"**{'kept' if gq['kept'] else 'rejected'}** (score {gq['score_before']:.4f} -> {gq['score']:.4f}), "
+              f"file `{gq['gptq_file']}`.", "",
+              "| | KLD mean | KLD 99.9% | same top % |" + (" chat KL | flips |" if has_chat else ""),
+              "|---|---|---|---|" + ("---|---|" if has_chat else "")]
+        for name, k in (("before", gq["kld_before"]), ("after", gq["kld"])):
+            L.append(f"| {name} | {k['mean']:.5f} | {k['p999']:.4f} | {k['same_top']:.2f} |{chat_cols(k)}")
     ctl = st.d.get("control") or {}
     if ctl:
         L += ["", f"## Control: same-size mixes (allocation mode: {al.get('mode', 'additive')}, "
@@ -1708,7 +1808,7 @@ def report(args, st):
 
 
 STAGES = ["ablate", "inspect", "gen", "imatrix", "kldbase", "chatbase", "prep", "arms", "probe", "alloc", "grow", "control", "build",
-          "router", "q8diag"]
+          "router", "gptq", "q8diag"]
 
 
 def main():
@@ -1758,6 +1858,17 @@ def main():
     r.add_argument("--router-iters", type=int, default=80)
     r.add_argument("--router-lam", type=float, default=1e-3)
     r.add_argument("--router-diag", action="store_true", help="only print how far the student's routing is from the teacher's")
+    r.add_argument("--gptq", action="store_true",
+                   help="after build (and router): arm-calibrated GPTQ on the Q4_1 routed gate/up and the shared experts "
+                        "(gptq.py), kept only if the KLD score improves; skipped for files without Q4_1 experts")
+    r.add_argument("--gptq-python", default=os.environ.get("V100QUANT_TORCH_PYTHON", sys.executable),
+                   help="interpreter with torch + numba for gptq.py (default: $V100QUANT_TORCH_PYTHON or this one); "
+                        "the GPU path needs a torch with sm_70 kernels on Volta (cu126 wheels; cu128 has none)")
+    r.add_argument("--gptq-device", default="auto", help="auto (the launcher's GPUs if that torch runs on them, else "
+                                                         "cpu), cpu, or a torch device list such as cuda:0,cuda:1")
+    r.add_argument("--gptq-chunks", type=int, default=40,
+                   help="2048-token calib chunks the GPTQ Hessians come from (x 2048 x 4 B x layers on disk, deleted after)")
+    r.add_argument("--gptq-dk", type=float, default=1024.0, help="GPTQ diagonal shrinkage in pseudo-tokens")
     r.add_argument("--grow-min-gain", type=float, default=0.0,
                    help="progressive: stop when the best candidate closes less than this fraction of the hi..low KLD gap")
     r.add_argument("--target-kld", type=float,
@@ -1835,6 +1946,8 @@ def main():
         drop = {"probe", "alloc"} if a.mode == "progressive" else {"grow"}
         if not a.router:
             drop = drop | {"router"}
+        if not a.gptq:
+            drop = drop | {"gptq"}
         drop = drop | {"q8diag"}
         stages = [x for x in stages if x not in drop]
     if not a.abliterate:

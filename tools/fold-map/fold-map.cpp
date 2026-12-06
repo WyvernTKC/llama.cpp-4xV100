@@ -14,6 +14,7 @@
 //         GEGLU_QUICK, split or merged gate_up, or MUL(UNARY(g), u)), and the product reaching exactly one down matmul
 //         (through reshape/view/cont/get_rows and per-row scalar multiplies). MUL_MAT_ID up and down must share the ids.
 //         rewrite: up rows /= s (per expert), down columns *= s (per expert)
+//         each group also names its gate weight (+ gate_row0 for a merged gate_up) and the activation, for GPTQ
 // every weight in a group must have no other use in the graph, and must not be a view of another tensor. A weight's
 // columns belong to at most one group and its rows to at most one (the up of a glu group is usually also a norm consumer:
 // diag(1/s_row) W diag(s_col) is fine).
@@ -22,6 +23,7 @@
 #include "llama.h"
 #include "ggml-backend.h"
 
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -320,9 +322,12 @@ int main(int argc, char ** argv) {
                                               GGML_GLU_OP_GEGLU_QUICK };
     for (const node_rec & p : g.nodes) {
         const ggml_tensor * u_t = nullptr;   // the up matmul output
+        const ggml_tensor * g_t = nullptr;   // the gate matmul output
         int64_t up_row0 = 0;
+        int64_t gate_row0 = 0;
         int64_t n_ff = p.ne[0];
         std::string kind;
+        std::string act_name;
         if (p.op == GGML_OP_GLU) {
             if (!linear_glu.count(p.params[0])) {
                 if (p.params[0] != GGML_GLU_OP_SWIGLU_OAI && p.params[0] != GGML_GLU_OP_SWIGLU_CLAMP) {
@@ -331,12 +336,18 @@ int main(int argc, char ** argv) {
                 skip(p.t->name, "GLU variant is not linear in the up operand");
                 continue;
             }
+            static const std::map<int, const char *> glu_act = {
+                { GGML_GLU_OP_REGLU, "relu" }, { GGML_GLU_OP_GEGLU, "gelu" }, { GGML_GLU_OP_SWIGLU, "silu" },
+                { GGML_GLU_OP_GEGLU_ERF, "gelu_erf" }, { GGML_GLU_OP_GEGLU_QUICK, "gelu_quick" } };
+            act_name = glu_act.at(p.params[0]);
+            g_t = p.src[0];
             if (p.src[1]) {
                 u_t = p.src[1];
                 kind = "split";
             } else {
                 u_t = p.src[0];
                 up_row0 = p.params[1] ? 0 : n_ff;
+                gate_row0 = p.params[1] ? n_ff : 0;
                 kind = "merged";
             }
         } else if (p.op == GGML_OP_MUL) {
@@ -348,7 +359,12 @@ int main(int argc, char ** argv) {
                     const node_rec * gate = a.rec(act->src[0]);
                     if (gate && (gate->op == GGML_OP_MUL_MAT || gate->op == GGML_OP_MUL_MAT_ID)) {
                         u_t = up->t;
+                        g_t = gate->t;
                         kind = "mul";
+                        act_name = ggml_unary_op_name((ggml_unary_op) act->params[0]);
+                        for (char & c : act_name) {
+                            c = (char) tolower((unsigned char) c);
+                        }
                     }
                 }
             }
@@ -398,9 +414,15 @@ int main(int argc, char ** argv) {
         }
         claimed_rows.insert(wu);
         claimed_cols.insert(wd);
+        // the gate weight (null if it is not a plain model weight): GPTQ needs it to rebuild the down inputs
+        const node_rec * gr = a.rec(g_t);
+        const ggml_tensor * wg = gr && (gr->op == GGML_OP_MUL_MAT || gr->op == GGML_OP_MUL_MAT_ID) && a.weight(gr->src[0]) ?
+                                 gr->src[0] : nullptr;
         glu_json.push_back("{\"up\": " + jstr(a.name(wu)) + ", \"up_row0\": " + std::to_string(up_row0) + ", \"n_ff\": " +
                            std::to_string(n_ff) + ", \"down\": " + jstr(a.name(wd)) + ", \"experts\": " +
-                           std::to_string(u->op == GGML_OP_MUL_MAT_ID ? wu->ne[2] : 0) + ", \"kind\": " + jstr(kind) + "}");
+                           std::to_string(u->op == GGML_OP_MUL_MAT_ID ? wu->ne[2] : 0) + ", \"kind\": " + jstr(kind) +
+                           ", \"gate\": " + (wg ? jstr(a.name(wg)) : std::string("null")) + ", \"gate_row0\": " +
+                           std::to_string(gate_row0) + ", \"act\": " + jstr(act_name) + "}");
     }
 
     // terminal uses of every weight

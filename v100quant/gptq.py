@@ -1,0 +1,848 @@
+#!/usr/bin/env python3
+"""GPTQ for the plain GGUF block types v100quant uses (Q4_1, Q8_0), on the GPU (torch), with each Hessian shrunk toward
+its own diagonal so that a rarely used expert falls back toward imatrix rounding (lever Q2 in
+v100quant-research-2026-12-05.md, section 3g: offline, H + (1024 / n) diag(H) beat imatrix rounding on every tensor kind).
+
+Inputs
+  - the float source and an arm llama-quantize made from it (the arm's types are kept: only Q4_1 / Q8_0 tensors change)
+  - the fold map (llama-fold-map): its glu groups name gate, up, down, the expert count and the activation, so the
+    structure comes from the compute graph, not from tensor names
+  - a calibration dump (llama-router-dump --rd-logits): x-L = the FFN input of layer L, z-L = its router logits; a token
+    goes to the top-k experts of its logits (expert_used_count). Dense glu groups of the layer see every token.
+  - the imatrix llama-quantize used: GPTQ picks every Q4_1 block scale with ggml's own rule (make_qkx3_quants weighted by
+    imatrix * sqrt(sigma2 + x^2)), so with no error feedback it gives llama-quantize's blocks (`check` measures this)
+Per glu group and expert: gate/up use H = X_e^T X_e over the expert's calibration tokens, down uses the float
+act(gate x) * (up x) of those tokens. H += (dk / n) diag(H), dead columns get 1, damping 1% of the mean diagonal; GPTQ
+runs in column order with lazy 128-column blocks, choosing each 32-column block's scales on the current (error-fed) row.
+Output: a copy of the arm with those tensors' blocks rewritten in place (same types, sizes, offsets; every other byte
+copied). Experts without calibration tokens, or whose Cholesky fails, keep the arm's blocks.
+Limits: the dump gives the router input, which is also the dense FFN input in the models seen so far (a group whose up
+matmul reads another tensor would need a dump of that input); routing is top-k of the logits (no selection bias).
+
+Runs on the CPU (numba kernels in ggml's float32 order + MKL for the Hessians, Cholesky and lazy-block updates); torch
+on a GPU also works where the torch wheel has kernels for it (the cu128 wheels start at sm_75, so not on the V100).
+
+  python gptq.py run   SRC FOLD_MAP DUMP IMATRIX --arm ARM=OUT [--arm ARM2=OUT2] [--dk 1024] [--device cpu]
+  python gptq.py check SRC FOLD_MAP DUMP IMATRIX --arm ARM --layer 20 --calib-tokens 14336 [--experts 32]
+"""
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import numba as nb
+import numpy as np
+import torch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "gguf-py"))
+sys.path.insert(0, str(HERE))
+from gguf import GGUFReader  # noqa: E402
+from gguf.constants import GGMLQuantizationType as QT  # noqa: E402
+
+QK = 32
+LAZY = 128
+DAMP = 0.01
+CHOL_CHUNK = 16
+BLOCK = {QT.Q4_1: np.dtype([("d", "<f2"), ("m", "<f2"), ("qs", "u1", 16)]),
+         QT.Q8_0: np.dtype([("d", "<f2"), ("qs", "i1", 32)])}
+# make_qkx3_quants(32, 15, ..., rmin -0.9, rdelta 0.05, nstep 36): the trial inverse-scale numerators in float32 as ggml
+NUMER = [float(np.float32(np.float32(-0.9) + np.float32(0.05) * np.float32(i)) + np.float32(15)) for i in range(37)]
+ACT = {"silu": torch.nn.functional.silu, "gelu": lambda x: torch.nn.functional.gelu(x, approximate="tanh"),
+       "gelu_erf": torch.nn.functional.gelu, "gelu_quick": lambda x: x * torch.sigmoid(1.702 * x),
+       "relu": torch.nn.functional.relu}
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def f16(x):
+    return x.to(torch.float16).to(torch.float32)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# ggml block rules (torch, vectorized over leading dims)
+
+
+def q4_1_search(x, w):
+    """ggml make_qkx3_quants(32, 15, x, w, ...) over the last dim (32): (scale, min <= 0, L) in float32 like ggml"""
+    nmax = 15.0
+    mn = x.amin(-1).clamp(max=0)
+    rng = x.amax(-1) - mn
+    ok = rng > 0
+    rng = torch.where(ok, rng, torch.ones_like(rng))
+    sum_w, sum_x = w.sum(-1), (w * x).sum(-1)
+    iscale = nmax / rng
+    scale = 1 / iscale
+    L = torch.clamp(torch.round(iscale[..., None] * (x - mn[..., None])), 0, nmax)
+    best = (w * (scale[..., None] * L + mn[..., None] - x).square()).sum(-1)
+    bs, bm = scale, mn
+    for num in NUMER:
+        # ggml takes each trial's inverse scale and offset from the best (scale, min) so far, not the first one
+        v = (num / (x.amax(-1) - bm))[..., None] * (x - bm[..., None])
+        la = torch.where(v > 0, torch.round(torch.clamp(v, max=nmax)), torch.zeros_like(v))
+        wl = w * la
+        sl, sl2, sxl = wl.sum(-1), (wl * la).sum(-1), (wl * x).sum(-1)
+        D = sum_w * sl2 - sl * sl
+        pos = D > 0
+        Dd = torch.where(pos, D, torch.ones_like(D))
+        ts = (sum_w * sxl - sum_x * sl) / Dd
+        tm = (sl2 * sum_x - sl * sxl) / Dd
+        fix = tm > 0
+        tm = torch.where(fix, torch.zeros_like(tm), tm)
+        ts = torch.where(fix, sxl / torch.where(pos, sl2, torch.ones_like(sl2)), ts)
+        mad = (w * (ts[..., None] * la + tm[..., None] - x).square()).sum(-1)
+        better = pos & (mad < best)
+        best = torch.where(better, mad, best)
+        bs, bm = torch.where(better, ts, bs), torch.where(better, tm, bm)
+        L = torch.where(better[..., None], la, L)
+    return (torch.where(ok, bs, torch.zeros_like(bs)), torch.where(ok, bm, mn),
+            torch.where(ok[..., None], L, torch.zeros_like(L)))
+
+
+def q4_1_weights(blk, imp, sigma2):
+    """quantize_row_q4_1_impl's per-value weights: imatrix * sqrt(sigma2 + x^2), sigma2 = mean square of the whole row"""
+    return imp * torch.sqrt(sigma2[..., None] + blk.square())
+
+
+def rtn(W, imp, qt):
+    """what llama-quantize stores for rows W (E, R, K) f32 with imatrix imp (E, K): (q, d, m) like gptq()"""
+    E, R, K = W.shape
+    xb = W.reshape(E, R, K // QK, QK)
+    if qt == QT.Q8_0:
+        d = xb.abs().amax(-1) / 127
+        inv = torch.where(d != 0, 1 / d, torch.zeros_like(d))
+        v = xb * inv[..., None]
+        q = torch.sign(v) * torch.floor(v.abs() + 0.5)              # roundf
+        return q.reshape(E, R, K).to(torch.int16), f16(d), None
+    sigma2 = W.square().sum(-1) / K
+    wt = q4_1_weights(xb, imp.reshape(E, 1, K // QK, QK), sigma2[..., None])
+    sc, mn, L = q4_1_search(xb, wt)
+    return L.reshape(E, R, K).to(torch.int16), f16(sc), f16(mn)
+
+
+def dequant(q, d, m):
+    E, R, K = q.shape
+    v = q.reshape(E, R, K // QK, QK).float() * d[..., None]
+    if m is not None:
+        v = v + m[..., None]
+    return v.reshape(E, R, K)
+
+
+def pack(qt, q, d, m):
+    """(q, d, m) -> numpy blocks (E, R, K / 32) of the GGUF type"""
+    q = q.cpu().numpy()
+    E, R, K = q.shape
+    out = np.empty((E, R, K // QK), BLOCK[qt])
+    out["d"] = d.cpu().numpy().astype(np.float16)
+    qb = q.reshape(E, R, K // QK, QK)
+    if qt == QT.Q4_1:
+        out["m"] = m.cpu().numpy().astype(np.float16)
+        qb = qb.astype(np.uint8)
+        out["qs"] = qb[..., :16] | (qb[..., 16:] << 4)
+    else:
+        out["qs"] = qb.astype(np.int8)
+    return out
+
+
+def unpack(qt, blocks, dev):
+    """numpy blocks (E, R, nb) -> (q int16, d, m) torch"""
+    d = torch.from_numpy(blocks["d"].astype(np.float32)).to(dev)
+    qs = blocks["qs"]
+    if qt == QT.Q4_1:
+        q = np.concatenate([qs & 15, qs >> 4], axis=-1)
+        m = torch.from_numpy(blocks["m"].astype(np.float32)).to(dev)
+    else:
+        q, m = qs, None
+    E, R, nb = blocks.shape
+    return torch.from_numpy(q.astype(np.int16).reshape(E, R, nb * QK)).to(dev), d, m
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# GPTQ
+
+
+def hinv_upper(H, n, dk):
+    """per expert: H + (dk / n) diag(H), dead diagonal -> 1, + DAMP * mean diag; returns (U f32 with H^-1 = U^T U, ok)"""
+    E = H.shape[0]
+    U = torch.empty_like(H)
+    ok = torch.ones(E, dtype=torch.bool, device=H.device)
+    for c in range(0, E, CHOL_CHUNK):
+        h = H[c:c + CHOL_CHUNK].double()
+        dg = torch.diagonal(h, dim1=1, dim2=2)
+        nn = n[c:c + CHOL_CHUNK].double().clamp(min=1)
+        dg += dg * (dk / nn)[:, None]
+        dg.copy_(torch.where(dg <= 0, torch.ones_like(dg), dg))
+        dg += DAMP * dg.mean(-1, keepdim=True)
+        # J H J = L L^T (J reverses the order) gives H = R R^T with R = J L J upper, so H^-1 = U^T U with
+        # U = R^-1 = J L^-1 J: one Cholesky and one triangular inverse instead of Cholesky, inverse, Cholesky
+        L, i1 = torch.linalg.cholesky_ex(h.flip(-1, -2))
+        eye = torch.eye(h.shape[-1], dtype=h.dtype, device=h.device).expand_as(h)
+        Uc = torch.linalg.solve_triangular(L, eye, upper=False).flip(-1, -2)
+        U[c:c + CHOL_CHUNK] = Uc.float()
+        ok[c:c + CHOL_CHUNK] = (i1 == 0) & torch.isfinite(Uc).flatten(1).all(1)
+    return U, ok
+
+
+def gptq(W, U, imp, qt):
+    """W (E, R, K) f32 (overwritten), U (E, K, K) upper factor of the damped H^-1, imp (E, K) imatrix (Q4_1 scales).
+    Columns in order; at each 32-column block the scales come from ggml's rule on the current row (done columns
+    quantized, the rest error-fed). Returns (q int16 (E, R, K), d (E, R, K / 32), m or None)."""
+    E, R, K = W.shape
+    dev = W.device
+    Q = torch.empty((E, R, K), dtype=torch.int16, device=dev)
+    V = torch.empty_like(W)
+    d = torch.empty((E, R, K // QK), device=dev)
+    m = torch.empty_like(d) if qt == QT.Q4_1 else None
+    diag = torch.diagonal(U, dim1=1, dim2=2)
+    dd = mm = None
+    for b0 in range(0, K, LAZY):
+        b1 = min(b0 + LAZY, K)
+        err = torch.empty((E, R, b1 - b0), device=dev)
+        for j in range(b0, b1):
+            if j % QK == 0:
+                blk = W[:, :, j:j + QK]
+                if qt == QT.Q4_1:
+                    sigma2 = (V[:, :, :j].square().sum(-1) + W[:, :, j:].square().sum(-1)) / K
+                    sc, mn, _ = q4_1_search(blk, q4_1_weights(blk, imp[:, None, j:j + QK], sigma2))
+                    dd, mm = f16(sc), f16(mn)
+                    m[:, :, j // QK] = mm
+                else:
+                    dd = f16(blk.abs().amax(-1) / 127)
+                d[:, :, j // QK] = dd
+                safe = torch.where(dd != 0, dd, torch.ones_like(dd))
+            w = W[:, :, j]
+            if qt == QT.Q4_1:
+                q = torch.where(dd != 0, torch.clamp(torch.round((w - mm) / safe), 0, 15), torch.zeros_like(w))
+                v = dd * q + mm
+            else:
+                q = torch.clamp(torch.round(w / safe), -127, 127)
+                v = dd * q
+            Q[:, :, j] = q.to(torch.int16)
+            V[:, :, j] = v
+            e = (w - v) / diag[:, j, None]
+            if j + 1 < b1:
+                W[:, :, j + 1:b1] -= e[:, :, None] * U[:, None, j, j + 1:b1]
+            err[:, :, j - b0] = e
+        if b1 < K:
+            W[:, :, b1:] -= torch.bmm(err, U[:, b0:b1, b1:])
+    return Q, d, m
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# CPU path (numba): ggml's float32 arithmetic in ggml's order, so with no error feedback the blocks are llama-quantize's
+# bit for bit. The torch path above needs sm_75+ on a GPU (the cu128 wheels have no Volta kernels); this runs anywhere.
+
+F32 = np.float32
+MAGIC = F32(12582912.0)          # 1.5 * 2^23: ggml nearest_int
+RMIN, RDELTA, NMAX4 = F32(-0.9), F32(0.05), F32(15.0)
+F16_MIN_NORMAL = 6.103515625e-05
+
+
+@nb.njit(inline="always")
+def _ni(f):
+    """ggml nearest_int (round half to even) of a float32"""
+    return int(F32(F32(f + MAGIC) - MAGIC))
+
+
+@nb.njit(inline="always")
+def _rne64(v):
+    return (v + 6755399441055744.0) - 6755399441055744.0
+
+
+@nb.njit(inline="always")
+def _f16r(x):
+    """x rounded to the nearest float16 (ties to even, as F16C), back as float32"""
+    a = abs(np.float64(x))
+    if a == 0.0:
+        return F32(0.0)
+    if a < F16_MIN_NORMAL:
+        r = _rne64(a * 16777216.0) / 16777216.0
+    else:
+        mt, ex = math.frexp(a)
+        r = math.ldexp(_rne64(mt * 2048.0), ex - 11)
+    return F32(r) if x > 0 else F32(-r)
+
+
+@nb.njit
+def _qkx3(x, w, L, La):
+    """ggml make_qkx3_quants(32, 15, x, w, L, &min, Laux, -0.9, 0.05, 36, false): (scale, min) with L filled"""
+    mn = x[0]
+    mx = x[0]
+    sum_w = w[0]
+    sum_x = F32(sum_w * x[0])
+    for i in range(1, 32):
+        if x[i] < mn:
+            mn = x[i]
+        if x[i] > mx:
+            mx = x[i]
+        sum_w = F32(sum_w + w[i])
+        sum_x = F32(sum_x + F32(w[i] * x[i]))
+    if mn > 0:
+        mn = F32(0.0)
+    if mx <= mn:
+        for i in range(32):
+            L[i] = 0
+        return F32(0.0), mn
+    iscale = F32(NMAX4 / F32(mx - mn))
+    scale = F32(F32(1.0) / iscale)
+    best = F32(0.0)
+    for i in range(32):
+        li = min(15, max(0, _ni(F32(iscale * F32(x[i] - mn)))))
+        L[i] = li
+        diff = F32(F32(F32(scale * F32(li)) + mn) - x[i])
+        best = F32(best + F32(w[i] * F32(diff * diff)))
+    for st in range(37):
+        iscale = F32(F32(F32(RMIN + F32(RDELTA * F32(st))) + NMAX4) / F32(mx - mn))
+        sl = F32(0.0)
+        sl2 = F32(0.0)
+        sxl = F32(0.0)
+        for i in range(32):
+            v = F32(iscale * F32(x[i] - mn))
+            li = _ni(min(v, NMAX4)) if v > 0 else 0
+            La[i] = li
+            fl = F32(li)
+            wl = F32(w[i] * fl)
+            sl = F32(sl + wl)
+            sl2 = F32(sl2 + F32(wl * fl))
+            sxl = F32(sxl + F32(wl * x[i]))
+        D = F32(F32(sum_w * sl2) - F32(sl * sl))
+        if D > 0:
+            ts = F32(F32(F32(sum_w * sxl) - F32(sum_x * sl)) / D)
+            tm = F32(F32(F32(sl2 * sum_x) - F32(sl * sxl)) / D)
+            if tm > 0:
+                tm = F32(0.0)
+                ts = F32(sxl / sl2)
+            mad = F32(0.0)
+            for i in range(32):
+                diff = F32(F32(F32(ts * F32(La[i])) + tm) - x[i])
+                mad = F32(mad + F32(w[i] * F32(diff * diff)))
+            if mad < best:
+                for i in range(32):
+                    L[i] = La[i]
+                best = mad
+                scale = ts
+                mn = tm
+    return scale, mn
+
+
+@nb.njit(parallel=True)
+def _rtn_cpu(W, imp, q41, Q, D, M):
+    """llama-quantize's blocks of W (E, R, K) f32 with imatrix imp (E, K): Q (E, R, K) int16, D / M (E, R, K/32)"""
+    E, R, K = W.shape
+    for idx in nb.prange(E * R):
+        e = idx // R
+        r = idx - e * R
+        w = W[e, r]
+        xb = np.empty(32, np.float32)
+        wb = np.empty(32, np.float32)
+        L = np.empty(32, np.int32)
+        La = np.empty(32, np.int32)
+        s = F32(0.0)
+        for t in range(K):
+            s = F32(s + F32(w[t] * w[t]))
+        sigma2 = F32(s / F32(K))
+        for b in range(K // 32):
+            j = b * 32
+            if q41:
+                for t in range(32):
+                    xb[t] = w[j + t]
+                    wb[t] = F32(imp[e, j + t] * F32(math.sqrt(F32(sigma2 + F32(xb[t] * xb[t])))))
+                sc, mn = _qkx3(xb, wb, L, La)
+                D[e, r, b] = _f16r(sc)
+                M[e, r, b] = _f16r(mn)
+                for t in range(32):
+                    Q[e, r, j + t] = L[t]
+            else:
+                amax = F32(0.0)
+                for t in range(32):
+                    amax = max(amax, abs(w[j + t]))
+                d = F32(amax / F32(127.0))
+                inv = F32(F32(1.0) / d) if d != 0 else F32(0.0)
+                D[e, r, b] = _f16r(d)
+                M[e, r, b] = F32(0.0)
+                for t in range(32):
+                    x0 = F32(w[j + t] * inv)
+                    a0 = int(math.floor(abs(x0) + 0.5))      # roundf: half away from zero
+                    Q[e, r, j + t] = a0 if x0 >= 0 else -a0
+
+
+@nb.njit(parallel=True)
+def _gptq_block(W, U, imp, q41, Q, D, M, done2, Err, b0, b1, TR):
+    """columns b0 .. b1 of gptq() on the CPU (the lazy block): tiles of TR rows of one expert share each row of U; the
+    scaled errors go to Err (E, R, b1 - b0) for the caller's rank update of the columns after b1. done2 (E, R) f64 keeps
+    the sum of squares of the quantized values so far (Q4_1 sigma2)."""
+    E, R, K = W.shape
+    nt = (R + TR - 1) // TR
+    for idx in nb.prange(E * nt):
+        e = idx // nt
+        r0 = (idx - e * nt) * TR
+        nr = min(TR, R - r0)
+        xb = np.empty(32, np.float32)
+        wb = np.empty(32, np.float32)
+        L = np.empty(32, np.int32)
+        La = np.empty(32, np.int32)
+        dd = np.zeros(TR, np.float32)
+        mm = np.zeros(TR, np.float32)
+        for j in range(b0, b1):
+            if j % 32 == 0:
+                b = j // 32
+                for rr in range(nr):
+                    w = W[e, r0 + rr]
+                    if q41:
+                        s = done2[e, r0 + rr]
+                        for t in range(j, K):
+                            s += np.float64(w[t]) * np.float64(w[t])
+                        sigma2 = F32(s / K)
+                        for t in range(32):
+                            xb[t] = w[j + t]
+                            wb[t] = F32(imp[e, j + t] * F32(math.sqrt(F32(sigma2 + F32(xb[t] * xb[t])))))
+                        sc, mn = _qkx3(xb, wb, L, La)
+                        dd[rr] = _f16r(sc)
+                        mm[rr] = _f16r(mn)
+                    else:
+                        amax = F32(0.0)
+                        for t in range(32):
+                            amax = max(amax, abs(w[j + t]))
+                        dd[rr] = _f16r(F32(amax / F32(127.0)))
+                        mm[rr] = F32(0.0)
+                    D[e, r0 + rr, b] = dd[rr]
+                    M[e, r0 + rr, b] = mm[rr]
+            ujj = U[e, j, j]
+            urow = U[e, j]
+            for rr in range(nr):
+                w = W[e, r0 + rr]
+                d = dd[rr]
+                m = mm[rr]
+                q = 0
+                if d != 0:
+                    f = F32((w[j] - m) / d)
+                    f = min(F32(1e6), max(F32(-1e6), f))
+                    q = min(15, max(0, _ni(f))) if q41 else min(127, max(-127, _ni(f)))
+                v = F32(F32(d * F32(q)) + m)
+                Q[e, r0 + rr, j] = q
+                done2[e, r0 + rr] += np.float64(v) * np.float64(v)
+                err = F32(F32(w[j] - v) / ujj)
+                Err[e, r0 + rr, j - b0] = err
+                for t in range(j + 1, b1):
+                    w[t] -= err * urow[t]
+
+
+def _tile(E, R):
+    return int(max(1, min(32, (E * R) // (4 * nb.get_num_threads()))))
+
+
+def rtn_cpu(W, imp, qt):
+    """rtn() bit-exact on the CPU: numpy / CPU torch in, torch (q, d, m) out"""
+    W = np.ascontiguousarray(W.numpy() if isinstance(W, torch.Tensor) else W, dtype=np.float32)
+    imp = np.ascontiguousarray(imp.numpy() if isinstance(imp, torch.Tensor) else imp, dtype=np.float32)
+    E, R, K = W.shape
+    Q = np.empty((E, R, K), np.int16)
+    D = np.empty((E, R, K // QK), np.float32)
+    M = np.empty_like(D)
+    _rtn_cpu(W, imp, qt == QT.Q4_1, Q, D, M)
+    return torch.from_numpy(Q), torch.from_numpy(D), (torch.from_numpy(M) if qt == QT.Q4_1 else None)
+
+
+def gptq_cpu(W, U, imp, qt):
+    """gptq() on the CPU (numba): numpy / CPU torch inputs, W (f32, contiguous) overwritten; returns torch (q, d, m)"""
+    W = W.numpy() if isinstance(W, torch.Tensor) else W
+    U = np.ascontiguousarray(U.numpy() if isinstance(U, torch.Tensor) else U, dtype=np.float32)
+    imp = np.ascontiguousarray(imp.numpy() if isinstance(imp, torch.Tensor) else imp, dtype=np.float32)
+    assert W.dtype == np.float32 and W.flags.c_contiguous
+    E, R, K = W.shape
+    Q = np.empty((E, R, K), np.int16)
+    D = np.empty((E, R, K // QK), np.float32)
+    M = np.empty_like(D)
+    done2 = np.zeros((E, R), np.float64)
+    Wt, Ut = torch.from_numpy(W), torch.from_numpy(U)
+    tr = _tile(E, R)
+    for b0 in range(0, K, LAZY):
+        b1 = min(b0 + LAZY, K)
+        Err = np.empty((E, R, b1 - b0), np.float32)
+        _gptq_block(W, U, imp, qt == QT.Q4_1, Q, D, M, done2, Err, b0, b1, tr)
+        if b1 < K:   # the block's errors reach the later columns through one batched matmul (MKL)
+            Wt[:, :, b1:] -= torch.bmm(torch.from_numpy(Err), Ut[:, b0:b1, b1:])
+    return torch.from_numpy(Q), torch.from_numpy(D), (torch.from_numpy(M) if qt == QT.Q4_1 else None)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# model plumbing
+
+
+def layer_of(name):
+    mt = re.match(r"blk\.(\d+)\.", name)
+    return int(mt.group(1)) if mt else None
+
+
+def glu_groups(fold_map):
+    """fold-map glu groups with a gate weight, by layer"""
+    by = {}
+    for g in json.loads(Path(fold_map).read_text())["glu"]:
+        if not g.get("gate") or g.get("act") not in ACT:
+            continue
+        by.setdefault(layer_of(g["up"]), []).append(g)
+    return by
+
+
+def float_rows(t, r0, n, dev):
+    """rows r0 .. r0+n of every expert of a float (F32 / F16 / BF16) reader tensor as (E, n, K) f32 torch"""
+    a = np.asarray(t.data)
+    a = np.ascontiguousarray((a[None] if a.ndim == 2 else a)[:, r0:r0 + n])
+    if t.tensor_type == QT.BF16:        # the reader gives BF16 as raw bytes
+        return torch.from_numpy(a).to(dev).view(torch.bfloat16).float()
+    if t.tensor_type not in (QT.F16, QT.F32):
+        raise ValueError(f"{t.name}: {t.tensor_type.name} is not a float type")
+    return torch.from_numpy(a).to(dev).float()
+
+
+def imatrix_imp(imat, name, E, K, dev):
+    """what llama-quantize uses: in_sum2 / counts per expert, 1 where the count is 0 (or the entry is missing)"""
+    e = imat.get(name)
+    if e is None:
+        return torch.ones((E, K), device=dev)
+    s2 = np.asarray(e[0], dtype=np.float64).reshape(E, K)
+    c = np.asarray(e[1], dtype=np.float64).reshape(-1)
+    v = np.where(c[:, None] > 0, s2 / np.maximum(c, 1)[:, None], 1.0)
+    return torch.from_numpy(v.astype(np.float32)).to(dev)
+
+
+def load_imatrix(path):
+    r = GGUFReader(path, "r")
+    raw = {t.name: t for t in r.tensors}
+    return {n[:-len(".in_sum2")]: (raw[n].data, raw[n[:-len(".in_sum2")] + ".counts"].data)
+            for n in raw if n.endswith(".in_sum2")}
+
+
+class Dump:
+    def __init__(self, path):
+        self.path = Path(path)
+        meta = (self.path / "meta.txt").read_text().split()
+        self.n_tok, self.n_embd, self.n_ctx = int(meta[0]), int(meta[1]), int(meta[3])
+
+    def x(self, L, dev, rows=None):
+        a = np.memmap(self.path / f"x-{L}.f32", np.float32, "r", shape=(self.n_tok, self.n_embd))
+        return torch.from_numpy(np.ascontiguousarray(a if rows is None else a[rows])).to(dev)
+
+    def topk(self, L, k, dev, rows=None):
+        n_exp = os.path.getsize(self.path / f"z-{L}.f32") // (4 * self.n_tok)
+        z = np.memmap(self.path / f"z-{L}.f32", np.float32, "r", shape=(self.n_tok, n_exp))
+        z = torch.from_numpy(np.ascontiguousarray(z if rows is None else z[rows])).to(dev)
+        return torch.topk(z, k, dim=1).indices, n_exp
+
+
+def token_lists(ids, E):
+    """routing ids (N, k) -> per expert sorted token indices"""
+    N, k = ids.shape
+    flat = ids.reshape(-1)
+    tok = torch.arange(N, device=ids.device).repeat_interleave(k)
+    order = torch.argsort(flat, stable=True)
+    cnt = torch.bincount(flat, minlength=E).tolist()
+    toks = tok[order]
+    out, o = [], 0
+    for c in cnt:
+        out.append(toks[o:o + c])
+        o += c
+    return out
+
+
+def group_hessians(g, src, X, toks, dev):
+    """(Hx (E, K, K), Hh (E, F, F), n (E,)) for a glu group; toks None = every token for every expert (dense)"""
+    E = g["experts"] or 1
+    F = g["n_ff"]
+    Wg = float_rows(src[g["gate"]], g["gate_row0"], F, dev)
+    Wu = float_rows(src[g["up"]], g["up_row0"], F, dev)
+    act = ACT[g["act"]]
+    K = X.shape[1]
+    Hx = torch.zeros((E, K, K), device=dev)
+    Hh = torch.zeros((E, F, F), device=dev)
+    n = torch.zeros(E, device=dev)
+    for e in range(E):
+        Xe = X if toks is None else X[toks[e]]
+        if Xe.shape[0] == 0:
+            continue
+        n[e] = Xe.shape[0]
+        Hx[e] = Xe.T @ Xe
+        h = act(Xe @ Wg[e].T) * (Xe @ Wu[e].T)
+        Hh[e] = h.T @ h
+    return Hx, Hh, n, Wg, Wu
+
+
+def group_tensors(g):
+    """(tensor name, input kind) for the group: gate/up read x, down reads h; a merged gate_up is one tensor"""
+    out = [(g["up"], "x")]
+    if g["gate"] != g["up"]:
+        out.append((g["gate"], "x"))
+    out.append((g["down"], "h"))
+    return out
+
+
+def arm_blocks(t, qt):
+    a = np.array(t.data)
+    a = a[None] if a.ndim == 2 else a
+    return a.view(BLOCK[qt]).reshape(a.shape[0], a.shape[1], -1)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# run: every glu group of every layer, written into copies of the arms
+
+
+def wants_group(mode, g):
+    """--groups: GPTQ on every glu group (all), on the dense ones only (dense: no experts, e.g. a shared expert), or on
+    the routed ones only (routed)"""
+    return mode == "all" or (mode == "dense") == (not g["experts"])
+
+
+def eligible(cfg, g, qt):
+    """a tensor of group g stored as qt gets GPTQ: a type GPTQ supports, in --types (all groups) and, in a routed group,
+    in --routed-types"""
+    name = qt.name.lower()
+    return (qt in BLOCK and (not cfg["types"] or name in cfg["types"])
+            and (not g["experts"] or not cfg["routed_types"] or name in cfg["routed_types"]))
+
+
+def wants_down(mode, g):
+    """--down: GPTQ on the down tensor of every glu group (all), of dense groups only (dense), or of none"""
+    return mode == "all" or (mode == "dense" and not g["experts"])
+
+
+def gptq_on(dev):
+    """the GPTQ kernel for a device: numba on the CPU, torch on a GPU (sm_75+ for the current torch wheels)"""
+    return gptq_cpu if dev.type == "cpu" else gptq
+
+
+def worker(cfg, device, layers):
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.cuda.set_device(dev)
+    run_gptq = gptq_on(dev)
+    src = {t.name: t for t in GGUFReader(cfg["src"], "r").tensors}
+    arms = [({t.name: t for t in GGUFReader(a, "r").tensors}, o) for a, o in cfg["arms"]]
+    imat = load_imatrix(cfg["imatrix"])
+    dump = Dump(cfg["dump"])
+    groups = glu_groups(cfg["fold_map"])
+    stats = []
+    for L in layers:
+        t0 = time.time()
+        X = dump.x(L, dev)
+        th = tc = tq = 0.0
+        for g in groups.get(L, []):
+            todo = [(name, kind) for name, kind in group_tensors(g)
+                    if wants_group(cfg["groups"], g) and (kind == "x" or wants_down(cfg["down"], g))
+                    and any(eligible(cfg, g, arm[name].tensor_type) for arm, _ in arms)]
+            if not todo:
+                continue            # every tensor of this group keeps the arm's blocks: no Hessians needed
+            E = g["experts"] or 1
+            toks = None
+            t1 = time.time()
+            if g["experts"]:
+                ids, n_exp = dump.topk(L, cfg["topk"], dev)
+                assert n_exp == E, (g["up"], n_exp, E)
+                toks = token_lists(ids, E)
+            Hx, Hh, n, _, _ = group_hessians(g, src, X, toks, dev)
+            t2 = time.time()
+            Ux, okx = hinv_upper(Hx, n, cfg["dk"])
+            del Hx
+            Uh, okh = hinv_upper(Hh, n, cfg["dk"])
+            del Hh
+            t3 = time.time()
+            th, tc = th + t2 - t1, tc + t3 - t2
+            for name, kind in todo:
+                U, ok = (Ux, okx) if kind == "x" else (Uh, okh)
+                use = (ok & (n > 0)).cpu().numpy()
+                for arm, out in arms:
+                    t = arm[name]
+                    qt = t.tensor_type
+                    if not eligible(cfg, g, qt):
+                        continue    # not a GPTQ type, or not one --types / --routed-types allows: keeps its blocks
+                    t4 = time.time()
+                    W = float_rows(src[name], 0, src[name].data.shape[-2], dev)
+                    K = W.shape[-1]
+                    q, d, m = run_gptq(W, U, imatrix_imp(imat, name, E, K, dev), qt)
+                    tq += time.time() - t4
+                    blocks = arm_blocks(t, qt)
+                    new = pack(qt, q, d, m)
+                    blocks[use] = new[use]
+                    with open(out, "r+b") as f:
+                        f.seek(int(t.data_offset))
+                        f.write(blocks.tobytes())
+                    stats.append({"tensor": name, "type": qt.name, "experts": int(E), "patched": int(use.sum()),
+                                  "tokens_min": int(n.min()), "tokens_median": int(n.median())})
+            del Ux, Uh
+        del X
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+        log(f"{device}: layer {L} done ({time.time() - t0:.1f} s: hessians {th:.1f}, cholesky {tc:.1f}, gptq {tq:.1f})")
+    return stats
+
+
+def worker_entry(cfg, device, layers, q):
+    try:
+        q.put(("ok", worker(cfg, device, layers)))
+    except BaseException as ex:  # noqa: BLE001
+        import traceback
+        q.put(("err", f"{device}: {ex!r}\n{traceback.format_exc()}"))
+
+
+def cmd_run(a):
+    r = GGUFReader(a.src, "r")
+    arch = r.fields["general.architecture"].contents()
+    topk = int(r.fields[f"{arch}.expert_used_count"].contents())
+    arms = []
+    for spec in a.arm:
+        arm, out = spec.split("=", 1)
+        tmp = out + ".tmp"
+        log(f"copy {arm} -> {tmp}")
+        shutil.copyfile(arm, tmp)
+        arms.append((arm, tmp))
+    cfg = {"src": a.src, "fold_map": a.fold_map, "dump": a.dump, "imatrix": a.imatrix, "arms": arms, "topk": topk,
+           "dk": a.dk, "down": a.down, "types": a.types, "groups": a.groups, "routed_types": a.routed_types}
+    layers = sorted(glu_groups(a.fold_map))
+    t0 = time.time()
+    if a.device == "cpu":
+        stats = worker(cfg, "cpu", layers)
+    else:   # one process per GPU, layers interleaved
+        import multiprocessing as mp
+        devs = [d.strip() for d in a.device.split(",")]
+        ctx = mp.get_context("spawn")
+        q = ctx.Queue()
+        procs = [ctx.Process(target=worker_entry, args=(cfg, d, layers[i::len(devs)], q)) for i, d in enumerate(devs)]
+        for p in procs:
+            p.start()
+        stats, errs = [], []
+        for _ in procs:
+            kind, v = q.get()
+            (stats.extend if kind == "ok" else errs.append)(v)
+        for p in procs:
+            p.join()
+        if errs:
+            raise RuntimeError("\n".join(errs))
+    for (arm, tmp), spec in zip(arms, a.arm):
+        os.replace(tmp, spec.split("=", 1)[1])
+    rep = {"seconds": round(time.time() - t0, 1), "dk": a.dk, "down": a.down, "types": a.types, "groups": a.groups,
+           "routed_types": a.routed_types, "tensors": stats}
+    Path(a.report).write_text(json.dumps(rep, indent=1))
+    full = sum(1 for x in stats if x["patched"] == x["experts"])
+    log(f"{len(stats)} tensors rewritten ({full} with every expert) in {rep['seconds']} s -> {a.report}")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# check: one layer, calibration on the first tokens, error on the rest
+
+
+def cmd_check(a):
+    dev = torch.device(a.device)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    src = {t.name: t for t in GGUFReader(a.src, "r").tensors}
+    r = GGUFReader(a.src, "r")
+    arch = r.fields["general.architecture"].contents()
+    topk = int(r.fields[f"{arch}.expert_used_count"].contents())
+    arms = [{t.name: t for t in GGUFReader(x, "r").tensors} for x in a.arm]
+    imat = load_imatrix(a.imatrix)
+    dump = Dump(a.dump)
+    cal = np.arange(a.calib_tokens)
+    test = np.arange(a.calib_tokens, dump.n_tok)
+    Xc, Xt = dump.x(a.layer, dev, cal), dump.x(a.layer, dev, test)
+    res = {}
+    for g in glu_groups(a.fold_map)[a.layer]:
+        E = g["experts"] or 1
+        tc = tt = None
+        sel = list(range(E))
+        if g["experts"]:
+            ids, _ = dump.topk(a.layer, topk, dev, cal)
+            tc = token_lists(ids, E)
+            ids, _ = dump.topk(a.layer, topk, dev, test)
+            tt = token_lists(ids, E)
+            if a.experts and a.experts < E:
+                ranked = np.argsort([len(x) for x in tc], kind="stable")
+                sel = sorted({int(ranked[i]) for i in np.linspace(0, E - 1, a.experts).round().astype(int)})
+        Hx, Hh, n, Wg, Wu = group_hessians(g, src, Xc, tc, dev)
+        si = torch.tensor(sel, device=dev)
+        Ux, okx = hinv_upper(Hx[si], n[si], a.dk)
+        Uh, okh = hinv_upper(Hh[si], n[si], a.dk)
+        del Hx, Hh
+        act = ACT[g["act"]]
+        for name, kind in group_tensors(g):
+            U = Ux if kind == "x" else Uh
+            W = float_rows(src[name], 0, src[name].data.shape[-2], dev)[si]
+            K = W.shape[-1]
+            imp = imatrix_imp(imat, name, E, K, dev)[si]
+            for arm in arms:
+                t = arm[name]
+                qt = t.tensor_type
+                if qt not in BLOCK:
+                    continue
+                ab = arm_blocks(t, qt)[sel]
+                qa, da, ma = unpack(qt, ab, dev)
+                qr, dr, mr = rtn_cpu(W.cpu(), imp.cpu(), qt) if dev.type == "cpu" else rtn(W, imp, qt)
+                same = float((pack(qt, qr, dr, mr) == ab).mean())
+                qg, dg, mg = gptq_on(dev)(W.clone(), U, imp, qt)
+                Va, Vg = dequant(qa, da, ma), dequant(qg, dg, mg)
+                num = {"arm": 0.0, "gptq": 0.0}
+                den = 0.0
+                for i, e in enumerate(sel):
+                    Xe = Xt if tt is None else Xt[tt[e]]
+                    if Xe.shape[0] == 0:
+                        continue
+                    if kind == "h":
+                        Xe = act(Xe @ Wg[e].T) * (Xe @ Wu[e].T)
+                    den += float((Xe @ W[i].T).double().square().sum())
+                    num["arm"] += float((Xe @ (W[i] - Va[i]).T).double().square().sum())
+                    num["gptq"] += float((Xe @ (W[i] - Vg[i]).T).double().square().sum())
+                key = f"{name} {qt.name}"
+                res[key] = {"rtn_equals_arm": same, "arm": num["arm"] / den, "gptq": num["gptq"] / den,
+                            "change": num["gptq"] / num["arm"] - 1, "experts": len(sel),
+                            "chol_ok": int((okx if kind == "x" else okh).sum())}
+                log(f"{key}: llama-quantize blocks reproduced {100 * same:.2f}%, held-out err arm {res[key]['arm']:.3e}, "
+                    f"gptq {100 * res[key]['change']:+.1f}%")
+    if a.out:
+        Path(a.out).write_text(json.dumps(res, indent=1))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("run", "check"):
+        p = sp.add_parser(name)
+        p.add_argument("src")
+        p.add_argument("fold_map")
+        p.add_argument("dump")
+        p.add_argument("imatrix")
+        p.add_argument("--arm", action="append", required=True,
+                       help="run: ARM=OUT (repeatable); check: an arm file (repeatable)")
+        p.add_argument("--dk", type=float, default=1024.0, help="diagonal shrinkage in pseudo-tokens")
+    p = sp.choices["run"]
+    p.add_argument("--device", default="cpu",
+                   help="cpu (numba, one process) or a comma list of torch GPUs (cuda:0,cuda:1,..., sm_75 or newer)")
+    p.add_argument("--report", default="gptq-report.json")
+    p.add_argument("--down", choices=("all", "dense", "none"), default="all",
+                   help="which glu groups' down tensors get GPTQ: all, dense groups only (no experts), or none; the "
+                        "others keep the arm's blocks")
+    p.add_argument("--types", type=lambda v: [x.strip().lower() for x in v.split(",") if x.strip()], default=[],
+                   help="only tensors the arm stores in these types get GPTQ, e.g. q4_1 (default: every type GPTQ "
+                        "supports); the others keep the arm's blocks")
+    p.add_argument("--groups", choices=("all", "dense", "routed"), default="all",
+                   help="which glu groups get GPTQ at all: every one, the dense ones only (no experts, e.g. a shared "
+                        "expert) or the routed ones only; --down and --types still apply inside them")
+    p.add_argument("--routed-types", type=lambda v: [x.strip().lower() for x in v.split(",") if x.strip()], default=[],
+                   help="like --types, but only for routed groups (experts); dense groups are not filtered by it. "
+                        "v100quant passes q4_1: GPTQ helped Q4_1 experts and hurt Q8_0 ones")
+    p = sp.choices["check"]
+    p.add_argument("--layer", type=int, required=True)
+    p.add_argument("--calib-tokens", type=int, required=True)
+    p.add_argument("--experts", type=int, default=0, help="test this many experts spread over usage (0 = all)")
+    p.add_argument("--device", default="cpu")
+    p.add_argument("--out")
+    a = ap.parse_args()
+    {"run": cmd_run, "check": cmd_check}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
