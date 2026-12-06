@@ -16,6 +16,15 @@ act(gate x) * (up x) of those tokens. H += (dk / n) diag(H), dead columns get 1,
 runs in column order with lazy 128-column blocks, choosing each 32-column block's scales on the current (error-fed) row.
 Output: a copy of the arm with those tensors' blocks rewritten in place (same types, sizes, offsets; every other byte
 copied). Experts without calibration tokens, or whose Cholesky fails, keep the arm's blocks.
+Asymmetric calibration (--teacher-dump, --qep-alpha; QEP / GPTAQ): the arm's own inputs X carry the rounding error of
+the layers before, so fitting W X misses what the reference computes. With X_t the same tokens' inputs in a reference
+model's dump, min_Q ||X_t W^T - X Q^T|| has the unconstrained optimum W + W (X_t - X)^T X H^-1; each tensor moves by
+alpha times that (H^-1 the shrunk, damped inverse GPTQ uses) before GPTQ rounds it. Experts take the arm's routing; the
+down input of the reference is act(gate x_t) * (up x_t) with the float weights.
+Routing weights (--route-weight): a routed expert's output enters the layer scaled by its routing weight, so its squared
+error does too: each token counts with w^2 in that expert's Hessian (and cross term). w comes from the dumped logits by
+the GGUF's expert_gating_func (softmax unless it says sigmoid) over the top-k, renormalized unless expert_weights_norm
+is false.
 Limits: the dump gives the router input, which is also the dense FFN input in the models seen so far (a group whose up
 matmul reads another tensor would need a dump of that input); routing is top-k of the logits (no selection bias).
 
@@ -530,30 +539,48 @@ class Dump:
         a = np.memmap(self.path / f"x-{L}.f32", np.float32, "r", shape=(self.n_tok, self.n_embd))
         return torch.from_numpy(np.ascontiguousarray(a if rows is None else a[rows])).to(dev)
 
-    def topk(self, L, k, dev, rows=None):
+    def logits(self, L, dev, rows=None):
         n_exp = os.path.getsize(self.path / f"z-{L}.f32") // (4 * self.n_tok)
         z = np.memmap(self.path / f"z-{L}.f32", np.float32, "r", shape=(self.n_tok, n_exp))
-        z = torch.from_numpy(np.ascontiguousarray(z if rows is None else z[rows])).to(dev)
+        return torch.from_numpy(np.ascontiguousarray(z if rows is None else z[rows])).to(dev), n_exp
+
+    def topk(self, L, k, dev, rows=None):
+        z, n_exp = self.logits(L, dev, rows)
         return torch.topk(z, k, dim=1).indices, n_exp
 
+    def route(self, L, k, dev, gating, norm, rows=None):
+        """(top-k ids (N, k), their routing weights (N, k), n_exp): gating 'softmax' or 'sigmoid' of the logits"""
+        z, n_exp = self.logits(L, dev, rows)
+        p = torch.sigmoid(z) if gating == "sigmoid" else torch.softmax(z, dim=1)
+        w, ids = torch.topk(p, k, dim=1)
+        if norm:
+            w = w / w.sum(1, keepdim=True).clamp(min=1e-20)
+        return ids, w, n_exp
 
-def token_lists(ids, E):
-    """routing ids (N, k) -> per expert sorted token indices"""
+
+def token_lists(ids, E, w=None):
+    """routing ids (N, k) -> per expert sorted token indices; with w (N, k) also (indices, weights) per expert"""
     N, k = ids.shape
     flat = ids.reshape(-1)
     tok = torch.arange(N, device=ids.device).repeat_interleave(k)
     order = torch.argsort(flat, stable=True)
     cnt = torch.bincount(flat, minlength=E).tolist()
     toks = tok[order]
-    out, o = [], 0
+    ws = w.reshape(-1)[order] if w is not None else None
+    out, wout, o = [], [], 0
     for c in cnt:
         out.append(toks[o:o + c])
+        if ws is not None:
+            wout.append(ws[o:o + c])
         o += c
-    return out
+    return (out, wout) if w is not None else out
 
 
-def group_hessians(g, src, X, toks, dev):
-    """(Hx (E, K, K), Hh (E, F, F), n (E,)) for a glu group; toks None = every token for every expert (dense)"""
+def group_hessians(g, src, X, toks, dev, Xt=None, wts=None):
+    """(Hx (E, K, K), Hh (E, F, F), n (E,), Wg, Wu, Cx, Ch) for a glu group; toks None = every token for every expert
+    (dense). With Xt (the reference model's inputs of the same tokens) also the cross terms Cx = (Xt - X)^T X and
+    Ch = (h_t - h)^T h of the asymmetric fit (else None). wts: per expert the routing weights of its tokens; each token
+    then counts with w^2, and n is the effective token count (for the shrinkage)."""
     E = g["experts"] or 1
     F = g["n_ff"]
     Wg = float_rows(src[g["gate"]], g["gate_row0"], F, dev)
@@ -562,16 +589,36 @@ def group_hessians(g, src, X, toks, dev):
     K = X.shape[1]
     Hx = torch.zeros((E, K, K), device=dev)
     Hh = torch.zeros((E, F, F), device=dev)
+    Cx = torch.zeros((E, K, K), device=dev) if Xt is not None else None
+    Ch = torch.zeros((E, F, F), device=dev) if Xt is not None else None
     n = torch.zeros(E, device=dev)
     for e in range(E):
         Xe = X if toks is None else X[toks[e]]
         if Xe.shape[0] == 0:
             continue
         n[e] = Xe.shape[0]
-        Hx[e] = Xe.T @ Xe
         h = act(Xe @ Wg[e].T) * (Xe @ Wu[e].T)
-        Hh[e] = h.T @ h
-    return Hx, Hh, n, Wg, Wu
+        we = wts[e][:, None] if wts is not None else None
+        if we is not None:   # the shrinkage counts effective tokens: (sum w^2)^2 / sum w^4 (Kish)
+            w2 = we.square()
+            n[e] = w2.sum().square() / w2.square().sum().clamp(min=1e-30)
+        Xw, hw = (Xe * we, h * we) if we is not None else (Xe, h)
+        Hx[e] = Xw.T @ Xw
+        Hh[e] = hw.T @ hw
+        if Xt is not None:
+            Xte = Xt if toks is None else Xt[toks[e]]
+            ht = act(Xte @ Wg[e].T) * (Xte @ Wu[e].T)
+            dx, dh = Xte - Xe, ht - h
+            if we is not None:
+                dx, dh = dx * we, dh * we
+            Cx[e] = dx.T @ Xw
+            Ch[e] = dh.T @ hw
+    return Hx, Hh, n, Wg, Wu, Cx, Ch
+
+
+def qep_shift(W, C, U, alpha):
+    """alpha * W C H^-1 with H^-1 = U^T U (the factor hinv_upper returns): the asymmetric-fit move of W (E, R, K)"""
+    return alpha * torch.bmm(torch.bmm(torch.bmm(W, C), U.transpose(1, 2)), U)
 
 
 def group_tensors(g):
@@ -627,11 +674,16 @@ def worker(cfg, device, layers):
     arms = [({t.name: t for t in GGUFReader(a, "r").tensors}, o) for a, o in cfg["arms"]]
     imat = load_imatrix(cfg["imatrix"])
     dump = Dump(cfg["dump"])
+    tdump = Dump(cfg["teacher_dump"]) if cfg.get("teacher_dump") else None
+    if tdump:
+        assert (tdump.n_tok, tdump.n_embd) == (dump.n_tok, dump.n_embd), "teacher dump: other tokens or width"
+    alpha = cfg.get("qep_alpha", 0.0) if tdump else 0.0
     groups = glu_groups(cfg["fold_map"])
     stats = []
     for L in layers:
         t0 = time.time()
         X = dump.x(L, dev)
+        Xt = tdump.x(L, dev) if alpha else None
         th = tc = tq = 0.0
         for g in groups.get(L, []):
             todo = [(name, kind) for name, kind in group_tensors(g)
@@ -640,13 +692,17 @@ def worker(cfg, device, layers):
             if not todo:
                 continue            # every tensor of this group keeps the arm's blocks: no Hessians needed
             E = g["experts"] or 1
-            toks = None
+            toks = wts = None
             t1 = time.time()
-            if g["experts"]:
+            if g["experts"] and cfg.get("route_weight"):
+                ids, w, n_exp = dump.route(L, cfg["topk"], dev, cfg["gating"], cfg["weights_norm"])
+                assert n_exp == E, (g["up"], n_exp, E)
+                toks, wts = token_lists(ids, E, w)
+            elif g["experts"]:
                 ids, n_exp = dump.topk(L, cfg["topk"], dev)
                 assert n_exp == E, (g["up"], n_exp, E)
                 toks = token_lists(ids, E)
-            Hx, Hh, n, _, _ = group_hessians(g, src, X, toks, dev)
+            Hx, Hh, n, _, _, Cx, Ch = group_hessians(g, src, X, toks, dev, Xt, wts)
             t2 = time.time()
             Ux, okx = hinv_upper(Hx, n, cfg["dk"])
             del Hx
@@ -656,6 +712,7 @@ def worker(cfg, device, layers):
             th, tc = th + t2 - t1, tc + t3 - t2
             for name, kind in todo:
                 U, ok = (Ux, okx) if kind == "x" else (Uh, okh)
+                C = Cx if kind == "x" else Ch
                 use = (ok & (n > 0)).cpu().numpy()
                 for arm, out in arms:
                     t = arm[name]
@@ -665,6 +722,9 @@ def worker(cfg, device, layers):
                     t4 = time.time()
                     W = float_rows(src[name], 0, src[name].data.shape[-2], dev)
                     K = W.shape[-1]
+                    if C is not None:
+                        okm = (ok & (n > 0)).to(W.dtype)[:, None, None]
+                        W += okm * torch.nan_to_num(qep_shift(W, C, U, alpha))
                     q, d, m = run_gptq(W, U, imatrix_imp(imat, name, E, K, dev), qt)
                     tq += time.time() - t4
                     blocks = arm_blocks(t, qt)
@@ -675,8 +735,8 @@ def worker(cfg, device, layers):
                         f.write(blocks.tobytes())
                     stats.append({"tensor": name, "type": qt.name, "experts": int(E), "patched": int(use.sum()),
                                   "tokens_min": int(n.min()), "tokens_median": int(n.median())})
-            del Ux, Uh
-        del X
+            del Ux, Uh, Cx, Ch
+        del X, Xt
         if dev.type == "cuda":
             torch.cuda.empty_cache()
         log(f"{device}: layer {L} done ({time.time() - t0:.1f} s: hessians {th:.1f}, cholesky {tc:.1f}, gptq {tq:.1f})")
@@ -702,8 +762,16 @@ def cmd_run(a):
         log(f"copy {arm} -> {tmp}")
         shutil.copyfile(arm, tmp)
         arms.append((arm, tmp))
+    gf = r.fields.get(f"{arch}.expert_gating_func")
+    wn = r.fields.get(f"{arch}.expert_weights_norm")
+    gating = "sigmoid" if gf is not None and int(gf.contents()) == 2 else "softmax"   # llama_expert_gating_func_type
+    weights_norm = bool(wn.contents()) if wn is not None else True
     cfg = {"src": a.src, "fold_map": a.fold_map, "dump": a.dump, "imatrix": a.imatrix, "arms": arms, "topk": topk,
-           "dk": a.dk, "down": a.down, "types": a.types, "groups": a.groups, "routed_types": a.routed_types}
+           "dk": a.dk, "down": a.down, "types": a.types, "groups": a.groups, "routed_types": a.routed_types,
+           "teacher_dump": a.teacher_dump, "qep_alpha": a.qep_alpha, "route_weight": a.route_weight,
+           "gating": gating, "weights_norm": weights_norm}
+    if a.route_weight:
+        log(f"routing weights: {gating} of the logits over the top {topk}" + (", renormalized" if weights_norm else ""))
     layers = sorted(glu_groups(a.fold_map))
     t0 = time.time()
     if a.device == "cpu":
@@ -727,7 +795,8 @@ def cmd_run(a):
     for (arm, tmp), spec in zip(arms, a.arm):
         os.replace(tmp, spec.split("=", 1)[1])
     rep = {"seconds": round(time.time() - t0, 1), "dk": a.dk, "down": a.down, "types": a.types, "groups": a.groups,
-           "routed_types": a.routed_types, "tensors": stats}
+           "routed_types": a.routed_types, "teacher_dump": a.teacher_dump, "qep_alpha": a.qep_alpha if a.teacher_dump else 0.0,
+           "route_weight": a.route_weight, "tensors": stats}
     Path(a.report).write_text(json.dumps(rep, indent=1))
     full = sum(1 for x in stats if x["patched"] == x["experts"])
     log(f"{len(stats)} tensors rewritten ({full} with every expert) in {rep['seconds']} s -> {a.report}")
@@ -763,7 +832,7 @@ def cmd_check(a):
             if a.experts and a.experts < E:
                 ranked = np.argsort([len(x) for x in tc], kind="stable")
                 sel = sorted({int(ranked[i]) for i in np.linspace(0, E - 1, a.experts).round().astype(int)})
-        Hx, Hh, n, Wg, Wu = group_hessians(g, src, Xc, tc, dev)
+        Hx, Hh, n, Wg, Wu, _, _ = group_hessians(g, src, Xc, tc, dev)
         si = torch.tensor(sel, device=dev)
         Ux, okx = hinv_upper(Hx[si], n[si], a.dk)
         Uh, okh = hinv_upper(Hh[si], n[si], a.dk)
@@ -834,6 +903,14 @@ def main():
     p.add_argument("--routed-types", type=lambda v: [x.strip().lower() for x in v.split(",") if x.strip()], default=[],
                    help="like --types, but only for routed groups (experts); dense groups are not filtered by it. "
                         "v100quant passes q4_1: GPTQ helped Q4_1 experts and hurt Q8_0 ones")
+    p.add_argument("--teacher-dump",
+                   help="router dump of a reference model (e.g. the all-high arm) over the same calibration chunks: "
+                        "asymmetric fit toward its outputs (QEP / GPTAQ)")
+    p.add_argument("--route-weight", action="store_true",
+                   help="routed experts: weight each calibration token by its routing weight squared in the Hessian")
+    p.add_argument("--qep-alpha", type=float, default=0.5,
+                   help="share of the asymmetric-fit move applied before GPTQ (with --teacher-dump; 1 = the full "
+                        "least-squares move, 0 = plain GPTQ)")
     p = sp.choices["check"]
     p.add_argument("--layer", type=int, required=True)
     p.add_argument("--calib-tokens", type=int, required=True)

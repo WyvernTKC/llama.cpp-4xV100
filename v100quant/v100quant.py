@@ -46,7 +46,9 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
            rises by more than --guard-gap. Skipped for files without Q4_1 experts. Ornith-1.5 / Qwen4-35B
            all-Q4_1: KLD mean -8.0% / -9.5%, 99.9% flat, about 4 min on 4 V100. Needs a torch with sm_70 kernels in
            --gptq-python ($V100QUANT_TORCH_PYTHON; cu126 wheels, cu128 has none), else the slow CPU path. No size or
-           speed change.
+           speed change. Options: --gptq-qep A (asymmetric fit toward the all-high arm's outputs: the same chunks dumped
+           from it, each tensor moved by A times the least-squares correction for the error its inputs carry, then
+           rounded; QEP / GPTAQ) and --gptq-route-weight (routed experts weight each token by its routing weight^2)
   build    quantize the chosen mix, KLD + speed ABBA against the all-high arm, write report.md
   q8diag   (--stage q8diag only) the all-high arm dequantized to F16 and measured again: splits its KLD into weight
            rounding (what is left) and the q8_1 activation rounding of the quantized matmul kernels (what disappears)
@@ -57,6 +59,9 @@ paired bootstrap over the 10k eval tokens / 512 chat prompts: TV +-13% and mean 
 10 tokens) and the chat term (2-4 flips) could not tell an 8-band mix from all-Q8_0, and 8 of 20 single-band chat gaps
 came out negative. So 99.9% and chat are guards (--guard-gap): reported everywhere, and a GPTQ step that raises one of
 them by more than that share of its gap is rejected. Results measured before the TV line score on mean alone.
+Every measurement also keeps its per-token values (LLAMA_KLD_DUMP of llama perplexity: KLD, TV, same top) and per-prompt
+chat values in <work>/tok/<tag>.npz; paired() compares two measurements over the same tokens and prompts with a 64-token
+block bootstrap (GPTQ accept log, report). A guard counts as broken only when its paired interval is above zero too.
 
 Measuring (arms, probe, grow, control, build): every KLD is a perplexity job plus the chat prompts cut into slices for
 one-slot servers, and the jobs run at once on groups of GPUs that each hold the model (--gpu-groups, auto: as many as
@@ -545,12 +550,14 @@ def first_token_probs(srv, prompts, n_par, n_probs=64):
         return list(pool.map(one, prompts))
 
 
-def chat_kl(ref, probs):
-    """mean first-token KL(ref || probs) over ref's top tokens (tokens missing from probs get its smallest logprob),
-    and how many prompts change their top token"""
-    kls, flips = [], 0
+def chat_kl_each(ref, probs):
+    """per prompt: first-token KL(ref || probs) over ref's top tokens (tokens missing from probs get its smallest
+    logprob; NaN where ref is empty) and whether the top token changed"""
+    kls, flips = [], []
     for pb, pt in zip(ref, probs):
         if not pb:
+            kls.append(float("nan"))
+            flips.append(False)
             continue
         floor = min(pt.values()) if pt else -30.0
         lb = np.array(list(pb.values()))
@@ -558,8 +565,14 @@ def chat_kl(ref, probs):
         p, q = np.exp(lb - lb.max()), np.exp(lt - lt.max())
         p, q = p / p.sum(), q / q.sum()
         kls.append(float(np.sum(p * (np.log(p) - np.log(q)))))
-        flips += (max(pb, key=pb.get) != (max(pt, key=pt.get) if pt else None))
-    return float(np.mean(kls)), flips
+        flips.append(max(pb, key=pb.get) != (max(pt, key=pt.get) if pt else None))
+    return np.array(kls), np.array(flips)
+
+
+def chat_kl(ref, probs):
+    """mean first-token KL over the prompts, and how many prompts change their top token"""
+    kls, flips = chat_kl_each(ref, probs)
+    return float(np.nanmean(kls)), int(flips.sum())
 
 
 def stage_chatbase(args, st, env, flags, affinity):
@@ -792,6 +805,8 @@ def measure_many(args, st, env, items, on_done=None):
     left = [1 + n_slices for _ in items]
     out = [None] * len(items)
     lock = threading.Lock()
+    tokdir = work / "tok"
+    tokdir.mkdir(exist_ok=True)
 
     def finish(i, key, value):
         with lock:
@@ -799,11 +814,19 @@ def measure_many(args, st, env, items, on_done=None):
             left[i] -= 1
             if left[i]:
                 return
-            res = dict(parts[i]["ppl"])
+            res, arrays = parts[i]["ppl"]
+            res = dict(res)
             if n_slices:
-                m, flips = chat_kl(ref, [p for j in range(n_slices) for p in parts[i][j]])
-                log(f"chat {items[i][1]}: first-token KL {m:.5f}, top token changed on {flips}/{len(ref)}")
-                res.update({"chat": m, "chat_flips": flips})
+                kls, flips = chat_kl_each(ref, [p for j in range(n_slices) for p in parts[i][j]])
+                m, nf = float(np.nanmean(kls)), int(flips.sum())
+                log(f"chat {items[i][1]}: first-token KL {m:.5f}, top token changed on {nf}/{len(ref)}")
+                res.update({"chat": m, "chat_flips": nf})
+                if arrays is not None:
+                    arrays.update({"chat_kl": kls, "chat_flip": flips})
+            if arrays is not None:   # per-token / per-prompt values for paired comparisons (paired)
+                f = tokdir / f"{items[i][1]}.npz"
+                np.savez(f, **arrays)
+                res["tok"] = str(f)
             out[i] = res
             if on_done:
                 on_done(i, res)
@@ -815,14 +838,18 @@ def measure_many(args, st, env, items, on_done=None):
             path, menv = model_cli(model)
             lf = work / f"kld-{tag}.log"
             lf.unlink(missing_ok=True)
+            dump = tokdir / f"{tag}.kldtok"
+            dump.unlink(missing_ok=True)
             try:
                 run(ppl_args(path, args.kld_ctx, ["--kl-divergence-base", st["kldbase"]["file"], "--kl-divergence"]),
-                    {**common_env(env), **menv, "CUDA_VISIBLE_DEVICES": devs}, None, lf)
+                    {**common_env(env), **menv, "CUDA_VISIBLE_DEVICES": devs, "LLAMA_KLD_DUMP": str(dump)}, None, lf)
             except RuntimeError:
                 if oom_in(lf):
                     raise GpuOOM(f"KLD {tag}")
                 raise
-            finish(i, "ppl", parse_kld(lf, tag))
+            arrays = read_kldtok(dump)
+            dump.unlink(missing_ok=True)
+            finish(i, "ppl", (parse_kld(lf, tag), arrays))
         return job
 
     def chat_job(i, j):
@@ -838,6 +865,76 @@ def measure_many(args, st, env, items, on_done=None):
         log(f"measuring {len(items)} models: {len(jobs)} jobs on {n_groups} GPU groups")
     gpu_map(args, env, jobs, nbytes)
     return out
+
+
+def read_kldtok(path):
+    """per-token values llama perplexity wrote under LLAMA_KLD_DUMP ({"kld", "tv", "same"}), or None (older build)"""
+    path = Path(path)
+    if not path.exists():
+        return None
+    raw = path.read_bytes()
+    if raw[:8] != b"_kldtok_":
+        return None
+    n = int(np.frombuffer(raw[8:12], np.int32)[0])
+    o = 12
+    kld_ = np.frombuffer(raw[o:o + 4 * n], np.float32).copy()
+    tv = np.frombuffer(raw[o + 4 * n:o + 8 * n], np.float32).copy()
+    same = np.frombuffer(raw[o + 8 * n:o + 9 * n], np.uint8).astype(bool)
+    return {"kld": kld_, "tv": tv, "same": same}
+
+
+def load_tok(k):
+    """the per-token / per-prompt arrays of a measurement (its "tok" file), or None (measured before 12-06)"""
+    p = k.get("tok") if k else None
+    if not p or not Path(p).exists():
+        return None
+    z = np.load(p)
+    return {n: z[n] for n in z.files}
+
+
+TOKEN_STATS = {"mean": ("kld", lambda x: x.mean(-1)), "tv": ("tv", lambda x: x.mean(-1)),
+               "p99": ("kld", lambda x: np.quantile(x, 0.99, axis=-1)), "p999": ("kld", lambda x: np.quantile(x, 0.999, axis=-1)),
+               "max": ("kld", lambda x: x.max(-1))}
+
+
+def paired(a, b, hi, lo, keys, n_boot=2000, block=64, seed=0):
+    """paired comparison of two measurements over the same eval tokens and chat prompts: {term: (a - b, low, high)} as
+    fractions of the term's hi..lo gap with a 95% bootstrap interval (64-token moving blocks for the text terms, prompts
+    for chat), plus "score" over the score terms among keys. None when either lacks per-token values."""
+    ta, tb = load_tok(a), load_tok(b)
+    if ta is None or tb is None or ta["kld"].shape != tb["kld"].shape:
+        return None
+    n = ta["kld"].size
+    rng = np.random.default_rng(seed)
+    starts = rng.integers(0, max(n - block, 0) + 1, size=(n_boot, max(1, n // block)))
+    tix = (starts[:, :, None] + np.arange(min(block, n))[None, None, :]).reshape(n_boot, -1)
+    has_chat = all("chat_kl" in t for t in (ta, tb)) and ta["chat_kl"].shape == tb["chat_kl"].shape and ta["chat_kl"].size
+    pix = rng.integers(0, ta["chat_kl"].size, size=(n_boot, ta["chat_kl"].size)) if has_chat else None
+    out, boots = {}, {}
+    for key in keys:
+        if key not in hi or key not in lo or (key == "chat" and not has_chat) or (key != "chat" and key not in TOKEN_STATS):
+            continue
+        g = max(lo[key] - hi[key], 1e-12)
+        if key == "chat":
+            stat = lambda t, ix: np.nanmean(t["chat_kl"] if ix is None else t["chat_kl"][ix], axis=-1)
+            ix = pix
+        else:
+            col, f = TOKEN_STATS[key]
+            stat = lambda t, ix, col=col, f=f: f(t[col] if ix is None else t[col][ix])
+            ix = tix
+        d = float(stat(ta, None) - stat(tb, None)) / g
+        db = (stat(ta, ix) - stat(tb, ix)) / g
+        boots[key] = db
+        out[key] = (d, float(np.percentile(db, 2.5)), float(np.percentile(db, 97.5)))
+    sk = [k for k in score_keys(a, b, hi, lo) if k in boots]
+    if sk:
+        db = sum(boots[k] for k in sk) / len(sk)
+        out["score"] = (sum(out[k][0] for k in sk) / len(sk), float(np.percentile(db, 2.5)), float(np.percentile(db, 97.5)))
+    return out
+
+
+def paired_str(pc):
+    return ", ".join(f"{k} {d:+.3f} [{lo_:+.3f}, {hi_:+.3f}]" for k, (d, lo_, hi_) in pc.items())
 
 
 def kld(args, st, env, model, tag):
@@ -1719,27 +1816,38 @@ def stage_gptq(args, st, env, flags, affinity):
     dump = gdir / "dump"
     prep = st.d.get("prep") or {}
     src, imat = prep.get("src") or args.src, prep.get("imatrix") or st["imatrix"]["file"]
+    tdump = gdir / "dump-teacher"
     if not out.exists():
         with GpuLock("v100quant-gptq", not args.no_lock):
             router_dump(args, env, cur, st["gen_calib"]["file"], dump, "gptq", chunks=args.gptq_chunks, logits=True)
+            qep = []
+            if args.gptq_qep > 0:   # the reference's inputs of the same tokens: asymmetric fit (QEP / GPTAQ)
+                teacher = args.router_teacher or st["arms"]["arms"]["hi"]["file"]
+                router_dump(args, env, teacher, st["gen_calib"]["file"], tdump, "gptq-teacher", chunks=args.gptq_chunks)
+                qep = ["--teacher-dump", tdump, "--qep-alpha", str(args.gptq_qep)]
             dev = gptq_device(args, env)
             run([args.gptq_python, HERE / "gptq.py", "run", src, fmap_path, dump, imat, "--arm", f"{cur}={out}",
                  "--device", dev, "--dk", str(args.gptq_dk), "--down", "dense", "--routed-types", "q4_1",
-                 "--report", work / "gptq-report.json"],
+                 "--report", work / "gptq-report.json"] + qep + (["--route-weight"] if args.gptq_route_weight else []),
                 {"CUDA_VISIBLE_DEVICES": ",".join(gpu_devices(env))} if dev != "cpu" else None, None, work / "gptq.log")
         shutil.rmtree(dump, ignore_errors=True)   # tens of GB
+        shutil.rmtree(tdump, ignore_errors=True)
     check_types(out)
     with GpuLock("v100quant-gptq-k", not args.no_lock):
         k = kld(args, st, env, out, "gptq")
     arms, low = st["arms"]["arms"], st["arms"]["low"]
     s0, s1 = (gap_score(x, arms["hi"]["kld"], arms[low]["kld"]) for x in (before["kld"], k))
     rises = guard_rises(before["kld"], k, arms["hi"]["kld"], arms[low]["kld"])
-    broken = {g: r for g, r in rises.items() if args.guard_gap > 0 and r > args.guard_gap}
+    pc = paired(k, before["kld"], arms["hi"]["kld"], arms[low]["kld"], SCORE_KEYS + GUARD_KEYS)
+    if pc:
+        log(f"gptq vs before, paired 95% intervals (fractions of the gap): {paired_str(pc)}")
+    # a guard is broken by a rise above --guard-gap that is not noise (its paired interval above 0, when measured)
+    broken = {g: r for g, r in rises.items() if args.guard_gap > 0 and r > args.guard_gap and (not pc or g not in pc or pc[g][1] > 0)}
     kept = s1 < s0 and not broken
     rep = json.loads((work / "gptq-report.json").read_text())
     res = {"file": str(out) if kept else cur, "gptq_file": str(out), "kept": kept, "kld": k,
            "kld_before": before["kld"], "score": s1, "score_before": s0, "score_keys": score_keys(before["kld"], k),
-           "guard_rises": rises, "guards_broken": sorted(broken), "routed_groups": len(routed),
+           "guard_rises": rises, "guards_broken": sorted(broken), "paired": pc, "routed_groups": len(routed),
            "dense_groups": len(dense), "tensors": len(rep["tensors"]), "seconds": rep["seconds"]}
     st.set("gptq", res)
     why = "KEPT" if kept else ("rejected (guard " + ", ".join(f"{g} +{r:.2f} of its gap" for g, r in broken.items()) + ")"
@@ -1800,6 +1908,10 @@ def report(args, st):
     L.append(f"| **final** | {b['size'] / 1e9:.2f} | {b['kld']['mean']:.5f} | {num(b['kld'], 'tv', 5)} | {b['kld']['p999']:.4f} | "
              f"{b['kld']['same_top']:.2f} |"
              f"{chat_cols(b['kld'])} {b['tg']:.1f} (hi {b['tg_hi']:.1f}, {100 * (b['tg'] / b['tg_hi'] - 1):+.1f}%) | {b['pp']:.0f} |")
+    pc = paired(b["kld"], arms["hi"]["kld"], arms["hi"]["kld"], arms[low]["kld"], SCORE_KEYS + GUARD_KEYS + ("p99",))
+    if pc:
+        L += ["", "Final vs the all-high arm, paired over the same tokens / prompts (fractions of the all-high..all-low gap, "
+                  "95% bootstrap interval): " + paired_str(pc) + "."]
     p = al["predicted"]
     L += ["", f"Predicted for the final mix: KLD {kld_str(p)}, tg {p['tg']:.1f}, "
               f"size {p['size'] / 1e9:.2f} GB. Speed target {'met' if b['tg'] >= (1 - args.max_slowdown / 100) * b['tg_hi'] else 'MISSED'} "
@@ -1831,7 +1943,7 @@ def report(args, st):
               f"{gq['dense_groups']} dense groups), {gq['seconds']:.0f} s: "
               f"**{'kept' if gq['kept'] else 'rejected'}** (score {gq['score_before']:.4f} -> {gq['score']:.4f}"
               + (f"; guard {', '.join(gq['guards_broken'])} broken" if gq.get("guards_broken") else "") + "), "
-              f"file `{gq['gptq_file']}`.", "",
+              f"file `{gq['gptq_file']}`." + (f" Paired, after - before: {paired_str(gq['paired'])}." if gq.get("paired") else ""), "",
               "| | KLD mean | TV | KLD 99.9% | same top % |" + (" chat KL | flips |" if has_chat else ""),
               "|---|---|---|---|---|" + ("---|---|" if has_chat else "")]
         for name, k in (("before", gq["kld_before"]), ("after", gq["kld"])):
@@ -1922,6 +2034,12 @@ def main():
     r.add_argument("--gptq-chunks", type=int, default=40,
                    help="2048-token calib chunks the GPTQ Hessians come from (x 2048 x 4 B x layers on disk, deleted after)")
     r.add_argument("--gptq-dk", type=float, default=1024.0, help="GPTQ diagonal shrinkage in pseudo-tokens")
+    r.add_argument("--gptq-route-weight", action="store_true",
+                   help="GPTQ: routed experts weight each calibration token by its routing weight squared")
+    r.add_argument("--gptq-qep", type=float, default=0.0,
+                   help="GPTQ: asymmetric fit toward the all-high arm (or --router-teacher), dumped over the same "
+                        "calibration chunks: each tensor moves by this share of the least-squares correction for the "
+                        "error its inputs already carry, then GPTQ rounds it (QEP / GPTAQ); 0 = plain GPTQ")
     r.add_argument("--grow-min-gain", type=float, default=0.0,
                    help="progressive: stop when the best candidate closes less than this fraction of the hi..low KLD gap")
     r.add_argument("--target-kld", type=float,

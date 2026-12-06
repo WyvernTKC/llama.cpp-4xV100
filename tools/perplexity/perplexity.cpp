@@ -190,7 +190,8 @@ struct kl_divergence_result {
     size_t count            = 0.0;
 };
 
-static std::pair<double, float> log_softmax(int n_vocab, const float * logits, const uint16_t * base_log_prob, int tok, kl_divergence_result & kld) {
+static std::pair<double, float> log_softmax(int n_vocab, const float * logits, const uint16_t * base_log_prob, int tok, kl_divergence_result & kld,
+        float & tv_out, uint8_t & same_out) {
     float max_logit = logits[0];
     int imax = 0;
     for (int i = 1; i < n_vocab; ++i) {
@@ -246,6 +247,8 @@ static std::pair<double, float> log_softmax(int n_vocab, const float * logits, c
     if (imax == imax_base) {
         ++kld.n_same_top;
     }
+    tv_out   = (float)tv;
+    same_out = imax == imax_base;
 
     const float p_base = expf(-nll_base);
     const float p = expf(-nll);
@@ -261,11 +264,12 @@ static std::pair<double, float> log_softmax(int n_vocab, const float * logits, c
 
 static void process_logits(int n_vocab, const float * logits, const int * tokens, int n_token,
         std::vector<std::thread> & workers, const std::vector<uint16_t> & base_log_probs, kl_divergence_result & kld,
-        float * kld_values, float * p_diff_values) {
+        float * kld_values, float * p_diff_values, float * tv_values, uint8_t * same_values) {
     std::mutex mutex;
     const int nv = 2*((n_vocab + 1)/2) + 4;
     int counter = 0;
-    auto compute = [&mutex, &counter, &base_log_probs, &kld, n_vocab, logits, tokens, n_token, nv, kld_values, p_diff_values] () {
+    auto compute = [&mutex, &counter, &base_log_probs, &kld, n_vocab, logits, tokens, n_token, nv, kld_values, p_diff_values,
+                    tv_values, same_values] () {
         kl_divergence_result local_kld;
         while (true) {
             std::unique_lock<std::mutex> lock(mutex);
@@ -289,7 +293,8 @@ static void process_logits(int n_vocab, const float * logits, const int * tokens
                 break;
             }
             lock.unlock();
-            std::pair<double, float> v = log_softmax(n_vocab, logits + size_t(i)*n_vocab, base_log_probs.data() + size_t(i)*nv, tokens[i+1], local_kld);
+            std::pair<double, float> v = log_softmax(n_vocab, logits + size_t(i)*n_vocab, base_log_probs.data() + size_t(i)*nv, tokens[i+1], local_kld,
+                                                     tv_values[i], same_values[i]);
             kld_values[i]    = (float)v.first;
             p_diff_values[i] = v.second;
         }
@@ -1752,6 +1757,8 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
     std::vector<uint16_t> log_probs_uint16(size_t(n_ctx - 1 - n_ctx/2) * nv);
     std::vector<float>    kld_values(size_t(n_ctx - 1 - n_ctx/2)*n_chunk);
     std::vector<float> p_diff_values(size_t(n_ctx - 1 - n_ctx/2)*n_chunk);
+    std::vector<float>     tv_values(size_t(n_ctx - 1 - n_ctx/2)*n_chunk);
+    std::vector<uint8_t> same_values(size_t(n_ctx - 1 - n_ctx/2)*n_chunk);
     std::vector<float> logits;
     if (num_batches > 1) {
         logits.reserve(size_t(n_ctx) * n_vocab);
@@ -1782,6 +1789,8 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
     kl_divergence_result kld;
     auto    kld_ptr =    kld_values.data();
     auto p_diff_ptr = p_diff_values.data();
+    auto     tv_ptr =     tv_values.data();
+    auto   same_ptr =   same_values.data();
 
     const int first = n_ctx/2;
 
@@ -1861,9 +1870,11 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
             const float * all_logits = num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
 
             process_logits(n_vocab, all_logits, tokens.data() + start + seq*n_ctx + first, n_ctx - 1 - first,
-                    workers, log_probs_uint16, kld, kld_ptr, p_diff_ptr);
+                    workers, log_probs_uint16, kld, kld_ptr, p_diff_ptr, tv_ptr, same_ptr);
             p_diff_ptr += n_ctx - 1 - first;
             kld_ptr    += n_ctx - 1 - first;
+            tv_ptr     += n_ctx - 1 - first;
+            same_ptr   += n_ctx - 1 - first;
 
             LOG("%4d", i + seq + 1);
 
@@ -1897,6 +1908,21 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
     }
 
     LOG("\n");
+
+    // LLAMA_KLD_DUMP=<file>: the per-token values in eval order, for paired comparisons of two runs over the same base:
+    // "_kldtok_", int32 n, float32 kld[n], float32 tv[n], uint8 same_top[n]
+    if (const char * dump = getenv("LLAMA_KLD_DUMP")) {
+        const int32_t n = (int32_t) kld.count;
+        std::ofstream out(dump, std::ios::binary);
+        out.write("_kldtok_", 8);
+        out.write((const char *) &n, sizeof(n));
+        out.write((const char *) kld_values.data(), size_t(n)*sizeof(float));
+        out.write((const char *) tv_values.data(), size_t(n)*sizeof(float));
+        out.write((const char *) same_values.data(), size_t(n));
+        if (out.fail()) {
+            LOG_ERR("%s: failed writing %s\n", __func__, dump);
+        }
+    }
 
     if (kld.count < 100) return; // we do not wish to do statistics on so few values
 
