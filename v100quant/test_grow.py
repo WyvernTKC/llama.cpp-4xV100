@@ -137,6 +137,23 @@ def main():
         same = single[0] == wide[0] and [h["name"] for h in single[1]] == [h["name"] for h in wide[1]]
         print(f"width 4 ({kind}): same picks {same}, {len(rounds)} measuring rounds for {sum(rounds)} probes, max batch {max(rounds)}")
         ok &= same and max(rounds) <= 4
+    # --grow-max-bands: at most N accepted, ranked by gain per band. Model where a gate/up band closes more of the gap
+    # than a down band but costs twice the bytes: per GB picks down first, per band picks gate/up first
+    def w2(u):
+        return (1.0 + 4.0 * math.exp(-UNITS[u]["layer"] / 6)) * (1.5 if u.endswith("gateup") else 1.0)
+    tot2 = sum(w2(u) for u in UNITS)
+    kf2 = lambda high: {"mean": 0.1 * sum(w2(u) for u in UNITS if u not in high) / tot2, "p999": 1.0}
+    ev2 = lambda a, c: kf2(set(a) | set(c["units"]))
+    lo2 = {"mean": 0.1, "p999": 1.0}
+    hi2 = {"mean": 0.0, "p999": 1.0}
+    _, per_gb = vq.grow_pick(UNITS, LOW, cands(4), base, hi2, lo2, 1e12, ev2, 0.0, False, None, None, 3)
+    _, per_bd = vq.grow_pick(UNITS, LOW, cands(4), base, hi2, lo2, 1e12, ev2, 0.0, False, None, None, 3, per_band=True)
+    _, free = vq.grow_pick(UNITS, LOW, cands(4), base, hi2, lo2, 1e12, ev2, 0.0, False)
+    print("max bands 3: per GB", [h["name"] for h in per_gb], "per band", [h["name"] for h in per_bd])
+    ok &= len(per_gb) == 3 and len(per_bd) == 3 and len(free) > 3
+    ok &= per_gb[0]["name"] == "down-L0-3" and per_bd[0]["name"] == "gateup-L0-3"
+    ok &= [h["name"] for h in per_gb] == [h["name"] for h in free[:3]]
+    ok &= per_bd[-1]["kld"]["mean"] < per_gb[-1]["kld"]["mean"]   # 3 slots: per band closes more of the gap
     print("ALL OK" if ok else "FAILED")
     sys.exit(0 if ok else 1)
 

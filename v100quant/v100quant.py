@@ -1588,7 +1588,7 @@ def guard_rises(before, after, hi, lo):
 
 
 def grow_pick(units, low, cands, start, hik, lok, max_size, evaluate, min_gain=0.0, exact=False, log_fn=None, target=None,
-              width=1, evaluate_many=None):
+              max_steps=None, per_band=False, width=1, evaluate_many=None):
     """Lazy-greedy growth of the high set. Pure logic (no files), so it can be tested with a fake `evaluate`.
 
     cands: [{"name", "units"}]; start: bytes of the all-low file; evaluate(accepted_units, cand) -> KLD dict of
@@ -1596,7 +1596,8 @@ def grow_pick(units, low, cands, start, hik, lok, max_size, evaluate, min_gain=0
     all-low loss), so the gain a candidate showed in an earlier round is an upper bound; only the top entry is re-measured
     and it is taken once it is still on top. exact=True re-measures every remaining candidate each round instead.
     A candidate that no longer fits --max-size is split into single units that are tried the same way.
-    target: stop once the accepted mix measures a KLD mean <= target.
+    target: stop once the accepted mix measures a KLD mean <= target. max_steps: accept at most this many candidates.
+    per_band: rank by gain per candidate instead of per byte (with a band cap, a gate/up band costs one slot like a down band).
     width (int, or a function of the mix size in bytes) + evaluate_many(accepted, [cand, ...]) -> [KLD dict, ...]: measure
     that many stale candidates at once, the top entry and the ones below it down to the first that is fresh or does not
     fit. The extra measurements only replace bounds by current values, so the pick is the width=1 pick while gains shrink.
@@ -1608,7 +1609,7 @@ def grow_pick(units, low, cands, start, hik, lok, max_size, evaluate, min_gain=0
     heapq.heapify(heap)
     accepted, history = set(), []
     cur, size = lok, start
-    while heap and not (target is not None and cur["mean"] <= target):
+    while heap and not (target is not None and cur["mean"] <= target) and not (max_steps is not None and len(history) >= max_steps):
         neg, name, stamp, c = heapq.heappop(heap)
         extra = nbytes(c["units"])
         if size + extra > max_size:
@@ -1629,7 +1630,7 @@ def grow_pick(units, low, cands, start, hik, lok, max_size, evaluate, min_gain=0
                 gain = gap_score(cur, hik, lok) - gap_score(k, hik, lok)
                 if log_fn:
                     log_fn(f"  {n2}: gain {gain:+.4f} of the gap ({gain / ex2 * 1e9:+.5f} per GB), KLD mean {k['mean']:.5f}")
-                heapq.heappush(heap, (-gain / ex2, n2, len(history), {**c2, "kld": k, "gain": gain}))
+                heapq.heappush(heap, (-gain if per_band else -gain / ex2, n2, len(history), {**c2, "kld": k, "gain": gain}))
             continue
         if c["gain"] <= min_gain:   # best measured candidate does not help any more
             break
@@ -1681,7 +1682,8 @@ def stage_grow(args, st, env, flags, affinity):
     cands = [{"name": b["name"], "units": b["units"]} for b in bands(st, args.band)]
     try:
         accepted, history = grow_pick(units, low, cands, base, hik, lok, max_size, lambda a, c: evaluate_many(a, [c])[0],
-                                      args.grow_min_gain, args.grow_exact, log, args.target_kld,
+                                      args.grow_min_gain, args.grow_exact, log, args.target_kld, args.grow_max_bands,
+                                      per_band=args.grow_max_bands is not None,
                                       width=lambda size: len(gpu_groups(args, env, size)), evaluate_many=evaluate_many)
     finally:
         stack.close()
@@ -2088,6 +2090,9 @@ def main():
                    help="progressive: stop when the best candidate closes less than this fraction of the hi..low KLD gap")
     r.add_argument("--target-kld", type=float,
                    help="progressive: stop raising units once the measured KLD mean is at or below this")
+    r.add_argument("--grow-max-bands", type=int,
+                   help="progressive: raise at most this many bands to high (stops before --target-kld if it comes first); "
+                        "candidates are then ranked by gain per band instead of per GB")
     r.add_argument("--grow-exact", action="store_true",
                    help="progressive: re-measure every remaining candidate each round (default: lazy, only the top one)")
     r.add_argument("--control-n", type=int, default=1,
