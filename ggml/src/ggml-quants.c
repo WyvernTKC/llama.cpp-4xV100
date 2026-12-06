@@ -2531,10 +2531,84 @@ size_t quantize_q5_1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     return nrow * row_size;
 }
 
+// weighted error of one q8_0 block with scale d (codes re-rounded with d, clamped to +-127)
+static float q8_0_block_err(const float * GGML_RESTRICT x, const float * GGML_RESTRICT w, float d) {
+    const float id = d != 0.0f ? 1.0f/d : 0.0f;
+    float e = 0.0f;
+    for (int j = 0; j < QK8_0; ++j) {
+        const int q = MAX(-127, MIN(127, nearest_int(x[j]*id)));
+        const float diff = x[j] - d*q;
+        e += w[j]*diff*diff;
+    }
+    return e;
+}
+
+// q8_0 with imatrix weights (GGML_QUANT_EXACT): the max-abs scale leaves each block's rounding pattern to chance. A
+// weight error dw_j costs about dw_j^2 E[a_j^2] at the output, so with w_j the imatrix (times sqrt(sigma2 + x_j^2)
+// unless GGML_QUANT_EXACT=2) a block's cost is sum_j w_j (x_j - d q_j)^2. Each candidate rounding
+// q = round(x (127 + s/4) / amax), s = -40..4, gets its least-squares scale d = sum w x q / sum w q^2 (fp16-rounded,
+// the codes re-rounded with it); the cheapest of these and the max-abs scale is kept. The blocks stay plain q8_0, so
+// every kernel and the file size are unchanged. Offline on Qwen4-35B-A3B tensors: weighted error -25..-41%.
+static void quantize_row_q8_0_impl(const float * GGML_RESTRICT x, block_q8_0 * GGML_RESTRICT y, int64_t n_per_row,
+                                   const float * GGML_RESTRICT quant_weights) {
+    static_assert(QK8_0 == 32, "QK8_0 must be 32");
+    float weight[QK8_0];
+
+    float sum_x2 = 0;
+    for (int64_t j = 0; j < n_per_row; ++j) sum_x2 += x[j]*x[j];
+    const float sigma2 = sum_x2/n_per_row;
+
+    const int64_t nb = n_per_row/QK8_0;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float * xb = x + QK8_0*ib;
+        const float * qw = quant_weights + QK8_0*ib;
+        float amax = 0.0f;
+        for (int j = 0; j < QK8_0; ++j) {
+            weight[j] = qw[j] * (ggml_quant_exact() == 2 ? 1.0f : sqrtf(sigma2 + xb[j]*xb[j]));
+            amax = MAX(amax, fabsf(xb[j]));
+        }
+        float best_d = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(amax/127.0f));
+        if (amax > 0.0f) {
+            float best_e = q8_0_block_err(xb, weight, best_d);
+            for (int is = -40; is <= 4; ++is) {
+                const float iscale = (127.0f + 0.25f*is)/amax;
+                float sumlx = 0.0f, suml2 = 0.0f;
+                for (int j = 0; j < QK8_0; ++j) {
+                    const int q = MAX(-127, MIN(127, nearest_int(iscale*xb[j])));
+                    sumlx += weight[j]*xb[j]*q;
+                    suml2 += weight[j]*q*q;
+                }
+                if (suml2 <= 0.0f || sumlx <= 0.0f) {
+                    continue;
+                }
+                const float d = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(sumlx/suml2));
+                const float e = q8_0_block_err(xb, weight, d);
+                if (e < best_e) {
+                    best_e = e;
+                    best_d = d;
+                }
+            }
+        }
+        y[ib].d = GGML_FP32_TO_FP16(best_d);
+        const float id = best_d != 0.0f ? 1.0f/best_d : 0.0f;
+        for (int j = 0; j < QK8_0; ++j) {
+            y[ib].qs[j] = (int8_t) MAX(-127, MIN(127, nearest_int(xb[j]*id)));
+        }
+    }
+}
+
 size_t quantize_q8_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
-    (void)quant_weights; // not used
     const size_t row_size = ggml_row_size(GGML_TYPE_Q8_0, n_per_row);
-    quantize_row_q8_0_ref(src, dst, (int64_t)nrow*n_per_row);
+    if (!quant_weights || !ggml_quant_exact()) {
+        quantize_row_q8_0_ref(src, dst, (int64_t)nrow*n_per_row);
+        return nrow * row_size;
+    }
+    char * qrow = (char *)dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        quantize_row_q8_0_impl(src, (block_q8_0 *) qrow, n_per_row, quant_weights);
+        src += n_per_row;
+        qrow += row_size;
+    }
     return nrow * row_size;
 }
 

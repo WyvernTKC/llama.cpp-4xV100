@@ -53,12 +53,17 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
   q8diag   (--stage q8diag only) the all-high arm dequantized to F16 and measured again: splits its KLD into weight
            rounding (what is left) and the q8_1 activation rounding of the quantized matmul kernels (what disappears)
 
-Score (--score, default mean,tv): each term as the fraction of the all-high..all-low gap still open, averaged. TV is the
+Score (--score, default tv): each term as the fraction of the all-high..all-low gap still open, averaged. TV is the
 mean total variation 0.5 * sum |p - q| per token (llama perplexity prints it beside the KLD). Measured on Qwen4-35B with a
 paired bootstrap over the 10k eval tokens / 512 chat prompts: TV +-13% and mean +-25% on a whole mix, while 99.9% (about
 10 tokens) and the chat term (2-4 flips) could not tell an 8-band mix from all-Q8_0, and 8 of 20 single-band chat gaps
-came out negative. So 99.9% and chat are guards (--guard-gap): reported everywhere, and a GPTQ step that raises one of
-them by more than that share of its gap is rejected. Results measured before the TV line score on mean alone.
+came out negative. Over the 20 single-band probes TV has the best effect / interval ratio (median 1.25; mean 0.87,
+mean+tv 1.09), and the mean, like 99.9%, follows a few knife-edge tokens: four F16 classes that cannot hurt (token
+table + LM head, per-layer table, shared experts, full attention) each raised the mean by +0.07..0.10 of its gap and
+99.9% by +0.3..0.4, all carried by the same 10-30 tokens the all-high arm happens to get right (one at KLD 0.31 lands at
+7.5+ in all four), while TV moved +0.004 on average. So the score is TV; the mean stays the headline number of every
+log and report. 99.9% and chat are guards (--guard-gap): reported everywhere, and a GPTQ step that raises one of them by
+more than that share of its gap is rejected. Results measured before the TV line score on mean alone.
 Every measurement also keeps its per-token values (LLAMA_KLD_DUMP of llama perplexity: KLD, TV, same top) and per-prompt
 chat values in <work>/tok/<tag>.npz; paired() compares two measurements over the same tokens and prompts with a 64-token
 block bootstrap (GPTQ accept log, report). A guard counts as broken only when its paired interval is above zero too.
@@ -204,19 +209,51 @@ def lint(reader, devices=4):
 # helpers
 
 
+class FileLock:
+    """an exclusive lock file (os.O_EXCL) shared by processes; one older than `stale` seconds is a dead holder's"""
+    def __init__(self, path, stale=120.0):
+        self.path, self.stale = Path(path), stale
+
+    def __enter__(self):
+        while True:
+            try:
+                self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.path.stat().st_mtime > self.stale:
+                        self.path.unlink()
+                        continue
+                except OSError:
+                    pass
+                time.sleep(0.05)
+
+    def __exit__(self, *exc):
+        os.close(self.fd)
+        self.path.unlink(missing_ok=True)
+
+
 class State:
+    """<work>/state.json. Several stage processes may share a work dir: set() re-reads the file under a lock and
+    writes back only the keys this process set, so one process never drops another's results."""
     def __init__(self, work):
         self.path = Path(work) / "state.json"
         self.d = json.loads(self.path.read_text()) if self.path.exists() else {}
+        self.mine = set()
         self.lock = threading.RLock()   # measurement and prep threads save results too
 
     def done(self, stage):
         return stage in self.d
 
     def set(self, stage, value):
-        with self.lock:
+        with self.lock, FileLock(self.path.with_name(self.path.name + ".lock")):
+            self.mine.add(stage)
             self.d[stage] = value
-            tmp = self.path.with_name(self.path.name + ".tmp")
+            disk = json.loads(self.path.read_text()) if self.path.exists() else {}
+            for k, v in disk.items():
+                if k not in self.mine:
+                    self.d[k] = v       # another process's newer result
+            tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
             tmp.write_text(json.dumps(self.d, indent=1))
             tmp.replace(self.path)
 
@@ -1433,8 +1470,13 @@ def stage_probe(args, st, env, flags, affinity):
     st.set("probe", res)
 
 
-SCORE_KEYS = ("mean", "tv")       # --score
+SCORE_KEYS = ("tv",)              # --score
 GUARD_KEYS = ("p999", "chat")     # reported; a GPTQ step may not raise them by more than --guard-gap of their gap
+
+
+def shown_keys():
+    """the terms a paired comparison reports: mean, TV, p99, the score terms and the guards"""
+    return tuple(dict.fromkeys(("mean", "tv", "p99") + tuple(SCORE_KEYS) + GUARD_KEYS))
 
 
 def score_keys(*ks):
@@ -1838,7 +1880,7 @@ def stage_gptq(args, st, env, flags, affinity):
     arms, low = st["arms"]["arms"], st["arms"]["low"]
     s0, s1 = (gap_score(x, arms["hi"]["kld"], arms[low]["kld"]) for x in (before["kld"], k))
     rises = guard_rises(before["kld"], k, arms["hi"]["kld"], arms[low]["kld"])
-    pc = paired(k, before["kld"], arms["hi"]["kld"], arms[low]["kld"], SCORE_KEYS + GUARD_KEYS)
+    pc = paired(k, before["kld"], arms["hi"]["kld"], arms[low]["kld"], shown_keys())
     if pc:
         log(f"gptq vs before, paired 95% intervals (fractions of the gap): {paired_str(pc)}")
     # a guard is broken by a rise above --guard-gap that is not noise (its paired interval above 0, when measured)
@@ -1908,7 +1950,7 @@ def report(args, st):
     L.append(f"| **final** | {b['size'] / 1e9:.2f} | {b['kld']['mean']:.5f} | {num(b['kld'], 'tv', 5)} | {b['kld']['p999']:.4f} | "
              f"{b['kld']['same_top']:.2f} |"
              f"{chat_cols(b['kld'])} {b['tg']:.1f} (hi {b['tg_hi']:.1f}, {100 * (b['tg'] / b['tg_hi'] - 1):+.1f}%) | {b['pp']:.0f} |")
-    pc = paired(b["kld"], arms["hi"]["kld"], arms["hi"]["kld"], arms[low]["kld"], SCORE_KEYS + GUARD_KEYS + ("p99",))
+    pc = paired(b["kld"], arms["hi"]["kld"], arms["hi"]["kld"], arms[low]["kld"], shown_keys())
     if pc:
         L += ["", "Final vs the all-high arm, paired over the same tokens / prompts (fractions of the all-high..all-low gap, "
                   "95% bootstrap interval): " + paired_str(pc) + "."]
@@ -1998,8 +2040,10 @@ def main():
                    help="progressive: grow the Q8_0 set from the all-low arm, re-measuring candidates against the current mix "
                         "(stage grow). additive: probe bands lowered from all-high once, add the values up (stages probe + alloc)")
     r.add_argument("--exact-scales", action="store_true",
-                   help="quantize the q4_1 tensors with GGML_QUANT_EXACT=2: exact block scale search / refinement on the "
-                        "imatrix-only weights (test-ornith all-q4_1 arm: KLD mean 0.02131 -> 0.02066, same speed and size)")
+                   help="quantize with GGML_QUANT_EXACT=2: imatrix-only weights; q4_1 blocks get the exact scale search / "
+                        "refinement (test-ornith all-q4_1 arm: KLD mean 0.02131 -> 0.02066), q8_0 blocks a least-squares "
+                        "scale search (Qwen4 all-q8_0 arm: TV -0.04 of the gap, borderline; ~3x quantize time); same "
+                        "file size and speed")
     r.add_argument("--fold", action="store_true",
                    help="prep: fold AWQ-style column scales into norm weights / GLU up rows before quantizing (exact rewrite, "
                         "found from the compute graph; needs a float source, writes <work>/prep.gguf)")
@@ -2055,9 +2099,9 @@ def main():
     r.add_argument("--eval-tokens", type=int, default=32_000,
                    help="tokens of eval chats: 32k = 15 chunks of 2048 (10 before 12-06, when the same setting wrote ~21k)")
     r.add_argument("--kld-ctx", type=int, default=2048)
-    r.add_argument("--score", type=lambda v: tuple(x for x in v.split(",") if x), default=("mean", "tv"),
+    r.add_argument("--score", type=lambda v: tuple(x for x in v.split(",") if x), default=("tv",),
                    help="KLD terms of the allocation / growth / GPTQ score, each as a fraction of its hi..low gap, averaged "
-                        "(mean, tv, p99, p999, max, chat); default mean,tv")
+                        "(mean, tv, p99, p999, max, chat); default tv (the mean follows a few knife-edge tokens)")
     r.add_argument("--guard-gap", type=float, default=0.5,
                    help="GPTQ is rejected when it raises p99.9 or chat by more than this share of their hi..low gap, even "
                         "if the score improves (Qwen4 noise: whole-mix 95%% intervals reach about 0.3); 0 = off")

@@ -104,12 +104,16 @@ def main():
     ok &= len(hist) == 3 and hist[-1]["kld"]["mean"] <= tgt and all(h["kld"]["mean"] > tgt for h in hist[:-1])
     acc, hist = vq.grow_pick(UNITS, LOW, cands(4), base, hik, lok, 1e12, ev, 0.0, False, None, lok["mean"])
     ok &= len(acc) == 0
-    # score = mean + TV when all three measurements carry TV, mean alone otherwise; p99.9 and chat are guards, not scored
+    # default score = TV when all three measurements carry it, mean alone otherwise; --score mean,tv averages both;
+    # p99.9 and chat are guards, not scored
     hi0, lo0, k0 = {"mean": 0.0, "p999": 0.0}, {"mean": 1.0, "p999": 1.0}, {"mean": 0.5, "p999": 0.9}
     g1 = vq.gap_score(dict(k0, tv=0.7, chat=0.8), dict(hi0, tv=0.0, chat=0.0), dict(lo0, tv=1.0, chat=1.0))
     g2 = vq.gap_score(dict(k0, tv=0.7, chat=0.8), hi0, dict(lo0, tv=1.0, chat=1.0))
-    print("gap with tv", g1, "(expect 0.6), without", g2, "(expect 0.5)")
-    ok &= abs(g1 - 0.6) < 1e-12 and abs(g2 - 0.5) < 1e-12
+    keep, vq.SCORE_KEYS = vq.SCORE_KEYS, ("mean", "tv")
+    g3 = vq.gap_score(dict(k0, tv=0.7, chat=0.8), dict(hi0, tv=0.0, chat=0.0), dict(lo0, tv=1.0, chat=1.0))
+    vq.SCORE_KEYS = keep
+    print("gap with tv", g1, "(expect 0.7), without", g2, "(expect 0.5), mean,tv", g3, "(expect 0.6)")
+    ok &= abs(g1 - 0.7) < 1e-12 and abs(g2 - 0.5) < 1e-12 and abs(g3 - 0.6) < 1e-12
     r = vq.guard_rises(dict(k0, chat=0.2), dict(k0, p999=1.5, chat=0.5), dict(hi0, chat=0.0), dict(lo0, chat=1.0))
     print("guard rises", r, "(expect p999 0.6, chat 0.3)")
     ok &= abs(r["p999"] - 0.6) < 1e-12 and abs(r["chat"] - 0.3) < 1e-12
