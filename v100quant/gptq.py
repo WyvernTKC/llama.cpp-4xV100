@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""GPTQ for the plain GGUF block types v100quant uses (Q4_1, Q8_0), on the GPU (torch), with each Hessian shrunk toward
-its own diagonal so that a rarely used expert falls back toward imatrix rounding (lever Q2 in
+"""GPTQ for the plain GGUF block types v100quant uses (Q4_1, Q5_0, Q8_0), on the GPU (torch), with each Hessian shrunk
+toward its own diagonal so that a rarely used expert falls back toward imatrix rounding (lever Q2 in
 v100quant-research-2026-12-05.md, section 3g: offline, H + (1024 / n) diag(H) beat imatrix rounding on every tensor kind).
 
 Inputs
-  - the float source and an arm llama-quantize made from it (the arm's types are kept: only Q4_1 / Q8_0 tensors change)
+  - the float source and an arm llama-quantize made from it (the arm's types are kept: only Q4_1 / Q5_0 / Q8_0 tensors
+    change)
   - the fold map (llama-fold-map): its glu groups name gate, up, down, the expert count and the activation, so the
     structure comes from the compute graph, not from tensor names
   - a calibration dump (llama-router-dump --rd-logits): x-L = the FFN input of layer L, z-L = its router logits; a token
     goes to the top-k experts of its logits (expert_used_count). Dense glu groups of the layer see every token.
-  - the imatrix llama-quantize used: GPTQ picks every Q4_1 block scale with ggml's own rule (make_qkx3_quants weighted by
-    imatrix * sqrt(sigma2 + x^2)), so with no error feedback it gives llama-quantize's blocks (`check` measures this)
+  - the imatrix llama-quantize used: GPTQ picks every Q4_1 / Q5_0 block scale with ggml's own rule (make_qkx3_quants /
+    make_qx_quants(32, 16), both weighted by imatrix * sqrt(sigma2 + x^2)), so with no error feedback it gives
+    llama-quantize's blocks (`check` measures this)
 Per glu group and expert: gate/up use H = X_e^T X_e over the expert's calibration tokens, down uses the float
 act(gate x) * (up x) of those tokens. H += (dk / n) diag(H), dead columns get 1, damping 1% of the mean diagonal; GPTQ
 runs in column order with lazy 128-column blocks, choosing each 32-column block's scales on the current (error-fed) row.
@@ -59,9 +61,14 @@ LAZY = 128
 DAMP = 0.01
 CHOL_CHUNK = 16
 BLOCK = {QT.Q4_1: np.dtype([("d", "<f2"), ("m", "<f2"), ("qs", "u1", 16)]),
+         QT.Q5_0: np.dtype([("d", "<f2"), ("qh", "<u4"), ("qs", "u1", 16)]),
          QT.Q8_0: np.dtype([("d", "<f2"), ("qs", "i1", 32)])}
+KIND = {QT.Q8_0: 0, QT.Q4_1: 1, QT.Q5_0: 2}     # the numba kernels' type switch
 # make_qkx3_quants(32, 15, ..., rmin -0.9, rdelta 0.05, nstep 36): the trial inverse-scale numerators in float32 as ggml
 NUMER = [float(np.float32(np.float32(-0.9) + np.float32(0.05) * np.float32(i)) + np.float32(15)) for i in range(37)]
+# make_qx_quants(32, 16, ...): the trials' nmax + 0.1f * is (is = -9 .. 9 without 0) in float32 as ggml
+QX5_NUM = np.array([np.float32(np.float32(16) + np.float32(np.float32(0.1) * np.float32(i))) for i in range(-9, 10) if i],
+                   np.float32)
 ACT = {"silu": torch.nn.functional.silu, "gelu": lambda x: torch.nn.functional.gelu(x, approximate="tanh"),
        "gelu_erf": torch.nn.functional.gelu, "gelu_quick": lambda x: x * torch.sigmoid(1.702 * x),
        "relu": torch.nn.functional.relu}
@@ -116,8 +123,36 @@ def q4_1_search(x, w):
 
 
 def q4_1_weights(blk, imp, sigma2):
-    """quantize_row_q4_1_impl's per-value weights: imatrix * sqrt(sigma2 + x^2), sigma2 = mean square of the whole row"""
+    """quantize_row_q4_1_impl's (and q5_0's) per-value weights: imatrix * sqrt(sigma2 + x^2), sigma2 = mean square of
+    the whole row"""
     return imp * torch.sqrt(sigma2[..., None] + blk.square())
+
+
+def q5_0_search(x, w):
+    """ggml make_qx_quants(32, 16, x, L, 1, w) over the last dim (32): (scale, L - 16 in -16 .. 15), float32 like ggml.
+    The scale has the sign of -max (the level -16 lands on the largest magnitude)."""
+    ax = x.abs()
+    mx = torch.gather(x, -1, ax.argmax(-1, keepdim=True)).squeeze(-1)     # first largest |x|, signed
+    ok = ax.amax(-1) >= 1e-15
+    safe = torch.where(ok, mx, torch.ones_like(mx))
+    wx = w * x
+
+    def trial(num):
+        lv = torch.clamp(torch.round((-num / safe)[..., None] * x), -16, 15)
+        return lv, (wx * lv).sum(-1), (w * lv * lv).sum(-1)
+
+    L, slx, sl2 = trial(16.0)
+    nz = sl2 != 0
+    scale = torch.where(nz, slx / torch.where(nz, sl2, torch.ones_like(sl2)), torch.zeros_like(slx))
+    best = scale * slx
+    for num in QX5_NUM:
+        lv, tlx, tl2 = trial(float(num))
+        better = (tl2 > 0) & (tlx * tlx > best * tl2)
+        ts = tlx / torch.where(tl2 > 0, tl2, torch.ones_like(tl2))
+        L = torch.where(better[..., None], lv, L)
+        scale = torch.where(better, ts, scale)
+        best = torch.where(better, ts * tlx, best)
+    return torch.where(ok, scale, torch.zeros_like(scale)), torch.where(ok[..., None], L, torch.full_like(L, -16))
 
 
 def rtn(W, imp, qt):
@@ -132,6 +167,9 @@ def rtn(W, imp, qt):
         return q.reshape(E, R, K).to(torch.int16), f16(d), None
     sigma2 = W.square().sum(-1) / K
     wt = q4_1_weights(xb, imp.reshape(E, 1, K // QK, QK), sigma2[..., None])
+    if qt == QT.Q5_0:
+        sc, L = q5_0_search(xb, wt)
+        return L.reshape(E, R, K).to(torch.int16), f16(sc), None
     sc, mn, L = q4_1_search(xb, wt)
     return L.reshape(E, R, K).to(torch.int16), f16(sc), f16(mn)
 
@@ -155,6 +193,10 @@ def pack(qt, q, d, m):
         out["m"] = m.cpu().numpy().astype(np.float16)
         qb = qb.astype(np.uint8)
         out["qs"] = qb[..., :16] | (qb[..., 16:] << 4)
+    elif qt == QT.Q5_0:   # level L = q + 16 (0 .. 31): low nibbles as Q4_1, bit 4 of value j in bit j of qh
+        lv = (qb + 16).astype(np.uint8)
+        out["qs"] = (lv[..., :16] & 15) | ((lv[..., 16:] & 15) << 4)
+        out["qh"] = (((lv >> 4) & 1).astype(np.uint32) << np.arange(QK, dtype=np.uint32)).sum(-1, dtype=np.uint32)
     else:
         out["qs"] = qb.astype(np.int8)
     return out
@@ -167,6 +209,10 @@ def unpack(qt, blocks, dev):
     if qt == QT.Q4_1:
         q = np.concatenate([qs & 15, qs >> 4], axis=-1)
         m = torch.from_numpy(blocks["m"].astype(np.float32)).to(dev)
+    elif qt == QT.Q5_0:
+        hi = (blocks["qh"][..., None] >> np.arange(QK, dtype=np.uint32)) & 1
+        q = np.concatenate([qs & 15, qs >> 4], axis=-1).astype(np.int16) + (hi.astype(np.int16) << 4) - 16
+        m = None
     else:
         q, m = qs, None
     E, R, nb = blocks.shape
@@ -200,8 +246,8 @@ def hinv_upper(H, n, dk):
 
 
 def gptq(W, U, imp, qt):
-    """W (E, R, K) f32 (overwritten), U (E, K, K) upper factor of the damped H^-1, imp (E, K) imatrix (Q4_1 scales).
-    Columns in order; at each 32-column block the scales come from ggml's rule on the current row (done columns
+    """W (E, R, K) f32 (overwritten), U (E, K, K) upper factor of the damped H^-1, imp (E, K) imatrix (Q4_1 / Q5_0
+    scales). Columns in order; at each 32-column block the scales come from ggml's rule on the current row (done columns
     quantized, the rest error-fed). Returns (q int16 (E, R, K), d (E, R, K / 32), m or None)."""
     E, R, K = W.shape
     dev = W.device
@@ -222,6 +268,10 @@ def gptq(W, U, imp, qt):
                     sc, mn, _ = q4_1_search(blk, q4_1_weights(blk, imp[:, None, j:j + QK], sigma2))
                     dd, mm = f16(sc), f16(mn)
                     m[:, :, j // QK] = mm
+                elif qt == QT.Q5_0:
+                    sigma2 = (V[:, :, :j].square().sum(-1) + W[:, :, j:].square().sum(-1)) / K
+                    sc, _ = q5_0_search(blk, q4_1_weights(blk, imp[:, None, j:j + QK], sigma2))
+                    dd = f16(sc)
                 else:
                     dd = f16(blk.abs().amax(-1) / 127)
                 d[:, :, j // QK] = dd
@@ -231,7 +281,8 @@ def gptq(W, U, imp, qt):
                 q = torch.where(dd != 0, torch.clamp(torch.round((w - mm) / safe), 0, 15), torch.zeros_like(w))
                 v = dd * q + mm
             else:
-                q = torch.clamp(torch.round(w / safe), -127, 127)
+                q = torch.clamp(torch.round(w / safe), -16, 15) if qt == QT.Q5_0 else \
+                    torch.clamp(torch.round(w / safe), -127, 127)
                 v = dd * q
             Q[:, :, j] = q.to(torch.int16)
             V[:, :, j] = v
@@ -341,9 +392,52 @@ def _qkx3(x, w, L, La):
     return scale, mn
 
 
+@nb.njit
+def _qx16(x, w, L):
+    """ggml make_qx_quants(32, 16, x, L, 1, w) as quantize_row_q5_0_impl calls it: the scale, with L filled with the
+    signed levels (ggml's L - 16, -16 .. 15)"""
+    mx = F32(0.0)
+    amax = F32(0.0)
+    for i in range(32):
+        ax = abs(x[i])
+        if ax > amax:
+            amax = ax
+            mx = x[i]
+    if amax < F32(1e-15):
+        for i in range(32):
+            L[i] = -16
+        return F32(0.0)
+    iscale = F32(F32(-16.0) / mx)
+    sumlx = F32(0.0)
+    suml2 = F32(0.0)
+    for i in range(32):
+        li = min(15, max(-16, _ni(F32(iscale * x[i]))))
+        L[i] = li
+        fl = F32(li)
+        sumlx = F32(sumlx + F32(F32(w[i] * x[i]) * fl))
+        suml2 = F32(suml2 + F32(F32(w[i] * fl) * fl))
+    scale = F32(sumlx / suml2) if suml2 != 0 else F32(0.0)
+    best = F32(scale * sumlx)
+    for k in range(QX5_NUM.shape[0]):
+        iscale = F32(-QX5_NUM[k] / mx)
+        sumlx = F32(0.0)
+        suml2 = F32(0.0)
+        for i in range(32):
+            fl = F32(min(15, max(-16, _ni(F32(iscale * x[i])))))
+            sumlx = F32(sumlx + F32(F32(w[i] * x[i]) * fl))
+            suml2 = F32(suml2 + F32(F32(w[i] * fl) * fl))
+        if suml2 > 0 and F32(sumlx * sumlx) > F32(best * suml2):
+            for i in range(32):
+                L[i] = min(15, max(-16, _ni(F32(iscale * x[i]))))
+            scale = F32(sumlx / suml2)
+            best = F32(scale * sumlx)
+    return scale
+
+
 @nb.njit(parallel=True)
-def _rtn_cpu(W, imp, q41, Q, D, M):
-    """llama-quantize's blocks of W (E, R, K) f32 with imatrix imp (E, K): Q (E, R, K) int16, D / M (E, R, K/32)"""
+def _rtn_cpu(W, imp, kind, Q, D, M):
+    """llama-quantize's blocks of W (E, R, K) f32 with imatrix imp (E, K): Q (E, R, K) int16, D / M (E, R, K/32);
+    kind as KIND (0 Q8_0, 1 Q4_1, 2 Q5_0)"""
     E, R, K = W.shape
     for idx in nb.prange(E * R):
         e = idx // R
@@ -359,13 +453,21 @@ def _rtn_cpu(W, imp, q41, Q, D, M):
         sigma2 = F32(s / F32(K))
         for b in range(K // 32):
             j = b * 32
-            if q41:
+            if kind == 1:
                 for t in range(32):
                     xb[t] = w[j + t]
                     wb[t] = F32(imp[e, j + t] * F32(math.sqrt(F32(sigma2 + F32(xb[t] * xb[t])))))
                 sc, mn = _qkx3(xb, wb, L, La)
                 D[e, r, b] = _f16r(sc)
                 M[e, r, b] = _f16r(mn)
+                for t in range(32):
+                    Q[e, r, j + t] = L[t]
+            elif kind == 2:
+                for t in range(32):
+                    xb[t] = w[j + t]
+                    wb[t] = F32(imp[e, j + t] * F32(math.sqrt(F32(sigma2 + F32(xb[t] * xb[t])))))
+                D[e, r, b] = _f16r(_qx16(xb, wb, L))
+                M[e, r, b] = F32(0.0)
                 for t in range(32):
                     Q[e, r, j + t] = L[t]
             else:
@@ -383,10 +485,10 @@ def _rtn_cpu(W, imp, q41, Q, D, M):
 
 
 @nb.njit(parallel=True)
-def _gptq_block(W, U, imp, q41, Q, D, M, done2, Err, b0, b1, TR):
+def _gptq_block(W, U, imp, kind, Q, D, M, done2, Err, b0, b1, TR):
     """columns b0 .. b1 of gptq() on the CPU (the lazy block): tiles of TR rows of one expert share each row of U; the
     scaled errors go to Err (E, R, b1 - b0) for the caller's rank update of the columns after b1. done2 (E, R) f64 keeps
-    the sum of squares of the quantized values so far (Q4_1 sigma2)."""
+    the sum of squares of the quantized values so far (Q4_1 / Q5_0 sigma2). kind as KIND."""
     E, R, K = W.shape
     nt = (R + TR - 1) // TR
     for idx in nb.prange(E * nt):
@@ -404,7 +506,7 @@ def _gptq_block(W, U, imp, q41, Q, D, M, done2, Err, b0, b1, TR):
                 b = j // 32
                 for rr in range(nr):
                     w = W[e, r0 + rr]
-                    if q41:
+                    if kind != 0:
                         s = done2[e, r0 + rr]
                         for t in range(j, K):
                             s += np.float64(w[t]) * np.float64(w[t])
@@ -412,9 +514,13 @@ def _gptq_block(W, U, imp, q41, Q, D, M, done2, Err, b0, b1, TR):
                         for t in range(32):
                             xb[t] = w[j + t]
                             wb[t] = F32(imp[e, j + t] * F32(math.sqrt(F32(sigma2 + F32(xb[t] * xb[t])))))
-                        sc, mn = _qkx3(xb, wb, L, La)
-                        dd[rr] = _f16r(sc)
-                        mm[rr] = _f16r(mn)
+                        if kind == 1:
+                            sc, mn = _qkx3(xb, wb, L, La)
+                            dd[rr] = _f16r(sc)
+                            mm[rr] = _f16r(mn)
+                        else:
+                            dd[rr] = _f16r(_qx16(xb, wb, L))
+                            mm[rr] = F32(0.0)
                     else:
                         amax = F32(0.0)
                         for t in range(32):
@@ -433,7 +539,12 @@ def _gptq_block(W, U, imp, q41, Q, D, M, done2, Err, b0, b1, TR):
                 if d != 0:
                     f = F32((w[j] - m) / d)
                     f = min(F32(1e6), max(F32(-1e6), f))
-                    q = min(15, max(0, _ni(f))) if q41 else min(127, max(-127, _ni(f)))
+                    if kind == 1:
+                        q = min(15, max(0, _ni(f)))
+                    elif kind == 2:
+                        q = min(15, max(-16, _ni(f)))
+                    else:
+                        q = min(127, max(-127, _ni(f)))
                 v = F32(F32(d * F32(q)) + m)
                 Q[e, r0 + rr, j] = q
                 done2[e, r0 + rr] += np.float64(v) * np.float64(v)
@@ -455,7 +566,7 @@ def rtn_cpu(W, imp, qt):
     Q = np.empty((E, R, K), np.int16)
     D = np.empty((E, R, K // QK), np.float32)
     M = np.empty_like(D)
-    _rtn_cpu(W, imp, qt == QT.Q4_1, Q, D, M)
+    _rtn_cpu(W, imp, KIND[qt], Q, D, M)
     return torch.from_numpy(Q), torch.from_numpy(D), (torch.from_numpy(M) if qt == QT.Q4_1 else None)
 
 
@@ -475,7 +586,7 @@ def gptq_cpu(W, U, imp, qt):
     for b0 in range(0, K, LAZY):
         b1 = min(b0 + LAZY, K)
         Err = np.empty((E, R, b1 - b0), np.float32)
-        _gptq_block(W, U, imp, qt == QT.Q4_1, Q, D, M, done2, Err, b0, b1, tr)
+        _gptq_block(W, U, imp, KIND[qt], Q, D, M, done2, Err, b0, b1, tr)
         if b1 < K:   # the block's errors reach the later columns through one batched matmul (MKL)
             Wt[:, :, b1:] -= torch.bmm(torch.from_numpy(Err), Ut[:, b0:b1, b1:])
     return torch.from_numpy(Q), torch.from_numpy(D), (torch.from_numpy(M) if qt == QT.Q4_1 else None)
@@ -902,7 +1013,7 @@ def main():
                         "expert) or the routed ones only; --down and --types still apply inside them")
     p.add_argument("--routed-types", type=lambda v: [x.strip().lower() for x in v.split(",") if x.strip()], default=[],
                    help="like --types, but only for routed groups (experts); dense groups are not filtered by it. "
-                        "v100quant passes q4_1: GPTQ helped Q4_1 experts and hurt Q8_0 ones")
+                        "v100quant passes q4_1,q5_0: GPTQ helped Q4_1 and Q5_0 experts and hurt Q8_0 ones")
     p.add_argument("--teacher-dump",
                    help="router dump of a reference model (e.g. the all-high arm) over the same calibration chunks: "
                         "asymmetric fit toward its outputs (QEP / GPTAQ)")

@@ -48,9 +48,10 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
            measured against the current mix (lazy greedy, --grow-exact re-measures all), single units fill the size cap.
            With a mid tier every band is also a candidate raised to it (band@q5_0), and a band at the mid type can go on
            to Q8_0 later; candidates are ranked by measured gain per byte (per band with --grow-max-bands). The probes
-           splice units from the split stores of all three arms. Q5 units keep llama-quantize's blocks (gptq.py and
-           the exact scales handle Q4_1 / Q8_0 only). Predicted on Qwen4-35B from its band probes: at 52.8 GB the open
-           gap 0.195 -> 0.14, or the same gap ~1.3 GB smaller
+           splice units from the split stores of all three arms. The exact scales leave Q5 blocks as llama-quantize
+           makes them; the gptq stage rewrites Q5_0 gate/up like Q4_1's. Predicted on Qwen4-35B from its band probes:
+           at 52.8 GB the open gap 0.195 -> 0.14, or the same gap ~1.3 GB smaller; measured 12-07 (re-ablated source):
+           51.0 GB, 31 units Q8_0 + 49 Q5_0, 0.33 of the TV gap open, wiki 0.35
   control  same-size random mixes (and the additive pick if its probes exist) measured like the final mix
   router   (--router, after build) calibrate the F32 MoE routers of the final file against the all-high arm: dump the router
            inputs of both over the same calibration chunks, fit each layer's router to the teacher's routing distribution
@@ -1996,11 +1997,13 @@ def stage_router(args, st, env, flags, affinity):
     log(f"router: KLD {kld_str(st['build']['kld'])} -> {kld_str(k)}")
 
 
-def gptq_targets(fmap, path):
-    """(routed glu groups with a Q4_1 gate/up in the file, dense glu groups) from a fold map: what stage gptq rewrites"""
+def gptq_targets(fmap, path, routed_types=("q4_1", "q5_0")):
+    """(routed glu groups with a gate/up of one of routed_types in the file, dense glu groups) from a fold map: what
+    stage gptq rewrites"""
+    want = {QT[t.upper()] for t in routed_types}
     types_ = {t.name: t.tensor_type for t in GGUFReader(path, "r").tensors}
     glu = [g for g in fmap["glu"] if g.get("act") and g.get("gate")]
-    routed = [g for g in glu if g["experts"] and any(types_.get(n) == QT.Q4_1 for n in (g["up"], g["gate"]))]
+    routed = [g for g in glu if g["experts"] and any(types_.get(n) in want for n in (g["up"], g["gate"]))]
     return routed, [g for g in glu if not g["experts"]]
 
 
@@ -2023,10 +2026,11 @@ def gptq_device(args, env):
 
 def stage_gptq(args, st, env, flags, affinity):
     """arm-calibrated GPTQ on the file the build (and router) stages left: the routed experts' gate/up where they are
-    Q4_1, and every tensor of the dense glu groups (shared experts); the routed down keeps llama-quantize's blocks.
-    Measured on the eval text + chat and kept only if the score (mean, p99.9, chat as fractions of the hi..low gap)
-    improves. Ornith-1.5 / Qwen4-35B Q4_1 arms: KLD mean -8.0% / -9.5%, p99.9 flat; Q8_0 experts got worse, hence the
-    Q4_1 filter and the measured accept."""
+    one of --gptq-routed-types (Q4_1, Q5_0), and every tensor of the dense glu groups (shared experts); the routed down
+    keeps llama-quantize's blocks. Measured on the eval text + chat and kept only if the score (mean, p99.9, chat as
+    fractions of the hi..low gap) improves. Ornith-1.5 / Qwen4-35B Q4_1 arms: KLD mean -8.0% / -9.5%, p99.9 flat;
+    Qwen4 Q5_0 arm: KLD mean -5.9%, TV -3.9%, wiki TV -2.0%; Q8_0 experts got worse, hence the type filter and the
+    measured accept."""
     import fold as fd
     work = Path(args.work)
     gdir = work / "gptq"
@@ -2039,10 +2043,12 @@ def stage_gptq(args, st, env, flags, affinity):
     fmap = json.loads(fmap_path.read_text())
     if fmap["glu"] and not any(g.get("act") for g in fmap["glu"]):
         sys.exit(f"{fd.FOLD_MAP} predates glu gate/act output: rebuild llama-fold-map")
-    routed, dense = gptq_targets(fmap, cur)
+    rtypes = args.gptq_routed_types
+    routed, dense = gptq_targets(fmap, cur, rtypes)
     if not routed:
-        st.set("gptq", {"skipped": "no Q4_1 routed experts", "file": cur})
-        log("gptq: skipped, the file has no Q4_1 routed experts (GPTQ made Q8_0 experts worse)")
+        st.set("gptq", {"skipped": f"no {'/'.join(rtypes)} routed experts", "file": cur})
+        log(f"gptq: skipped, the file has no {'/'.join(t.upper() for t in rtypes)} routed experts "
+            f"(--gptq-routed-types; GPTQ made Q8_0 experts worse)")
         return
     out = work / f"{Path(cur).stem}.gptq.gguf"
     if not out.exists() and subprocess.run([args.gptq_python, "-c", "import torch, numba"],
@@ -2064,7 +2070,7 @@ def stage_gptq(args, st, env, flags, affinity):
                 qep = ["--teacher-dump", tdump, "--qep-alpha", str(args.gptq_qep)]
             dev = gptq_device(args, env)
             run([args.gptq_python, HERE / "gptq.py", "run", src, fmap_path, dump, imat, "--arm", f"{cur}={out}",
-                 "--device", dev, "--dk", str(args.gptq_dk), "--down", "dense", "--routed-types", "q4_1",
+                 "--device", dev, "--dk", str(args.gptq_dk), "--down", "dense", "--routed-types", ",".join(rtypes),
                  "--report", work / "gptq-report.json"] + qep + (["--route-weight"] if args.gptq_route_weight else []),
                 {"CUDA_VISIBLE_DEVICES": ",".join(gpu_devices(env))} if dev != "cpu" else None, None, work / "gptq.log")
         shutil.rmtree(dump, ignore_errors=True)   # tens of GB
@@ -2351,9 +2357,14 @@ def main():
     r.add_argument("--router-lam", type=float, default=1e-3)
     r.add_argument("--router-diag", action="store_true", help="only print how far the student's routing is from the teacher's")
     r.add_argument("--gptq", action=argparse.BooleanOptionalAction, default=True,
-                   help="after build (and router): arm-calibrated GPTQ on the Q4_1 routed gate/up and the shared experts "
-                        "(gptq.py), kept only if the KLD score improves; skipped for files without Q4_1 experts and when "
-                        "--gptq-python has no torch + numba (default on; --no-gptq)")
+                   help="after build (and router): arm-calibrated GPTQ on the Q4_1 / Q5_0 routed gate/up and the shared "
+                        "experts (gptq.py), kept only if the KLD score improves; skipped for files without such experts "
+                        "and when --gptq-python has no torch + numba (default on; --no-gptq)")
+    r.add_argument("--gptq-routed-types", default=["q4_1", "q5_0"],
+                   type=lambda v: [x.strip().lower() for x in v.split(",") if x.strip()],
+                   help="routed expert types whose gate/up GPTQ rewrites (q4_1, q5_0, q8_0; comma list): Q4_1 helped "
+                        "(Qwen4 KLD -9.5%%), Q5_0 too (Qwen4 all-Q5_0 arm 12-07: KLD -5.9%%, score -0.069 of the gap "
+                        "[-0.098, -0.041]), Q8_0 got worse")
     r.add_argument("--gptq-python", default=os.environ.get("V100QUANT_TORCH_PYTHON", sys.executable),
                    help="interpreter with torch + numba for gptq.py (default: $V100QUANT_TORCH_PYTHON or this one); "
                         "the GPU path needs a torch with sm_70 kernels on Volta (cu126 wheels; cu128 has none)")
