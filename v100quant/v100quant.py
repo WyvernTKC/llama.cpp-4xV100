@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""V100 quant mix pipeline: Q8_0 for sensitive tensors, Q4_1 for the rest (never Q4_0).
+"""V100 quant mix pipeline: Q8_0 for sensitive tensors, Q4_1 for the rest (never Q4_0), Q5_0 between where it pays.
 
-Types, lowest to highest: Q4_1 where possible (IQ4_NL instead when it is measured no slower and better), Q8_0 where
+Types, lowest to highest: Q4_1 where possible (IQ4_NL instead when it is measured no slower and better), the --mid type
+(Q5_0 by default) where a band gains more per byte from it than from Q8_0 and it is measured no slower, Q8_0 where
 needed, F16 if required, F32 only if absolutely necessary (1-D vectors, kernels that take only F32, F16 overflow). No other
 type ends up in a file this script builds (check_types).
 
@@ -33,14 +34,23 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
   arms     build the all-high (Q8_0) and all-low arms (Q4_1, and IQ4_NL unless --no-iq4nl), KLD + speed. The low type is
            Q4_1, or IQ4_NL if its tg is within --iq4nl-tol % of Q4_1 and its KLD is lower. Never Q4_0 (Q4_1 is better for
            little extra size or speed). Every quantization uses the imatrix scale search of GGML_QUANT_EXACT=2 unless
-           --no-exact-scales (same bytes and speed; the arms record it and their mixes follow)
+           --no-exact-scales (same bytes and speed; the arms record it and their mixes follow; Q5 blocks keep
+           llama-quantize's rule). In progressive mode also an all-mid arm (default Q5_0, --mid none to skip): the
+           mid tier is used if its tg is within --mid-tol % of the low arm's and its score better. Qwen4-35B 12-07: Q5_0
+           0.51 of the Q8_0..Q4_1 gap still open for +2.0 GB, Q5_1 0.34 for +4.0 GB (Q8_0: +14.1 GB), both at Q4_1's tg
+           with the fused one-token MoE paths (CUDA 48be03d33; 8% slower without them)
   probe    (--mode additive) splice band probes (one band of units low, rest high), KLD each
   alloc    (--mode additive) greedy allocation by score saved per byte under --max-size and --max-slowdown; frontier
            table. Predicted KLD of a mix: the sum of its units' single-band costs through a saturating curve
            S / (1 + S/c), c fitted so the all-low sum lands on the all-low arm (Qwen4-35B, 5..12 bands: KLD within -2..+3%;
            the old all-low scaling was 10% low on the built mix, the plain sum is +36% of the gap at 12 bands, +83% at 20)
   grow     (--mode progressive, default) start from the all-low arm and raise bands to Q8_0 one at a time; every candidate is
-           measured against the current mix (lazy greedy, --grow-exact re-measures all), single units fill the size cap
+           measured against the current mix (lazy greedy, --grow-exact re-measures all), single units fill the size cap.
+           With a mid tier every band is also a candidate raised to it (band@q5_0), and a band at the mid type can go on
+           to Q8_0 later; candidates are ranked by measured gain per byte (per band with --grow-max-bands). The probes
+           splice units from the split stores of all three arms. Q5 units keep llama-quantize's blocks (gptq.py and
+           the exact scales handle Q4_1 / Q8_0 only). Predicted on Qwen4-35B from its band probes: at 52.8 GB the open
+           gap 0.195 -> 0.14, or the same gap ~1.3 GB smaller
   control  same-size random mixes (and the additive pick if its probes exist) measured like the final mix
   router   (--router, after build) calibrate the F32 MoE routers of the final file against the all-high arm: dump the router
            inputs of both over the same calibration chunks, fit each layer's router to the teacher's routing distribution
@@ -131,8 +141,9 @@ BENCH = BIN / "llama-bench.exe"
 IMATRIX = HERE / "bin" / "llama-imatrix.exe"
 ROUTER_DUMP = HERE / "bin" / "llama-router-dump.exe"
 
-BPW = {"iq4_nl": 4.5, "q4_1": 5.0, "q8_0": 8.5, "f16": 16.0, "f32": 32.0}
-ALLOWED = {QT.IQ4_NL, QT.Q4_1, QT.Q8_0, QT.F16, QT.F32}   # lowest to highest (user 12-05); F32 only if absolutely necessary
+BPW = {"iq4_nl": 4.5, "q4_1": 5.0, "q5_0": 5.5, "q5_1": 6.0, "q8_0": 8.5, "f16": 16.0, "f32": 32.0}
+# lowest to highest (user 12-05); Q5 only as the --mid tier when no slower (12-07); F32 only if absolutely necessary
+ALLOWED = {QT.IQ4_NL, QT.Q4_1, QT.Q5_0, QT.Q5_1, QT.Q8_0, QT.F16, QT.F32}
 HIGH = "q8_0"
 LOW = "q4_1"   # the default 4-bit type of a mix; IQ4_NL only if measured no slower (user 12-05: no Q4_0)
 
@@ -1128,19 +1139,23 @@ def quantize(args, st, assign, low, out, tag, threads=None):
 
 
 def check_types(path):
-    """every tensor of a built file is one of ALLOWED (IQ4_NL, Q4_1, Q8_0, F16, F32)"""
+    """every tensor of a built file is one of ALLOWED (IQ4_NL, Q4_1, Q5_0, Q5_1, Q8_0, F16, F32)"""
     bad = [f"{t.name} {t.tensor_type.name}" for t in GGUFReader(path, "r").tensors if t.tensor_type not in ALLOWED]
     if bad:
-        raise RuntimeError(f"{path}: {len(bad)} tensors outside IQ4_NL/Q4_1/Q8_0/F16/F32, e.g. {bad[:6]}")
+        raise RuntimeError(f"{path}: {len(bad)} tensors outside IQ4_NL/Q4_1/Q5_0/Q5_1/Q8_0/F16/F32, e.g. {bad[:6]}")
 
 
-def full_assign(st, low_units, low):
+def unit_type(key, low_units, low, mid_units=(), mid=None):
+    return low if key in low_units else (mid if key in mid_units else HIGH)
+
+
+def full_assign(st, low_units, low, mid_units=(), mid=None):
     insp = st["inspect"]
     a = {n: HIGH for n in insp["tier_a"]}
     a.update({n: FLOAT_TYPE for n in insp.get("tier_f", [])})
     for key, u in insp["units"].items():
         for n in u["tensors"]:
-            a[n] = low if key in low_units else HIGH
+            a[n] = unit_type(key, low_units, low, mid_units, mid)
     return a
 
 
@@ -1214,6 +1229,11 @@ def stores(args, st, tags):
 def mix(base, other, units):
     """the split set of store `base` with the splits of `units` taken from store `other`"""
     return base["main"], [other["split"][u] for u in sorted(units)]
+
+
+def mix_types(base, by_type, raised):
+    """the split set of store `base` with each unit of raised ({unit: type}) taken from the store of its type"""
+    return base["main"], [by_type[t]["split"][u] for u, t in sorted(raised.items())]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1406,11 +1426,11 @@ def stage_inspect(args, st):
                        "n_keep_bytes": 0, "arch": r.fields[gguf.Keys.General.ARCHITECTURE].contents(), "issues": issues})
 
 
-def size_of(st, low_units, low):
+def size_of(st, low_units, low, mid_units=(), mid=None):
     insp = st["inspect"]
     b = insp["n_a"] * BPW[HIGH] / 8 + insp.get("n_f", 0) * BPW[FLOAT_TYPE] / 8
     for key, u in insp["units"].items():
-        b += u["n"] * BPW[low if key in low_units else HIGH] / 8
+        b += u["n"] * BPW[unit_type(key, low_units, low, mid_units, mid)] / 8
     return b
 
 
@@ -1497,7 +1517,9 @@ def stage_q8diag(args, st, env, flags, affinity):
 
 
 def arm_tags(args):
-    return ["hi", LOW] + (["iq4_nl"] if getattr(args, "iq4nl", False) else [])
+    mid = getattr(args, "mid", "none")
+    return ["hi", LOW] + (["iq4_nl"] if getattr(args, "iq4nl", False) else []) + \
+        ([mid] if mid not in (None, "none") and getattr(args, "mode", "progressive") == "progressive" else [])
 
 
 def build_arms(args, st):
@@ -1547,7 +1569,21 @@ def stage_arms(args, st, env, flags, affinity):
             low = "iq4_nl"
         log(f"low type: {low} (iq4_nl tg {nl['bench']['tg']:.1f} vs q4_1 {q['bench']['tg']:.1f}, "
             f"KLD {nl['kld']['mean']:.5f} vs {q['kld']['mean']:.5f})")
-    st.set("arms", {"arms": res, "low": low})
+    st.set("arms", {"arms": res, "low": low, "mid": pick_mid(args, res, low)})
+
+
+def pick_mid(args, res, low):
+    """the --mid type if its arm's tg is within --mid-tol % of the low arm's (user 12-07: a Q5 tier only if it runs about
+    as fast as Q4_1) and its score is better than the low arm's, else None"""
+    m = getattr(args, "mid", "none")
+    if m not in res or m == low:
+        return None
+    mm, q, h = res[m], res[low], res["hi"]
+    frac = gap_score(mm["kld"], h["kld"], q["kld"], score_keys(mm["kld"], q["kld"], h["kld"]))
+    ok = mm["bench"]["tg"] >= (1 - args.mid_tol / 100) * q["bench"]["tg"] and frac < 1
+    log(f"mid type: {m if ok else 'none'} ({m} tg {mm['bench']['tg']:.1f} vs {low} {q['bench']['tg']:.1f}, {frac:.3f} of the "
+        f"{low}..{HIGH} gap, {mm['size'] / 1e9:.2f} GB vs {q['size'] / 1e9:.2f})")
+    return m if ok else None
 
 
 def bands(st, band):
@@ -1622,17 +1658,18 @@ def unit_values(st):
     return val, fit
 
 
-def perf(st, low_units):
-    """size and linearly interpolated speed of a mix, from the hi / low arms' benches"""
+def perf(st, low_units, mid_units=()):
+    """size and linearly interpolated speed of a mix, from the hi / low (/ mid) arms' benches"""
     arms = st["arms"]["arms"]
-    low = st["arms"]["low"]
+    low, mid = st["arms"]["low"], st["arms"].get("mid")
     hi = arms["hi"]
-    lo = arms[low]
-    n_tot = sum(u["n"] for u in st["inspect"]["units"].values())
-    frac_low = sum(st["inspect"]["units"][u]["n"] for u in low_units) / n_tot
-    return {"tg": hi["bench"]["tg"] + frac_low * (lo["bench"]["tg"] - hi["bench"]["tg"]),
-            "pp": hi["bench"]["pp"] + frac_low * (lo["bench"]["pp"] - hi["bench"]["pp"]),
-            "size": size_of(st, low_units, low)}
+    units = st["inspect"]["units"]
+    n_tot = sum(u["n"] for u in units.values())
+    parts = [(arms[low], low_units)] + ([(arms[mid], mid_units)] if mid else [])
+    fr = [(a, sum(units[u]["n"] for u in us) / n_tot) for a, us in parts]
+    return {"tg": hi["bench"]["tg"] + sum(f * (a["bench"]["tg"] - hi["bench"]["tg"]) for a, f in fr),
+            "pp": hi["bench"]["pp"] + sum(f * (a["bench"]["pp"] - hi["bench"]["pp"]) for a, f in fr),
+            "size": size_of(st, low_units, low, mid_units, mid)}
 
 
 def predict(st, val, fit, low_units):
@@ -1696,45 +1733,61 @@ def guard_rises(before, after, hi, lo):
 
 
 def grow_pick(units, low, cands, start, hik, lok, max_size, evaluate, min_gain=0.0, exact=False, log_fn=None, target=None,
-              max_steps=None, per_band=False, width=1, evaluate_many=None):
-    """Lazy-greedy growth of the high set. Pure logic (no files), so it can be tested with a fake `evaluate`.
+              max_steps=None, per_band=False, width=1, evaluate_many=None, mid=None):
+    """Lazy-greedy growth of the raised set. Pure logic (no files), so it can be tested with a fake `evaluate`.
 
-    cands: [{"name", "units"}]; start: bytes of the all-low file; evaluate(accepted_units, cand) -> KLD dict of
-    (current mix + cand raised to high). Gains shrink as more units are raised (measured: two bands ~= the whole
+    cands: [{"name", "units"}]; start: bytes of the all-low file; evaluate(raised, cand) -> KLD dict of
+    (current mix + cand raised). Gains shrink as more units are raised (measured: two bands ~= the whole
     all-low loss), so the gain a candidate showed in an earlier round is an upper bound; only the top entry is re-measured
     and it is taken once it is still on top. exact=True re-measures every remaining candidate each round instead.
     A candidate that no longer fits --max-size is split into single units that are tried the same way.
     target: stop once the accepted mix measures a KLD mean <= target. max_steps: accept at most this many candidates.
     per_band: rank by gain per candidate instead of per byte (with a band cap, a gate/up band costs one slot like a down band).
-    width (int, or a function of the mix size in bytes) + evaluate_many(accepted, [cand, ...]) -> [KLD dict, ...]: measure
+    width (int, or a function of the mix size in bytes) + evaluate_many(raised, [cand, ...]) -> [KLD dict, ...]: measure
     that many stale candidates at once, the top entry and the ones below it down to the first that is fresh or does not
     fit. The extra measurements only replace bounds by current values, so the pick is the width=1 pick while gains shrink.
-    Returns (accepted_units, history); history[i] = {"name", "units", "kld", "size", "gain"}."""
+    mid: a type between low and HIGH (--mid): every candidate is then also offered raised to mid only ("<name>@<mid>"),
+    and units at mid can still go to HIGH later (that move's earlier gain stays a bound; its bytes shrink). A candidate's
+    "to" is the type it raises its units to (HIGH when absent).
+    raised = {unit: type} of the units above low; iterated it is the set of raised units, so an evaluate that only knows
+    HIGH can treat it as a set. Returns (raised, history); history[i] = {"name", "units", "to", "kld", "size", "gain"}."""
     import heapq
-    per_byte = (BPW[HIGH] - BPW[low]) / 8
-    nbytes = lambda us: sum(units[u]["n"] for u in us) * per_byte
-    heap = [(float("-inf"), c["name"], -1, c) for c in cands]
+    rank = {low: 0, HIGH: 2, **({mid: 1} if mid else {})}
+    raised = {}
+
+    def left(c):   # c with only its units still below its target type
+        to = c.get("to", HIGH)
+        return {**c, "units": [u for u in c["units"] if rank[raised.get(u, low)] < rank[to]]}
+
+    def nbytes(c):
+        to = c.get("to", HIGH)
+        return sum(units[u]["n"] * (BPW[to] - BPW[raised.get(u, low)]) for u in c["units"]) / 8
+
+    heap = [(float("-inf"), c["name"], -1, {**c, "to": HIGH}) for c in cands]
+    if mid:
+        heap += [(float("-inf"), f"{c['name']}@{mid}", -1, {"name": f"{c['name']}@{mid}", "units": c["units"], "to": mid})
+                 for c in cands]
     heapq.heapify(heap)
-    accepted, history = set(), []
+    history = []
     cur, size = lok, start
     while heap and not (target is not None and cur["mean"] <= target) and not (max_steps is not None and len(history) >= max_steps):
         neg, name, stamp, c = heapq.heappop(heap)
-        extra = nbytes(c["units"])
+        extra = nbytes(c)
         if size + extra > max_size:
             if len(c["units"]) > 1:   # try the pieces; they inherit the bound
                 for u in c["units"]:
-                    heapq.heappush(heap, (neg, u, -1, {"name": u, "units": [u]}))
+                    n2 = u if c["to"] == HIGH else f"{u}@{c['to']}"
+                    heapq.heappush(heap, (neg, n2, -1, {"name": n2, "units": [u], "to": c["to"]}))
             continue
         if stamp != len(history):   # measured against an older mix: measure again (with the next stale ones if width > 1)
             w = width(size + extra) if callable(width) else width
             batch = [(name, c)]
-            while evaluate_many and len(batch) < w and heap and heap[0][2] != len(history) \
-                    and size + nbytes(heap[0][3]["units"]) <= max_size:
+            while evaluate_many and len(batch) < w and heap and heap[0][2] != len(history)                     and size + nbytes(heap[0][3]) <= max_size:
                 _, n2, _, c2 = heapq.heappop(heap)
                 batch.append((n2, c2))
-            ks = evaluate_many(accepted, [b[1] for b in batch]) if len(batch) > 1 else [evaluate(accepted, c)]
+            ks = evaluate_many(dict(raised), [b[1] for b in batch]) if len(batch) > 1 else [evaluate(dict(raised), c)]
             for (n2, c2), k in zip(batch, ks):
-                ex2 = nbytes(c2["units"])
+                ex2 = nbytes(c2)
                 sk = score_keys(cur, k, hik, lok)
                 gain = gap_score(cur, hik, lok, sk) - gap_score(k, hik, lok, sk)
                 if log_fn:
@@ -1743,22 +1796,33 @@ def grow_pick(units, low, cands, start, hik, lok, max_size, evaluate, min_gain=0
             continue
         if c["gain"] <= min_gain:   # best measured candidate does not help any more
             break
-        accepted |= set(c["units"])
+        for u in c["units"]:
+            raised[u] = c["to"]
         cur, size = c["kld"], size + extra
-        history.append({"name": name, "units": list(c["units"]), "kld": cur, "size": size, "gain": c["gain"]})
+        history.append({"name": name, "units": list(c["units"]), "to": c["to"], "kld": cur, "size": size, "gain": c["gain"]})
         if log_fn:
-            log_fn(f"accept {name}: {len(accepted)} units high, {size / 1e9:.2f} GB, KLD {kld_str(cur)}")
+            n_mid = sum(t != HIGH for t in raised.values())
+            log_fn(f"accept {name}: {len(raised) - n_mid} units high" + (f", {n_mid} at {mid}" if mid else "") +
+                   f", {size / 1e9:.2f} GB, KLD {kld_str(cur)}")
+        if mid:   # drop the moves that are done, shrink the ones that overlap; a bound per byte grows with fewer bytes
+            heap2 = []
+            for neg2, n2, st2, c2 in heap:
+                c2 = left(c2)
+                if c2["units"]:
+                    heap2.append(((-c2["gain"] if per_band else -c2["gain"] / nbytes(c2)) if "gain" in c2 else neg2, n2, st2, c2))
+            heap = heap2
+            heapq.heapify(heap)
         if exact:   # forget every bound: all remaining candidates are measured again before the next pick
             heap = [(float("-inf"), n, -1, {k2: v for k2, v in cc.items() if k2 not in ("kld", "gain")}) for _, n, _, cc in heap]
             heapq.heapify(heap)
-    return accepted, history
+    return raised, history
 
 
 def stage_grow(args, st, env, flags, affinity):
     import contextlib
     work = Path(args.work)
     arms = st["arms"]["arms"]
-    low = st["arms"]["low"]
+    low, mid = st["arms"]["low"], st["arms"].get("mid")
     units = st["inspect"]["units"]
     hik, lok = arms["hi"]["kld"], arms[low]["kld"]
     max_size = parse_size(args.max_size) if args.max_size else float("inf")
@@ -1766,21 +1830,25 @@ def stage_grow(args, st, env, flags, affinity):
     if base > max_size:
         raise RuntimeError("--max-size is below the all-low size")
     cache = st.d.get("grow_cache", {})   # (current mix, candidate) -> KLD; makes a rerun resume where it stopped
-    lo_s, hi_s = stores(args, st, [low, "hi"])
+    lo_s, hi_s, *mid_s = stores(args, st, [low, "hi"] + ([mid] if mid else []))
+    by_type = {HIGH: hi_s, **({mid: mid_s[0]} if mid else {})}
     stack = contextlib.ExitStack()
     locked = []
 
-    def evaluate_many(accepted, cs):
-        keys = [",".join(sorted(accepted)) + "|" + c["name"] for c in cs]
+    def mix_key(raised):   # units at HIGH by name, the others name@type (a binary run keeps its old keys)
+        return ",".join(sorted(u if t == HIGH else f"{u}@{t}" for u, t in raised.items()))
+
+    def evaluate_many(raised, cs):
+        keys = [mix_key(raised) + "|" + c["name"] for c in cs]
         todo = [(k, c) for k, c in zip(keys, cs) if k not in cache or lacks_indep(args, st, cache[k])]
         if todo:
             if not locked:
                 locked.append(stack.enter_context(GpuLock("v100quant-grow", not args.no_lock)))
             items = []
             for k, c in todo:
-                high = set(accepted) | set(c["units"])
-                log(f"probe +{c['name']} on {len(accepted)} high units: {sum(len(units[u]['tensors']) for u in high)} tensors high")
-                items.append((mix(lo_s, hi_s, high), f"grow-{len(accepted)}-{re.sub(r'[^A-Za-z0-9-]', '_', c['name'])}"))
+                new = {**raised, **{u: c.get("to", HIGH) for u in c["units"]}}
+                log(f"probe +{c['name']} on {len(raised)} raised units: {sum(len(units[u]['tensors']) for u in new)} tensors raised")
+                items.append((mix_types(lo_s, by_type, new), f"grow-{len(raised)}-{re.sub(r'[^A-Za-z0-9-]', '_', c['name'])}"))
 
             def done(i, r):
                 cache[todo[i][0]] = r
@@ -1790,28 +1858,33 @@ def stage_grow(args, st, env, flags, affinity):
 
     cands = [{"name": b["name"], "units": b["units"]} for b in bands(st, args.band)]
     try:
-        accepted, history = grow_pick(units, low, cands, base, hik, lok, max_size, lambda a, c: evaluate_many(a, [c])[0],
-                                      args.grow_min_gain, args.grow_exact, log, args.target_kld, args.grow_max_bands,
-                                      per_band=args.grow_max_bands is not None,
-                                      width=lambda size: len(gpu_groups(args, env, size)), evaluate_many=evaluate_many)
+        raised, history = grow_pick(units, low, cands, base, hik, lok, max_size, lambda a, c: evaluate_many(a, [c])[0],
+                                    args.grow_min_gain, args.grow_exact, log, args.target_kld, args.grow_max_bands,
+                                    per_band=args.grow_max_bands is not None,
+                                    width=lambda size: len(gpu_groups(args, env, size)), evaluate_many=evaluate_many, mid=mid)
     finally:
         stack.close()
-    low_units = set(units) - accepted
+    split = lambda r: (set(units) - set(r), {u for u, t in r.items() if t != HIGH})   # (low units, mid units)
+    low_units, mid_units = split(raised)
     cur = history[-1]["kld"] if history else lok
     shown = lambda k: {s: k[s] for s, _, _ in KLD_SHOW if s in k}
-    p = {**perf(st, low_units), **shown(cur)}
+    p = {**perf(st, low_units, mid_units), **shown(cur)}
     tg_min = (1 - args.max_slowdown / 100) * arms["hi"]["bench"]["tg"]
     feasible = p["tg"] >= tg_min
     n_eval = len(cache)
-    log(f"chosen: {len(accepted)} of {len(units)} units high, size {p['size'] / 1e9:.2f} GB, measured KLD {kld_str(p)}, "
+    log(f"chosen: {len(raised) - len(mid_units)} of {len(units)} units high" + (f", {len(mid_units)} at {mid}" if mid else "") +
+        f", size {p['size'] / 1e9:.2f} GB, measured KLD {kld_str(p)}, "
         f"tg {p['tg']:.1f} (min {tg_min:.1f}){'' if feasible else ' -> SPEED TARGET MISSED'}; {n_eval} probes in total")
     frontier = [{"promoted": "all-low", "n": 0, **shown(lok), **perf(st, set(units))}]
-    hi_now = set()
+    now = {}
     for h in history:
-        hi_now |= set(h["units"])
-        frontier.append({"promoted": h["name"], "n": len(hi_now), **shown(h["kld"]), **perf(st, set(units) - hi_now)})
-    order = [u for h in history for u in h["units"]] + sorted(low_units, key=lambda u: (units[u]["layer"], u))
-    st.set("alloc", {"mode": "progressive", "low_units": sorted(low_units), "predicted": p, "speed_ok": feasible, "order": order,
+        now.update({u: h.get("to", HIGH) for u in h["units"]})
+        lo_now, mid_now = split(now)
+        frontier.append({"promoted": h["name"], "n": len(now) - len(mid_now), **({"n_mid": len(mid_now)} if mid else {}),
+                         **shown(h["kld"]), **perf(st, lo_now, mid_now)})
+    order = list(dict.fromkeys([u for h in history for u in h["units"]] + sorted(low_units, key=lambda u: (units[u]["layer"], u))))
+    st.set("alloc", {"mode": "progressive", "low_units": sorted(low_units), "mid_units": sorted(mid_units), "mid": mid,
+                     "predicted": p, "speed_ok": feasible, "order": order,
                      "fit": {}, "values": {}, "frontier": frontier, "history": history, "probes": n_eval})
 
 
@@ -1824,8 +1897,11 @@ def stage_control(args, st, env, flags, affinity):
     low = st["arms"]["low"]
     units = st["inspect"]["units"]
     al = st["alloc"]
-    n_high = len(units) - len(al["low_units"])
-    budget = sum(units[u]["n"] for u in units if u not in set(al["low_units"]))
+    mid_units = set(al.get("mid_units", ()))
+    n_high = len(units) - len(al["low_units"]) - len(mid_units)
+    # the allocation's bytes over the all-low file, spent on random units at HIGH (a mid tier counts by its bytes)
+    budget = (size_of(st, set(al["low_units"]), low, mid_units, al.get("mid")) - size_of(st, set(units), low)) \
+        / ((BPW[HIGH] - BPW[low]) / 8)
     sets = {}
     for seed in range(1, args.control_n + 1):
         rng = random.Random(seed)
@@ -2077,7 +2153,8 @@ def stage_build(args, st, env, flags, affinity):
     al = st["alloc"]
     out = Path(args.out or (work / "final.gguf"))
     if not out.exists():
-        quantize(args, st, full_assign(st, set(al["low_units"]), low), low, out, "final")
+        quantize(args, st, full_assign(st, set(al["low_units"]), low, set(al.get("mid_units", ())), al.get("mid")), low, out,
+                 "final")
     hi_file = st["arms"]["arms"]["hi"]["file"]
     with GpuLock("v100quant-final", not args.no_lock):
         k = kld(args, st, env, out, "final")
@@ -2110,9 +2187,10 @@ def report(args, st):
     def ind_cols(k):   # "" when the run has no --indep-text terms
         return f" {num(k, 'i_mean', 5)} | {num(k, 'i_tv', 5)} |" if has_ind else ""
     ind_h, ind_s = (" indep KLD | indep TV |", "---|---|") if has_ind else ("", "")
+    mid = al.get("mid")
     L = [f"# v100quant report: {Path(args.src).name}", "",
-         f"Low type: **{low}** (IQ4_NL only if its tg is within {args.iq4nl_tol}% of Q4_1 and its KLD lower). High type: "
-         f"q8_0.", ""]
+         f"Low type: **{low}** (IQ4_NL only if its tg is within {args.iq4nl_tol}% of Q4_1 and its KLD lower). " +
+         (f"Mid type: **{mid}** (its tg within {args.mid_tol}% of the low arm's). " if mid else "") + "High type: q8_0.", ""]
     if has_chat:
         L += [f"Chat = mean first-token KL of the reply over {n_chat} self-generated user turns (vs the source), flips = "
               f"turns whose top first token changed.", ""]
@@ -2140,14 +2218,18 @@ def report(args, st):
               f"size {p['size'] / 1e9:.2f} GB. Speed target {'met' if b['tg'] >= (1 - args.max_slowdown / 100) * b['tg_hi'] else 'MISSED'} "
               f"(max slowdown {args.max_slowdown}%).", "",
           "## Units kept at q8_0 (most valuable first)", ""]
-    high = [u for u in al["order"] if u not in set(al["low_units"])]
+    mids = set(al.get("mid_units", ()))
+    high = [u for u in al["order"] if u not in set(al["low_units"]) and u not in mids]
     L.append(", ".join(high) if high else "(none)")
+    if mid:
+        L += ["", f"## Units at {mid} (most valuable first)", "", ", ".join(u for u in al["order"] if u in mids) or "(none)"]
     L += ["", "## Frontier (" + ("measured" if al.get("mode") == "progressive" else "predicted") + ")", "",
-          "| units high | size GB | KLD mean | TV | KLD 99.9% | tg |", "|---|---|---|---|---|---|"]
+          "| units high" + (f" + at {mid}" if mid else "") + " | size GB | KLD mean | TV | KLD 99.9% | tg |", "|---|---|---|---|---|---|"]
     fr = al["frontier"]
     step = max(1, len(fr) // 16)
     for f in fr[::step] + ([fr[-1]] if (len(fr) - 1) % step else []):
-        L.append(f"| {f['n']} | {f['size'] / 1e9:.2f} | {f['mean']:.5f} | {num(f, 'tv', 5)} | {num(f, 'p999', 4)} | {f['tg']:.1f} |")
+        L.append(f"| {f['n']}" + (f" + {f.get('n_mid', 0)}" if mid else "") + f" | {f['size'] / 1e9:.2f} | {f['mean']:.5f} | "
+                 f"{num(f, 'tv', 5)} | {num(f, 'p999', 4)} | {f['tg']:.1f} |")
     rt = st.d.get("router")
     if rt:
         L += ["", "## Router calibration", "",
@@ -2192,7 +2274,8 @@ def report(args, st):
                   f"{al.get('probes', 'n/a')} probes)", "",
               "| mix | units high | size GB | KLD mean | TV | KLD 99.9% |" + (" chat KL | flips |" if has_chat else "") + ind_h,
               "|---|---|---|---|---|---|" + ("---|---|" if has_chat else "") + ind_s,
-              f"| **allocation** (measured on the final file) | {len(units) - len(al['low_units'])} | {b['size'] / 1e9:.2f} | "
+              f"| **allocation** (measured on the final file) | {len(units) - len(al['low_units']) - len(mids)}"
+              + (f" + {len(mids)} at {mid}" if mid else "") + f" | {b['size'] / 1e9:.2f} | "
               f"{b['kld']['mean']:.5f} | {num(b['kld'], 'tv', 5)} | {b['kld']['p999']:.4f} |{chat_cols(b['kld'])}{ind_cols(b['kld'])}"]
         for name, c in ctl.items():
             L.append(f"| {name} | {c['n_high']} | {c['size'] / 1e9:.2f} | {c['kld']['mean']:.5f} | {num(c['kld'], 'tv', 5)} | "
@@ -2330,6 +2413,11 @@ def main():
     r.add_argument("--iq4nl", action=argparse.BooleanOptionalAction, default=True,
                    help="also build an all-IQ4_NL arm; it replaces Q4_1 as the low type only if no slower and better")
     r.add_argument("--iq4nl-tol", type=float, default=2.0, help="tg loss vs the Q4_1 arm that IQ4_NL may cost, percent")
+    r.add_argument("--mid", choices=["q5_0", "q5_1", "none"], default="q5_0",
+                   help="(--mode progressive) a type between the low type and Q8_0: an all-<mid> arm is built and measured "
+                        "too, and if its tg is within --mid-tol %% of the low arm and its score better, grow may raise each "
+                        "band to it, or to Q8_0, by measured gain per byte")
+    r.add_argument("--mid-tol", type=float, default=2.0, help="tg loss vs the low arm that the --mid type may cost, percent")
     r.add_argument("--no-lock", action="store_true", help="do not use the GPU 0-3 ticket queue")
     r.add_argument("--abliterate", action="store_true", help="heretic-style refusal ablation before quantizing")
     r.add_argument("--harmful", help="harmful prompts, one per line (abliterate)")

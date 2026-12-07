@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import v100quant as vq  # noqa: E402
 
 LOW = "q4_1"
+LOW_BPW = vq.BPW[LOW]
 LAYERS = 40
 UNITS = {}
 for l in range(LAYERS):
@@ -197,6 +198,46 @@ def main():
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         vq.SCORE_KEYS = keep
+    # --mid: a middle type. Unit cost at mid = f * its cost at low. f 0.5 at 0.5 bpw (q5_0) beats every full raise per
+    # byte, so the grow takes mid moves; lazy == exact on an additive model; the bytes follow the types; f 1 (useless) =
+    # the binary picks
+    MID = "q5_0"
+    tot = sum(weight(u) for u in UNITS)
+
+    def kf_mid(f):
+        def kf(raised):
+            return {"mean": 0.1 * sum(weight(u) * (f if raised.get(u) == MID else (0.0 if u in raised else 1.0))
+                                      for u in UNITS) / tot, "p999": 1.0}
+        return kf
+
+    def ev_mid(kf):
+        return lambda a, c: kf({**a, **{u: c.get("to", vq.HIGH) for u in c["units"]}})
+    hm, lm = {"mean": 0.0, "p999": 1.0}, {"mean": 0.1, "p999": 1.0}
+    cap = base + 0.3 * (base * (vq.BPW[vq.HIGH] - LOW_BPW) / LOW_BPW)
+    kf = kf_mid(0.5)
+    r_lazy, h_lazy = vq.grow_pick(UNITS, LOW, cands(4), base, hm, lm, cap, ev_mid(kf), 0.0, False, mid=MID)
+    r_ex, h_ex = vq.grow_pick(UNITS, LOW, cands(4), base, hm, lm, 1e12, ev_mid(kf), 0.0, True, mid=MID)
+    r_lz, h_lz = vq.grow_pick(UNITS, LOW, cands(4), base, hm, lm, 1e12, ev_mid(kf), 0.0, False, mid=MID)
+    r_bin, h_bin = vq.grow_pick(UNITS, LOW, cands(4), base, hm, lm, cap, ev_mid(kf), 0.0, False)
+    bytes_of = lambda r: base + sum(UNITS[u]["n"] * (vq.BPW[t] - LOW_BPW) for u, t in r.items()) / 8
+    n_mid = sum(t == MID for t in r_lazy.values())
+    seq = [(h["name"], h["to"]) for h in h_lazy]
+    print(f"mid f 0.5: {n_mid} units at {MID}, {len(r_lazy) - n_mid} high, KLD {kf(r_lazy)['mean']:.5f} vs binary "
+          f"{kf(r_bin)['mean']:.5f} at the same cap; uncapped lazy == exact {h_lz == h_ex}; "
+          f"first {seq[:3]}")
+    ok &= h_lz == h_ex and r_lz == r_ex and set(r_ex.values()) == {vq.HIGH} and len(r_ex) == len(UNITS)
+    ok &= abs(h_lazy[-1]["size"] - bytes_of(r_lazy)) < 1 and h_lazy[-1]["size"] <= cap
+    ok &= n_mid > 0 and kf(r_lazy)["mean"] < kf(r_bin)["mean"]
+    ok &= any(h["to"] == vq.HIGH and any(u in {x for g in h_lazy[:i] for x in g["units"]} for u in h["units"])
+              for i, h in enumerate(h_lazy))   # some units went low -> mid -> high
+    ks = [h["kld"]["mean"] for h in h_lazy]
+    ok &= all(x > y for x, y in zip(ks, ks[1:]))
+    kf1 = kf_mid(1.0)
+    r1, h1 = vq.grow_pick(UNITS, LOW, cands(4), base, hm, lm, cap, ev_mid(kf1), 0.0, False, mid=MID)
+    r0, h0 = vq.grow_pick(UNITS, LOW, cands(4), base, hm, lm, cap, ev_mid(kf1), 0.0, False)
+    print("mid f 1.0: same picks as without --mid", [h["name"] for h in h1] == [h["name"] for h in h0],
+          "types", sorted(set(r1.values())))
+    ok &= [h["name"] for h in h1] == [h["name"] for h in h0] and set(r1.values()) <= {vq.HIGH}
     print("ALL OK" if ok else "FAILED")
     sys.exit(0 if ok else 1)
 
