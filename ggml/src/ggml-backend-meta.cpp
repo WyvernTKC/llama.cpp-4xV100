@@ -2497,16 +2497,20 @@ static uint64_t ggml_backend_meta_ss_next_stamp(const ggml_backend_meta_ss_valid
 static void ggml_backend_meta_warm_split_state_srcs(
         ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor) {
     std::vector<std::pair<const ggml_tensor *, bool>> stack; // tensor, srcs already pushed
-    std::set<const ggml_tensor *> pushed;
+    std::set<const ggml_tensor *> done;                      // cached, or found to hold
 
     stack.emplace_back(tensor, false);
     while (!stack.empty()) {
         const ggml_tensor * t = stack.back().first;
         if (stack.back().second) {
             stack.pop_back();
-            if (t != tensor) {
+            if (t != tensor && done.insert(t).second) {
                 ggml_backend_meta_get_split_state(stc, t, /*assume_sync =*/ true);
             }
+            continue;
+        }
+        if (t != tensor && done.count(t) != 0) {
+            stack.pop_back(); // another consumer pushed it again above and it was cached there
             continue;
         }
         stack.back().second = true;
@@ -2515,14 +2519,15 @@ static void ggml_backend_meta_warm_split_state_srcs(
         }
         for (size_t i = 0; i < GGML_MAX_SRC; i++) {
             const ggml_tensor * src = t->src[i];
-            if (src == nullptr || src == t || !ggml_backend_buffer_is_meta(src->buffer)) {
+            if (src == nullptr || src == t || !ggml_backend_buffer_is_meta(src->buffer) || done.count(src) != 0) {
                 continue;
             }
             uint64_t stamp = 0;
-            if (ggml_backend_meta_ss_peek(nullptr, src, /*sync =*/ true, GGML_META_SS_DEP_RUN, 0, stamp, nullptr) == GGML_META_SS_VALID ||
-                    !pushed.insert(src).second) {
+            if (ggml_backend_meta_ss_peek(nullptr, src, /*sync =*/ true, GGML_META_SS_DEP_RUN, 0, stamp, nullptr) == GGML_META_SS_VALID) {
+                done.insert(src);
                 continue;
             }
+            // even if a sibling pushed it already: that entry is lower in the stack and would be cached after t
             stack.emplace_back(src, false);
         }
     }
@@ -3973,18 +3978,22 @@ static ggml_backend_meta_split_state ggml_backend_meta_plan_get(ggml_backend_met
     // The srcs without a buffer whose planned split does not hold first, deepest first, so that the derivation finds them
     //   planned and stays one level deep (see ggml_backend_meta_warm_split_state_srcs).
     std::vector<std::pair<const ggml_tensor *, bool>> stack; // tensor, srcs already pushed
-    std::set<const ggml_tensor *> pushed;
+    std::set<const ggml_tensor *> done;                      // planned, or found to hold
     stack.emplace_back(tensor, false);
     while (!stack.empty()) {
         const ggml_tensor * t = stack.back().first;
         if (stack.back().second) {
             stack.pop_back();
-            if (t != tensor) {
+            if (t != tensor && done.insert(t).second) {
                 uint64_t stamp_t = 0;
                 if (ggml_backend_meta_plan_peek(pc, t, stamp_t, nullptr) != GGML_META_SS_VALID) {
                     ggml_backend_meta_plan_refresh(pc, t, stamp_t);
                 }
             }
+            continue;
+        }
+        if (t != tensor && done.count(t) != 0) {
+            stack.pop_back(); // another consumer pushed it again above and it was planned there
             continue;
         }
         stack.back().second = true;
@@ -3993,13 +4002,16 @@ static ggml_backend_meta_split_state ggml_backend_meta_plan_get(ggml_backend_met
         }
         for (int i = 0; i <= GGML_MAX_SRC; i++) {
             const ggml_tensor * s = i < GGML_MAX_SRC ? t->src[i] : t->view_src;
-            if (s == nullptr || s == t || s->buffer != nullptr || !pushed.insert(s).second) {
+            if (s == nullptr || s == t || s->buffer != nullptr || done.count(s) != 0) {
                 continue;
             }
             uint64_t stamp_s = 0;
-            if (ggml_backend_meta_plan_peek(pc, s, stamp_s, nullptr) != GGML_META_SS_VALID) {
-                stack.emplace_back(s, false);
+            if (ggml_backend_meta_plan_peek(pc, s, stamp_s, nullptr) == GGML_META_SS_VALID) {
+                done.insert(s);
+                continue;
             }
+            // even if a sibling pushed it already: that entry is lower in the stack and would be planned after t
+            stack.emplace_back(s, false);
         }
     }
 
