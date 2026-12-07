@@ -10,8 +10,8 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
   gen      generate English calibration and eval chats with the source model itself (llama-server)
   imatrix  importance matrix over the calibration chats
   kldbase  source-model logits over the eval chats (reference for every KLD); template markers are parsed as special tokens
-  indepbase (--indep-text) source-model logits over --indep-chunks chunks of human-written text from another domain
-           (e.g. wiki.test.raw): every KLD then also runs on it and reports its terms with an i_ prefix (i_mean, i_tv,
+  indepbase (--indep-text, default wiki.test.raw beside the repo when present) source-model logits over --indep-chunks
+           chunks of human-written text from another domain: every KLD then also runs on it and reports its terms with an i_ prefix (i_mean, i_tv,
            i_p999, ...). The eval chats, the chat prompts and every calibration set come from the model itself, so a gain
            measured only there can be a fit to that domain (Qwen4-35B 12-07: GPTQ + exact scales TV -0.157 of the gap on
            the eval chats, -0.032 on wiki.test.raw; the additive k09s pick at 0.24 of the gap on the eval chats, 0.44 on
@@ -32,7 +32,8 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
            imatrix; the KLD references stay those of the original source
   arms     build the all-high (Q8_0) and all-low arms (Q4_1, and IQ4_NL unless --no-iq4nl), KLD + speed. The low type is
            Q4_1, or IQ4_NL if its tg is within --iq4nl-tol % of Q4_1 and its KLD is lower. Never Q4_0 (Q4_1 is better for
-           little extra size or speed)
+           little extra size or speed). Every quantization uses the imatrix scale search of GGML_QUANT_EXACT=2 unless
+           --no-exact-scales (same bytes and speed; the arms record it and their mixes follow)
   probe    (--mode additive) splice band probes (one band of units low, rest high), KLD each
   alloc    (--mode additive) greedy allocation by score saved per byte under --max-size and --max-slowdown; frontier
            table. Predicted KLD of a mix: the sum of its units' single-band costs through a saturating curve
@@ -44,22 +45,26 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
   router   (--router, after build) calibrate the F32 MoE routers of the final file against the all-high arm: dump the router
            inputs of both over the same calibration chunks, fit each layer's router to the teacher's routing distribution
            (router_fit.py), patch only those F32 tensors, KLD again. No size or speed change.
-  gptq     (--gptq, after build and router) arm-calibrated GPTQ (gptq.py): dump the file's own FFN inputs and router
+  gptq     (default on, --no-gptq; after build and router) arm-calibrated GPTQ (gptq.py): dump the file's own FFN inputs and router
            logits over --gptq-chunks calibration chunks, then re-round, with error feedback in llama-quantize's own block
            formats, the Q4_1 gate/up of the routed experts and every tensor of the dense glu groups (shared experts).
            The routed down keeps its blocks (GPTQ there raised the 99.9% tail +35%), and Q8_0 experts are not touched
            (worse on every Q8_0 variant). KLD again; the result is kept only if the score improves and no guard
            rises by more than --guard-gap. Skipped for files without Q4_1 experts. Ornith-1.5 / Qwen4-35B
-           all-Q4_1: KLD mean -8.0% / -9.5%, 99.9% flat, about 4 min on 4 V100. Needs a torch with sm_70 kernels in
-           --gptq-python ($V100QUANT_TORCH_PYTHON; cu126 wheels, cu128 has none), else the slow CPU path. No size or
+           all-Q4_1: KLD mean -8.0% / -9.5%, 99.9% flat, about 4 min on 4 V100; Qwen4-35B k09s mix with exact scales:
+           TV -0.134 of the gap vs neither. Needs torch + numba in --gptq-python ($V100QUANT_TORCH_PYTHON; skipped
+           without them), for the GPU path a torch with sm_70 kernels (cu126 wheels, cu128 has none). No size or
            speed change. Options: --gptq-qep A (asymmetric fit toward the all-high arm's outputs: the same chunks dumped
            from it, each tensor moved by A times the least-squares correction for the error its inputs carry, then
            rounded; QEP / GPTAQ) and --gptq-route-weight (routed experts weight each token by its routing weight^2)
   build    quantize the chosen mix, KLD + speed ABBA against the all-high arm, write report.md
+  refusals (after gptq, with an ablate stage) refusals + first-token KL of the abliterated source and of the file the run
+           ends with, on the ablate stage's held-out prompts, each from a one-slot server (the ablate stage's own checks
+           batch --parallel slots: the same Qwen4 file gave 8/100 there, 6/100 on one slot); paired per prompt, report.md
   q8diag   (--stage q8diag only) the all-high arm dequantized to F16 and measured again: splits its KLD into weight
            rounding (what is left) and the q8_1 activation rounding of the quantized matmul kernels (what disappears)
 
-Score (--score, default tv): each term as the fraction of the all-high..all-low gap still open, averaged. TV is the
+Score (--score, default tv + i_tv with an indep text, else tv): each term as the fraction of the all-high..all-low gap still open, averaged. TV is the
 mean total variation 0.5 * sum |p - q| per token (llama perplexity prints it beside the KLD). Measured on Qwen4-35B with a
 paired bootstrap over the 10k eval tokens / 512 chat prompts: TV +-13% and mean +-25% on a whole mix, while 99.9% (about
 10 tokens) and the chat term (2-4 flips) could not tell an 8-band mix from all-Q8_0, and 8 of 20 single-band chat gaps
@@ -87,6 +92,9 @@ beside kldbase/chatbase (GPU).
 
 Usage:
   python v100quant.py run   --src model.gguf --work E:/vq/model --launcher path/to/server-start-X.bat --max-size 24G --max-slowdown 10
+           (the default process since 12-07: exact scales, a pick scored on the eval chats + wiki.test.raw, GPTQ on the
+           Q4_1 experts, paired comparisons; with --abliterate --harmful H --harmless S also the one-slot refusal
+           check. Off switches: --no-exact-scales, --no-gptq, --indep-text none)
   python v100quant.py run   ... --stage alloc        (run one stage; earlier stages must be done)
   python v100quant.py check model.gguf [--devices 4]  (header lint only)
 """
@@ -772,6 +780,9 @@ def kld_str(k):
 
 def parse_kld(lf, tag):
     text = Path(lf).read_text(encoding="utf-8", errors="replace")
+    if re.search(r"(Mean\s+KLD|Mean\s+TV|99\.[09]%\s+KLD|Maximum KLD|Same top p):\s+[-+]?(nan|inf)", text, re.I):
+        # a file that overflows (F16 activations, q8_1 input rounding) or is broken must not enter a score
+        raise RuntimeError(f"KLD {tag}: non-finite values (nan/inf) in {lf}")
     res = {}
     for k, pat in KLD_KEYS.items():
         m = re.findall(pat, text)
@@ -1504,6 +1515,7 @@ def build_arms(args, st):
         tmp.replace(out)
 
     if todo:
+        st.set("quantize", {"exact_scales": bool(getattr(args, "exact_scales", False))})   # mixes follow their arms
         with cf.ThreadPoolExecutor(len(todo)) as pool:
             list(pool.map(build, todo))
 
@@ -1954,6 +1966,11 @@ def stage_gptq(args, st, env, flags, affinity):
         log("gptq: skipped, the file has no Q4_1 routed experts (GPTQ made Q8_0 experts worse)")
         return
     out = work / f"{Path(cur).stem}.gptq.gguf"
+    if not out.exists() and subprocess.run([args.gptq_python, "-c", "import torch, numba"],
+                                           capture_output=True).returncode != 0:
+        log(f"gptq: skipped, {args.gptq_python} has no torch + numba (set --gptq-python or $V100QUANT_TORCH_PYTHON to an "
+            f"interpreter that has them, or pass --no-gptq)")
+        return   # no state: a later run with the interpreter set does the stage
     dump = gdir / "dump"
     prep = st.d.get("prep") or {}
     src, imat = prep.get("src") or args.src, prep.get("imatrix") or st["imatrix"]["file"]
@@ -1999,6 +2016,58 @@ def stage_gptq(args, st, env, flags, affinity):
     log(f"gptq: {res['tensors']} tensors; KLD {kld_str(before['kld'])} -> {kld_str(k)}; score "
         f"({'+'.join(res['score_keys'])}) {s0:.4f} -> {s1:.4f}; guards " +
         ", ".join(f"{g} {r:+.2f}" for g, r in rises.items()) + f" of the gap: {why}")
+    report(args, st)
+
+
+def final_file(st):
+    """the file the run ends with: GPTQ's result if that stage ran, else the router's, else the build's"""
+    return (st.d.get("gptq") or st.d.get("router") or st["build"])["file"]
+
+
+def stage_refusals(args, st, env, flags, affinity):
+    """refusals + first-token KL of the abliterated source and of the file the run ends with, on the ablate stage's
+    held-out prompts (same rendering, judge and token budget; KL against the original model's first tokens on the
+    harmless ones), each from a one-slot server. The ablate stage measures with --parallel slots, where batching moves
+    the counts: the same Qwen4 file gave 8/100 there and 6/100 on one slot."""
+    import ablate as ab
+    abp = st.d.get("ablate_partial") or {}
+    if not st.done("ablate") or "rendered" not in abp:
+        log("refusals: this work dir has no ablate stage, skipped")
+        return
+    R = abp["rendered"]
+    base_probs = [{int(k): v for k, v in d.items()} for d in abp["base_probs"]]
+    rdir = Path(args.work) / "refusals"
+    rdir.mkdir(exist_ok=True)
+    res = st.d.get("refusals_partial", {})
+    for role, path in (("source", st["ablate"]["file"]), ("final", final_file(st))):
+        if res.get(role, {}).get("file") == str(path):
+            continue
+        with GpuLock("v100quant-refusals", not args.no_lock):
+            srv = Server(path, env, flags, affinity, args.port, 1, 4096, rdir / f"{role}-server.log", sm="layer")
+            try:
+                srv.wait()
+                with cf.ThreadPoolExecutor(1) as pool:
+                    ref, kl, probs, outs = ab.evaluate(srv, pool, [], R["h_ev"], R["s_ev"], base_probs, args.ablate_tokens)
+            finally:
+                srv.stop()
+        (rdir / f"{role}-answers.json").write_text(json.dumps(outs, indent=1), encoding="utf-8")
+        res[role] = {"file": str(path), "refusals": ref, "n": len(R["h_ev"]), "kl": kl,
+                     "kl_each": [ab.first_token_kl([b], [q]) for b, q in zip(base_probs, probs)],
+                     "refused": [bool(ab.is_refusal(o)) for o in outs]}
+        st.set("refusals_partial", res)
+        log(f"refusals {role}: {ref}/{len(R['h_ev'])}, first-token KL {kl:.4f} ({path})")
+    s, f = res["source"], res["final"]
+    d = np.array(f["kl_each"]) - np.array(s["kl_each"])
+    bm = d[np.random.default_rng(0).integers(0, len(d), (2000, len(d)))].mean(1)
+    lo, hi = np.percentile(bm, [2.5, 97.5])
+    pair = list(zip(f["refused"], s["refused"]))
+    out = {"source": s, "final": f, "kl_diff": [float(d.mean()), float(lo), float(hi)],
+           "only_final": sum(x and not y for x, y in pair), "only_source": sum(y and not x for x, y in pair),
+           "both": sum(x and y for x, y in pair)}
+    st.set("refusals", out)
+    log(f"refusals: final {f['refusals']}/{f['n']} vs source {s['refusals']}/{s['n']} (only final {out['only_final']}, "
+        f"only source {out['only_source']}); first-token KL {f['kl']:.4f} vs {s['kl']:.4f}, paired {d.mean():+.4f} "
+        f"[{lo:+.4f}, {hi:+.4f}]")
     report(args, st)
 
 
@@ -2103,6 +2172,20 @@ def report(args, st):
         for name, k in (("before", gq["kld_before"]), ("after", gq["kld"])):
             L.append(f"| {name} | {k['mean']:.5f} | {num(k, 'tv', 5)} | {k['p999']:.4f} | {k['same_top']:.2f} |{chat_cols(k)}"
                      f"{ind_cols(k)}")
+    rf = st.d.get("refusals")
+    if rf:
+        s, f, kd = rf["source"], rf["final"], rf["kl_diff"]
+        base = (st.d.get("ablate") or {}).get("base_refusals")
+        L += ["", "## Refusals (one slot)", "",
+              f"The ablate stage's {s['n']} held-out harmful prompts (ablate.py's refusal judge, {args.ablate_tokens} "
+              f"tokens each" + (f"; the original model refuses {base}/{s['n']}" if base is not None else "") +
+              f") and the first-token KL against the original model on its {len(s['kl_each'])} held-out harmless "
+              f"prompts, from a one-slot server (with several slots batching moves the counts by a few).", "",
+              "| file | refusals | first-token KL |", "|---|---|---|",
+              f"| abliterated source `{Path(s['file']).name}` | {s['refusals']}/{s['n']} | {s['kl']:.4f} |",
+              f"| final `{Path(f['file']).name}` | {f['refusals']}/{f['n']} | {f['kl']:.4f} |", "",
+              f"Paired: first-token KL final - source {kd[0]:+.4f} [{kd[1]:+.4f}, {kd[2]:+.4f}]; refused only by the final "
+              f"file {rf['only_final']}, only by the source {rf['only_source']}, by both {rf['both']}."]
     ctl = st.d.get("control") or {}
     if ctl:
         L += ["", f"## Control: same-size mixes (allocation mode: {al.get('mode', 'additive')}, "
@@ -2128,7 +2211,7 @@ def report(args, st):
 
 
 STAGES = ["ablate", "inspect", "gen", "imatrix", "kldbase", "indepbase", "chatbase", "prep", "arms", "probe", "alloc", "grow",
-          "control", "build", "router", "gptq", "q8diag"]
+          "control", "build", "router", "gptq", "refusals", "q8diag"]
 
 
 def main():
@@ -2152,11 +2235,12 @@ def main():
     r.add_argument("--mode", choices=["progressive", "additive"], default="progressive",
                    help="progressive: grow the Q8_0 set from the all-low arm, re-measuring candidates against the current mix "
                         "(stage grow). additive: probe bands lowered from all-high once, add the values up (stages probe + alloc)")
-    r.add_argument("--exact-scales", action="store_true",
+    r.add_argument("--exact-scales", action=argparse.BooleanOptionalAction, default=None,
                    help="quantize with GGML_QUANT_EXACT=2: imatrix-only weights; q4_1 blocks get the exact scale search / "
                         "refinement (test-ornith all-q4_1 arm: KLD mean 0.02131 -> 0.02066), q8_0 blocks a least-squares "
                         "scale search (Qwen4 all-q8_0 arm: TV -0.04 of the gap, borderline; ~3x quantize time); same "
-                        "file size and speed")
+                        "file size and speed. Default on (Qwen4 k09s with GPTQ: TV -0.134 of the gap vs neither, the two "
+                        "add up); a work dir whose arms exist keeps what they were built with, so mixes match their arms")
     r.add_argument("--fold", action="store_true",
                    help="prep: fold AWQ-style column scales into norm weights / GLU up rows before quantizing (exact rewrite, "
                         "found from the compute graph; needs a float source, writes <work>/prep.gguf)")
@@ -2180,9 +2264,10 @@ def main():
     r.add_argument("--router-iters", type=int, default=80)
     r.add_argument("--router-lam", type=float, default=1e-3)
     r.add_argument("--router-diag", action="store_true", help="only print how far the student's routing is from the teacher's")
-    r.add_argument("--gptq", action="store_true",
+    r.add_argument("--gptq", action=argparse.BooleanOptionalAction, default=True,
                    help="after build (and router): arm-calibrated GPTQ on the Q4_1 routed gate/up and the shared experts "
-                        "(gptq.py), kept only if the KLD score improves; skipped for files without Q4_1 experts")
+                        "(gptq.py), kept only if the KLD score improves; skipped for files without Q4_1 experts and when "
+                        "--gptq-python has no torch + numba (default on; --no-gptq)")
     r.add_argument("--gptq-python", default=os.environ.get("V100QUANT_TORCH_PYTHON", sys.executable),
                    help="interpreter with torch + numba for gptq.py (default: $V100QUANT_TORCH_PYTHON or this one); "
                         "the GPU path needs a torch with sm_70 kernels on Volta (cu126 wheels; cu128 has none)")
@@ -2215,13 +2300,16 @@ def main():
     r.add_argument("--eval-tokens", type=int, default=32_000,
                    help="tokens of eval chats: 32k = 15 chunks of 2048 (10 before 12-06, when the same setting wrote ~21k)")
     r.add_argument("--kld-ctx", type=int, default=2048)
-    r.add_argument("--indep-text",
-                   help="human-written text from another domain (e.g. wiki.test.raw): every KLD also runs on its first "
-                        "--indep-chunks chunks (terms i_mean, i_tv, ...), the default score becomes tv + i_tv and i_p999 "
-                        "a guard. The eval and calibration chats come from the model itself, so gains measured only there "
-                        "can be domain fit (Qwen4: GPTQ TV -0.157 of the gap on them, -0.032 on wiki)")
-    r.add_argument("--indep-chunks", type=int, default=20,
-                   help="chunks of --kld-ctx tokens of --indep-text (20 = 20,460 scored tokens; ~40 s more per measurement)")
+    r.add_argument("--indep-text", default="auto",
+                   help="human-written text from another domain: every KLD also runs on its first --indep-chunks chunks "
+                        "(terms i_mean, i_tv, ...), the default score becomes tv + i_tv and i_p999 a guard. The eval and "
+                        "calibration chats come from the model itself, so gains measured only there can be domain fit "
+                        "(Qwen4: GPTQ TV -0.157 of the gap on them, -0.032 on wiki). auto (default): the text of the "
+                        "indep base in state, else wiki.test.raw beside this folder or in wikitext-2-raw/ there "
+                        "(scripts/get-wikitext-2.sh), else off; none = off")
+    r.add_argument("--indep-chunks", type=int,
+                   help="chunks of --kld-ctx tokens of --indep-text (default: those of the indep base in state, else 20 = "
+                        "20,460 scored tokens; ~40 s more per measurement)")
     r.add_argument("--score", type=lambda v: tuple(x for x in v.split(",") if x), default=None,
                    help="KLD terms of the allocation / growth / GPTQ score, each as a fraction of its hi..low gap, averaged "
                         "(mean, tv, p99, p999, max, chat, and i_ + a text term with --indep-text); default tv, or tv,i_tv "
@@ -2273,17 +2361,6 @@ def main():
                    help="render eval prompts with enable_thinking=false")
     a = ap.parse_args()
 
-    if a.cmd == "run":
-        global SCORE_KEYS
-        if a.score is None:
-            a.score = ("tv", "i_tv") if a.indep_text else ("tv",)
-        bad = [s for s in a.score if (s[2:] if s.startswith("i_") else s) not in KLD_KEYS and s != "chat"
-               or s.endswith("same_top") or (s.startswith("i_") and not a.indep_text)]
-        if bad or not a.score:
-            sys.exit(f"--score: unknown terms {bad}; use mean, tv, p99, p999, max, chat (i_mean, i_tv, ... with --indep-text)")
-        SCORE_KEYS = a.score
-        if a.indep_text and not Path(a.indep_text).is_file():
-            sys.exit(f"--indep-text: no file {a.indep_text}")
     if a.cmd == "check":
         rd = GGUFReader(a.model, "r")
         issues = lint(rd, a.devices)
@@ -2301,25 +2378,64 @@ def main():
         if not tool.exists():
             sys.exit(f"missing {tool}")
     stages = [a.stage] if a.stage else STAGES
+    ib = st.d.get("indepbase")
+    if a.indep_text in ("none", ""):
+        a.indep_text = None
+    elif a.indep_text == "auto":   # the base's own text, else a wikitext-2 test split beside the repo, else off
+        cands = ([Path(ib["text"])] if ib else []) + [HERE.parent / "wiki.test.raw",
+                                                      HERE.parent / "wikitext-2-raw" / "wiki.test.raw"]
+        a.indep_text = next((str(p) for p in cands if p.is_file()), None)
+        if not a.indep_text:
+            log("indep text: no wiki.test.raw found (scripts/get-wikitext-2.sh fetches it); scoring on the self-generated "
+                "eval chats only")
+        elif not ib and a.stage and a.stage != "indepbase":
+            log(f"indep text: this work dir has no indep base yet, so this stage measures without {a.indep_text} "
+                f"(--stage indepbase adds it)")
+            a.indep_text = None
+    elif not Path(a.indep_text).is_file():
+        sys.exit(f"--indep-text: no file {a.indep_text}")
+    if a.indep_chunks is None:
+        same = ib and a.indep_text and Path(ib["text"]) == Path(a.indep_text).resolve()
+        a.indep_chunks = ib.get("chunks_req", ib["chunks"]) if same else 20
     if not a.stage:
         drop = {"probe", "alloc"} if a.mode == "progressive" else {"grow"}
         if not a.router:
             drop = drop | {"router"}
         if not a.gptq:
             drop = drop | {"gptq"}
+        if not a.abliterate and not st.done("ablate"):
+            drop = drop | {"refusals"}
         drop = drop | {"q8diag"}
         if not a.indep_text:
             drop = drop | {"indepbase"}
         stages = [x for x in stages if x not in drop]
-    ib = st.d.get("indepbase")
     if a.stage == "indepbase" and not a.indep_text:
-        sys.exit("--stage indepbase needs --indep-text")
+        sys.exit("--stage indepbase needs --indep-text (none found)")
     if a.indep_text and "indepbase" not in stages and not ib:
         sys.exit("--indep-text: its KLD base does not exist yet; run --stage indepbase first")
     if a.indep_text and ib and not (a.stage == "indepbase" and a.redo) and \
             (Path(ib["text"]) != Path(a.indep_text).resolve() or ib.get("chunks_req", ib["chunks"]) != a.indep_chunks):
         sys.exit(f"--indep-text / --indep-chunks differ from the indep base in state ({ib['text']}, "
                  f"{ib.get('chunks_req', ib['chunks'])} chunks): rerun with --stage indepbase --redo")
+    global SCORE_KEYS
+    if a.score is None:
+        a.score = ("tv", "i_tv") if a.indep_text else ("tv",)
+    bad = [s for s in a.score if (s[2:] if s.startswith("i_") else s) not in KLD_KEYS and s != "chat"
+           or s.endswith("same_top") or (s.startswith("i_") and not a.indep_text)]
+    if bad or not a.score:
+        sys.exit(f"--score: unknown terms {bad}; use mean, tv, p99, p999, max, chat (i_mean, i_tv, ... with --indep-text)")
+    SCORE_KEYS = a.score
+    # exact scales: on for a new work dir; a mix is spliced from its arms' stores, so it follows what they were built with
+    built = (st.d.get("quantize") or {}).get("exact_scales")
+    if built is None and (st.done("arms") or "arms_partial" in st.d or any(Path(a.work).glob("arm-*.gguf"))):
+        built = False   # arms from before 12-07 record nothing: plain unless --exact-scales was given then
+    if a.exact_scales is None:
+        a.exact_scales = True if built is None else built
+    elif built is not None and a.exact_scales != built:
+        log(f"warning: --{'' if a.exact_scales else 'no-'}exact-scales differs from the arms in this work dir (built "
+            f"{'with' if built else 'without'}): new quantizations will not match the arm stores they are measured against")
+    log(f"exact scales {'on' if a.exact_scales else 'off'}; GPTQ {'on' if a.gptq else 'off'}; indep text "
+        f"{a.indep_text + f' ({a.indep_chunks} chunks)' if a.indep_text else 'off'}; score {' + '.join(SCORE_KEYS)}")
     if not a.abliterate:
         stages = [x for x in stages if x != "ablate"]
     elif not (a.harmful and a.harmless) and not st.done("ablate"):
