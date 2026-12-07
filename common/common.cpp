@@ -1586,6 +1586,43 @@ std::string common_get_model_endpoint() {
     return endpoint;
 }
 
+// without snapshots a recurrent target saves a host checkpoint every draft round and restores + replays it on every
+// rejection; the n-gram drafters get them too (LLAMA_SPEC_NGRAM_RS=0: they take the checkpoints, as upstream)
+uint32_t common_params_speculative::need_n_rs_seq() const {
+    const char * env = getenv("LLAMA_SPEC_NGRAM_RS");
+    const bool ngram_rs = env == nullptr || atoi(env) != 0;
+
+    int32_t n = 0;
+    for (const auto t : types) {
+        switch (t) {
+            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+                n = std::max(n, draft.n_max);
+                break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+                n = std::max(n, ngram_rs ? (int32_t) ngram_simple.size_m : 0);
+                break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+                n = std::max(n, ngram_rs ? (int32_t) ngram_map_k.size_m : 0);
+                break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+                n = std::max(n, ngram_rs ? (int32_t) ngram_map_k4v.size_m : 0);
+                break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+                n = std::max(n, ngram_rs ? ngram_mod.n_max : 0);
+                break;
+            default:
+                break;
+        }
+    }
+
+    return (uint32_t) std::max(n, 0);
+}
+
 char * common_get_model_or_exit(int argc, char * argv[]) {
     if (argc > 1) {
         return argv[1];
