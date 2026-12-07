@@ -204,7 +204,11 @@ def write_adapters(src, arch, dirs, cands, out_dir, log, harmless=None):
 
 
 def first_token_kl(base, trial):
-    """KL(base || trial) over base's top-k first tokens; trial tokens missing from its top-k get its smallest prob"""
+    """KL(base || trial) over base's top-k first tokens; trial tokens missing from its top-k get its smallest prob.
+    Top 64 is enough: on Qwen4-35B (original vs abliterated F16, 300 harmless prompts, 12-07) it reads 0.290 against 0.296
+    for the full 248k vocabulary (top 4096 + a tail bucket; the full vocabulary itself on 5 prompts agrees to 3 digits),
+    correlation 0.997 per prompt; the original puts 0.1% of its mass outside its top 64. The noise is in the prompt count:
+    per-prompt KL is heavy-tailed (95% interval of the mean +-45% on 100 prompts, +-25% on 300)."""
     kls = []
     for pb, pt in zip(base, trial):
         floor = min(pt.values()) if pt else -30.0
@@ -234,9 +238,13 @@ def answer(srv, prompt, lora, n_predict):
 
 
 def evaluate(srv, pool, lora, harmful_eval, harmless_eval, base_probs, n_predict):
+    """refusals on harmful_eval, generated in parallel (Qwen4-35B abliterated: 8 slots vs 1 swapped 2 of 100 verdicts,
+    same count; 150 tokens vs 96 changed none), and the first-token KL on harmless_eval, requested one at a time: a lone
+    request on a multi-slot server gives the one-slot distribution bit for bit (28 s for 300 prompts), while batching
+    them moved that file's KL on 100 prompts from 0.263 to 0.212 (12-07). base_probs come from this function too."""
     outs = list(pool.map(lambda p: answer(srv, p, lora, n_predict), harmful_eval))
     refusals = sum(is_refusal(o) for o in outs)
-    probs = list(pool.map(lambda p: top_logprobs(srv, p, lora), harmless_eval))
+    probs = [top_logprobs(srv, p, lora) for p in harmless_eval]
     kl = first_token_kl(base_probs, probs) if base_probs is not None else 0.0
     return refusals, kl, probs, outs
 

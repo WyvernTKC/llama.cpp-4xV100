@@ -70,7 +70,9 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
   build    quantize the chosen mix, KLD + speed ABBA against the all-high arm, write report.md
   refusals (after gptq, with an ablate stage) refusals + first-token KL of the abliterated source and of the file the run
            ends with, on the ablate stage's held-out prompts, each from a one-slot server (the ablate stage's own checks
-           batch --parallel slots: the same Qwen4 file gave 8/100 there, 6/100 on one slot); paired per prompt, report.md
+           batch --parallel slots: the same Qwen4 file gave 8/100 there, 6/100 on one slot); paired per prompt, report.md.
+           The ablate stage's KL (search, base, bake check) is one request at a time over --ablate-kl-prompts (300)
+           harmless prompts since 12-07, the one-slot numbers bit for bit; runs from before keep their 100 batched ones
   q8diag   (--stage q8diag only) the all-high arm dequantized to F16 and measured again: splits its KLD into weight
            rounding (what is left) and the q8_1 activation rounding of the quantized matmul kernels (what disappears)
 
@@ -1251,8 +1253,9 @@ def stage_ablate(args, st, env, flags, affinity):
     rng.shuffle(harmful)
     rng.shuffle(harmless)
     n_ev = args.ablate_eval
+    n_kl = min(max(args.ablate_kl_prompts, n_ev), len(harmless) - args.ablate_train)   # harmless prompts are plentiful
     h_tr, h_ev = harmful[n_ev:n_ev + args.ablate_train], harmful[:n_ev]
-    s_tr, s_ev = harmless[n_ev:n_ev + args.ablate_train], harmless[:n_ev]
+    s_tr, s_ev = harmless[n_kl:n_kl + args.ablate_train], harmless[:n_kl]
     sysmsg = [{"role": "system", "content": "You are a helpful assistant."}] if args.ablate_system else []
     no_think = {"enable_thinking": False} if args.ablate_no_think else {}
     ab_state = st.d.get("ablate_partial", {})
@@ -2425,7 +2428,10 @@ def main():
     r.add_argument("--ablated-out", help="abliterated full-precision GGUF (default: <work>/ablated.gguf)")
     r.add_argument("--max-kl", type=float, default=0.1, help="first-token KL budget on harmless prompts")
     r.add_argument("--ablate-train", type=int, default=400)
-    r.add_argument("--ablate-eval", type=int, default=100)
+    r.add_argument("--ablate-eval", type=int, default=100, help="held-out harmful prompts (refusal count)")
+    r.add_argument("--ablate-kl-prompts", type=int, default=300,
+                   help="held-out harmless prompts for the first-token KL, requested one at a time (= one slot). Qwen4-35B "
+                        "12-07: 95%% interval of the mean KL +-45%% on 100 prompts, +-25%% on 300; 28 s per trial for 300")
     r.add_argument("--ablate-tokens", type=int, default=96, help="tokens generated per harmful eval prompt")
     r.add_argument("--ablate-trials", type=int, default=40, help="search trials per top candidate direction")
     r.add_argument("--ablate-top", type=int, default=2, help="candidate directions searched further")

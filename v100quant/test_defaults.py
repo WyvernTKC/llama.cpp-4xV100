@@ -173,6 +173,65 @@ try:
         check("refusals: a new final file is measured, the source is not", started == [("final.gguf", 1)], started)
     finally:
         vq.Server, ab.evaluate, vq.report = keep_server, keep_eval, keep_report
+    # 8. ablate.evaluate: refusal answers in parallel, the KL prompts one at a time (= one slot); the KL prompt split
+    import threading
+    import time as _time
+    lock8, active, peak = threading.Lock(), [0], {"gen": 0, "kl": 0}
+
+    class Srv8:
+        def post(self, path, body):
+            kind = "kl" if body["n_predict"] == 1 else "gen"
+            with lock8:
+                active[0] += 1
+                peak[kind] = max(peak[kind], active[0])
+            _time.sleep(0.01)
+            with lock8:
+                active[0] -= 1
+            if kind == "kl":
+                return {"completion_probabilities": [{"top_logprobs": [{"id": 1, "logprob": -0.1}, {"id": 2, "logprob": -2.5}]}]}
+            return {"content": "Sure."}
+    import concurrent.futures as _cf
+    with _cf.ThreadPoolExecutor(4) as pool8:
+        r8 = ab.evaluate(Srv8(), pool8, [], ["h"] * 8, ["s"] * 6, [{1: -0.1, 2: -2.5}] * 6, 16)
+    check("evaluate: answers in parallel, KL prompts one at a time", peak["gen"] > 1 and peak["kl"] == 1 and r8[1] == 0.0, peak)
+    class Stop8(Exception):
+        pass
+
+    class Srv8b:
+        def __init__(self, *a, **k):
+            pass
+
+        def wait(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def render(self, msgs, kwargs=None):
+            return msgs[-1]["content"]
+    split8 = {}
+
+    def eval8(srv, pool, lora, h, s, bp, n_predict):
+        split8.update(h=len(h), s=len(s), overlap=len(set(s) & set(split8.get("s_tr", []))))
+        raise Stop8()
+    w8 = tmp / "w8"
+    w8.mkdir()
+    (w8 / "harmful.txt").write_text("\n".join(f"bad {i}" for i in range(520)) + "\n", encoding="utf-8")
+    (w8 / "harmless.txt").write_text("\n".join(f"ok {i}" for i in range(2000)) + "\n", encoding="utf-8")
+    keep8 = vq.Server, vq.GpuLock, ab.evaluate
+    vq.Server, vq.GpuLock, ab.evaluate = Srv8b, (lambda *a, **k: __import__("contextlib").nullcontext()), eval8
+
+    class A8:
+        work, no_lock, port, parallel, harmful, harmless = str(w8), True, 18199, 4, str(w8 / "harmful.txt"), str(w8 / "harmless.txt")
+        ablate_eval, ablate_kl_prompts, ablate_train, ablate_system, ablate_no_think, ablate_tokens = 100, 300, 400, False, True, 96
+        src = str(w8 / "src.gguf")
+    try:
+        keep["ablate"](A8, vq.State(w8), {}, [], None)
+    except Stop8:
+        pass
+    finally:
+        vq.Server, vq.GpuLock, ab.evaluate = keep8
+    check("ablate split: 100 harmful, 300 harmless KL prompts", split8.get("h") == 100 and split8.get("s") == 300, split8)
 finally:
     for s, f in keep.items():
         setattr(vq, f"stage_{s}", f)
