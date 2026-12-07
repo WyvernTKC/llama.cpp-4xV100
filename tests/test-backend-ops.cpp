@@ -16729,9 +16729,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 16, 4, false, 64, 1, k));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 72, 1, k, {1, 1}, {1, 1}));
     }
-    // one token, rows of K 128 and q8_0 rows of K 64 (CUDA on Volta: the warp quantizes y together; rows of 8 ints, q4_0 /
-    //   q4_1 of K 128 and q8_0 of K 64, take 8 lanes), a last block of 8 rows
-    for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_1}) {
+    // one token, rows of K 128 and q8_0 rows of K 64 (CUDA on Volta: the warp quantizes y together; rows of 8 ints, q4 / q5
+    //   of K 128 and q8_0 of K 64, take 8 lanes), a last block of 8 rows
+    for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1}) {
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, false, 72, 1, 128));
     }
     for (int k : {64, 128}) {
@@ -18516,9 +18516,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_shexp(GGML_TYPE_Q8_0, 16, 8, 2048, 128, 1));
     test_cases.emplace_back(new test_moe_shexp(GGML_TYPE_Q8_0, 16, 8, 2048, 128, 2));
     test_cases.emplace_back(new test_moe_shexp(GGML_TYPE_Q8_0, 16, 8, 2048,  64, 1));
-    // q4_0 / q4_1 experts with a shared expert of their own type or q8_0 (a mixed file): the same launches at one token,
+    // q4_0 / q4_1 / q5_0 / q5_1 experts with a shared expert of their own type or q8_0 (a mixed file): the same launches at one token,
     //   rows of 128 or of a warp (K 384) for the experts' down projection, whose q8_0 sibling then runs on its own
-    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1 }) {
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1 }) {
         for (ggml_type type_sh : { type, GGML_TYPE_Q8_0 }) {
             for (int64_t n_ff : { 128, 384 }) {
                 for (int64_t n_tokens : { 1, 2 }) {
@@ -22147,7 +22147,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // the one-token down projection of those experts split 4 ways (K 128) and 8 ways (q8_0, K 64): rows of 8 ints take 8
     //   lanes on Volta
     for (auto [type_a, k] : std::vector<std::pair<ggml_type, int64_t>>{
-            {GGML_TYPE_Q8_0, 64}, {GGML_TYPE_Q8_0, 128}, {GGML_TYPE_Q4_0, 128}, {GGML_TYPE_Q4_1, 128}}) {
+            {GGML_TYPE_Q8_0, 64}, {GGML_TYPE_Q8_0, 128}, {GGML_TYPE_Q4_0, 128}, {GGML_TYPE_Q4_1, 128},
+            {GGML_TYPE_Q5_0, 128}, {GGML_TYPE_Q5_1, 128}}) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 2048, 1, k));
     }
     // the same split of Sage-A1.5 (Ornith's layout in F16) at decode and MTP-sized batches

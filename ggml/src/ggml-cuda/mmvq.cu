@@ -1554,10 +1554,12 @@ static __global__ void mul_mat_vec_q(
 #define MMVQ_SHORT_NWARPS 4
 #define MMVQ_SHORT_MAX_LANES (2*WARP_SIZE)
 
-// the types of quant_y: q8_0, and q4_0 / q4_1, whose dot products also read the sum of a q8_1 block: quantize_q8_1 sums
-//   its quants as ints, so the lanes of a block can add their parts in any order
+// the types of quant_y: q8_0, and q4_0 / q4_1 / q5_0 / q5_1, whose dot products also read the sum of a q8_1 block:
+//   quantize_q8_1 sums its quants as ints, so the lanes of a block can add their parts in any order. The q5 types share
+//   the q4 types' lane layout (qi 4, vdr 2: low nibbles kqs, kqs + 1, high nibbles kqs + 4, kqs + 5), plus the fifth bits
 static constexpr __host__ __device__ bool mmvq_quant_y_type(const ggml_type type) {
-    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1;
+    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 ||
+        type == GGML_TYPE_Q5_1;
 }
 
 // quant_y: the dot products of a lane of a short row (one of lanes) with the rows row0, row0 + row_step, ... below nrows_x.
@@ -1576,7 +1578,8 @@ static __device__ __forceinline__ void mmvq_quant_y_dot(float (&tmp)[rows_per_th
     constexpr bool q4  = type != GGML_TYPE_Q8_0;
     // the floats of the lane's ints kqs, kqs + 1 and for q4 those of their high nibbles, 16 floats on
     constexpr int  nf  = q4 ? 16 : 8;
-    static_assert(mmvq_quant_y_type(type) && vdr == 2 && qk == QK8_1, "quant_y is for q8_0, q4_0 and q4_1");
+    static_assert(mmvq_quant_y_type(type) && vdr == 2 && qk == QK8_1, "quant_y is for q8_0, q4_0, q4_1, q5_0 and q5_1");
+    static_assert(type == GGML_TYPE_Q8_0 || qi == 4, "the q4 / q5 lane layout");
 
     const int  kbx    = lane / (qi/vdr);
     const int  kqs    = vdr * (lane % (qi/vdr));
@@ -1703,13 +1706,36 @@ static __device__ __forceinline__ void mmvq_quant_y_dot(float (&tmp)[rows_per_th
                     v[l] = get_int_b2(bq4_0->qs, kqs + l);
                 }
                 tmp[i] += vec_dot_q4_0_q8_1_impl<vdr>(v, u, bq4_0->d, ds8);
-            } else {
+            } else if constexpr (type == GGML_TYPE_Q4_1) {
                 const block_q4_1 * bq4_1 = (const block_q4_1 *) vx + ib;
 #pragma unroll
                 for (int l = 0; l < vdr; ++l) {
                     v[l] = get_int_b4(bq4_1->qs, kqs + l);
                 }
                 tmp[i] += vec_dot_q4_1_q8_1_impl<vdr>(v, u, bq4_1->dm, ds8);
+            } else if constexpr (type == GGML_TYPE_Q5_0) {
+                // as vec_dot_q5_0_q8_1
+                const block_q5_0 * bq5_0 = (const block_q5_0 *) vx + ib;
+                const int qh = get_int_b2(bq5_0->qh, 0);
+                int vh[vdr];
+#pragma unroll
+                for (int l = 0; l < vdr; ++l) {
+                    v[l]  = get_int_b2(bq5_0->qs, kqs + l);
+                    vh[l] = qh >> (4 * (kqs + l));
+                }
+                tmp[i] += vec_dot_q5_0_q8_1_impl<vdr>(v, vh, u, bq5_0->d, ds8);
+            } else {
+                // as vec_dot_q5_1_q8_1
+                static_assert(type == GGML_TYPE_Q5_1, "q5_1");
+                const block_q5_1 * bq5_1 = (const block_q5_1 *) vx + ib;
+                const int qh = get_int_b4(bq5_1->qh, 0);
+                int vh[vdr];
+#pragma unroll
+                for (int l = 0; l < vdr; ++l) {
+                    v[l]  = get_int_b4(bq5_1->qs, kqs + l);
+                    vh[l] = qh >> (4 * (kqs + l));
+                }
+                tmp[i] += vec_dot_q5_1_q8_1_impl<vdr>(v, vh, u, bq5_1->dm, ds8);
             }
         }
     }
@@ -2058,12 +2084,14 @@ static int mmvq_short_quant_y_lanes(const mmvq_parameter_table_id table_id, cons
         case GGML_TYPE_Q8_0: return mmvq_short_lanes<GGML_TYPE_Q8_0>(table_id, ncols_x, ncols_dst, nsamples_dst, has_ids, plain);
         case GGML_TYPE_Q4_0: return mmvq_short_lanes<GGML_TYPE_Q4_0>(table_id, ncols_x, ncols_dst, nsamples_dst, has_ids, plain);
         case GGML_TYPE_Q4_1: return mmvq_short_lanes<GGML_TYPE_Q4_1>(table_id, ncols_x, ncols_dst, nsamples_dst, has_ids, plain);
+        case GGML_TYPE_Q5_0: return mmvq_short_lanes<GGML_TYPE_Q5_0>(table_id, ncols_x, ncols_dst, nsamples_dst, has_ids, plain);
+        case GGML_TYPE_Q5_1: return mmvq_short_lanes<GGML_TYPE_Q5_1>(table_id, ncols_x, ncols_dst, nsamples_dst, has_ids, plain);
         default:             return 0;
     }
 }
 
-// the types that take quant_y: q8_0, and with ids q4_0 / q4_1 (the experts' down projection of a mixed file, measured with
-//   ids only); GGML_CUDA_NO_MMVQ_Q4_QUANT_Y: q8_0 only, as before
+// the types that take quant_y: q8_0, and with ids q4_0 / q4_1 / q5_0 / q5_1 (the experts' down projection of a mixed file,
+//   measured with ids only); GGML_CUDA_NO_MMVQ_Q4_QUANT_Y: q8_0 only, as before
 static bool mmvq_quant_y_takes(const ggml_type type, const bool has_ids) {
     static const bool no_q4 = getenv("GGML_CUDA_NO_MMVQ_Q4_QUANT_Y") != nullptr;
     return type == GGML_TYPE_Q8_0 || (has_ids && !no_q4 && mmvq_quant_y_type(type));
@@ -2641,6 +2669,22 @@ static void mul_mat_vec_q_short_quant_y_launch(const ggml_type type, const ggml_
                 mul_mat_vec_q_short_launch<GGML_TYPE_Q4_1, true>(lanes, std::forward<Args>(args)...);
             }
             break;
+        case GGML_TYPE_Q5_0:
+            if (sib_type == GGML_TYPE_Q8_0) {
+                mul_mat_vec_q_short_launch<GGML_TYPE_Q5_0, true, false, GGML_TYPE_Q8_0>(lanes, std::forward<Args>(args)...);
+            } else {
+                GGML_ASSERT(sib_type == type);
+                mul_mat_vec_q_short_launch<GGML_TYPE_Q5_0, true>(lanes, std::forward<Args>(args)...);
+            }
+            break;
+        case GGML_TYPE_Q5_1:
+            if (sib_type == GGML_TYPE_Q8_0) {
+                mul_mat_vec_q_short_launch<GGML_TYPE_Q5_1, true, false, GGML_TYPE_Q8_0>(lanes, std::forward<Args>(args)...);
+            } else {
+                GGML_ASSERT(sib_type == type);
+                mul_mat_vec_q_short_launch<GGML_TYPE_Q5_1, true>(lanes, std::forward<Args>(args)...);
+            }
+            break;
         default:
             GGML_ABORT("no quant_y kernel for this type");
     }
@@ -3081,7 +3125,8 @@ bool ggml_cuda_mul_mat_vec_q_glu_sibling(const ggml_tensor * x, const ggml_tenso
         return sib->ne[0] == x->ne[0] && sib->ne[1] == x->ne[1] && sib->nb[1] == x->nb[1];
     }
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    return (x->type == GGML_TYPE_Q4_0 || x->type == GGML_TYPE_Q4_1) && sib->type == GGML_TYPE_Q8_0 &&
+    return (x->type == GGML_TYPE_Q4_0 || x->type == GGML_TYPE_Q4_1 || x->type == GGML_TYPE_Q5_0 || x->type == GGML_TYPE_Q5_1) &&
+        sib->type == GGML_TYPE_Q8_0 &&
         get_device_table_id(cc) == MMVQ_PARAMETERS_VOLTA && sib->ne[0] == x->ne[0] && sib->ne[1] == x->ne[1] &&
         sib->nb[1]/ggml_type_size(sib->type) == x->nb[1]/ggml_type_size(x->type) && sib->nb[0] == ggml_type_size(sib->type);
 }
@@ -3600,8 +3645,18 @@ static void ggml_cuda_mul_mat_vec_q_impl(
                     s01, stride_col_y, stride_col_dst, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
                     ids_stride, stream);
                 break;
+            case GGML_TYPE_Q5_0:
+                mul_mat_vec_q_glu_sibling_launch<GGML_TYPE_Q5_0>(src0->data, src1_q8_1, ids_d, fusion_local, dst_d, ne00, ne01,
+                    s01, stride_col_y, stride_col_dst, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                    ids_stride, stream);
+                break;
+            case GGML_TYPE_Q5_1:
+                mul_mat_vec_q_glu_sibling_launch<GGML_TYPE_Q5_1>(src0->data, src1_q8_1, ids_d, fusion_local, dst_d, ne00, ne01,
+                    s01, stride_col_y, stride_col_dst, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                    ids_stride, stream);
+                break;
             default:
-                GGML_ABORT("a sibling pair of another type beside q4_0 / q4_1 experts only");
+                GGML_ABORT("a sibling pair of another type beside q4_0 / q4_1 / q5_0 / q5_1 experts only");
         }
     } else {
         mul_mat_vec_q_switch_type(
