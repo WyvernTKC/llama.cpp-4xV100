@@ -10,6 +10,12 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
   gen      generate English calibration and eval chats with the source model itself (llama-server)
   imatrix  importance matrix over the calibration chats
   kldbase  source-model logits over the eval chats (reference for every KLD); template markers are parsed as special tokens
+  indepbase (--indep-text) source-model logits over --indep-chunks chunks of human-written text from another domain
+           (e.g. wiki.test.raw): every KLD then also runs on it and reports its terms with an i_ prefix (i_mean, i_tv,
+           i_p999, ...). The eval chats, the chat prompts and every calibration set come from the model itself, so a gain
+           measured only there can be a fit to that domain (Qwen4-35B 12-07: GPTQ + exact scales TV -0.157 of the gap on
+           the eval chats, -0.032 on wiki.test.raw; the additive k09s pick at 0.24 of the gap on the eval chats, 0.44 on
+           wiki). Arms measured before this stage get the i_ terms added
   chatbase first-token distributions of the source on --chat-prompts self-generated user turns (half short instructions,
            no-think, rendered with the launcher's template kwargs): every KLD then also reports the mean first-token KL of
            the reply ("chat") and the top-token flips (measured from a one-slot server: batching with other slots moves
@@ -64,12 +70,15 @@ table + LM head, per-layer table, shared experts, full attention) each raised th
 7.5+ in all four), while TV moved +0.004 on average. So the score is TV; the mean stays the headline number of every
 log and report. 99.9% and chat are guards (--guard-gap): reported everywhere, and a GPTQ step that raises one of them by
 more than that share of its gap is rejected. Results measured before the TV line score on mean alone.
+With --indep-text the default score is tv + i_tv (the two domains weigh the same) and i_p999 joins the guards; a
+comparison scores on the terms all its measurements carry, and stored measurements without the i_ terms are measured
+again when a stage resumes (grow cache, probes, controls, arms).
 Every measurement also keeps its per-token values (LLAMA_KLD_DUMP of llama perplexity: KLD, TV, same top) and per-prompt
 chat values in <work>/tok/<tag>.npz; paired() compares two measurements over the same tokens and prompts with a 64-token
 block bootstrap (GPTQ accept log, report). A guard counts as broken only when its paired interval is above zero too.
 
-Measuring (arms, probe, grow, control, build): every KLD is a perplexity job plus the chat prompts cut into slices for
-one-slot servers, and the jobs run at once on groups of GPUs that each hold the model (--gpu-groups, auto: as many as
+Measuring (arms, probe, grow, control, build): every KLD is a perplexity job (two with --indep-text) plus the chat
+prompts cut into slices for one-slot servers, and the jobs run at once on groups of GPUs that each hold the model (--gpu-groups, auto: as many as
 fit). One stream under -sm layer works one GPU at a time, so a group of one or two GPUs measures as fast as all four, and
 the per-prompt numbers do not depend on the group or the slicing. Mixes are not copied: each arm is cut once into one
 GGUF split per decision unit (<scratch>/store/<arm>), and a mix loads as one arm's split set with --shard splits of the
@@ -577,6 +586,50 @@ def stage_kldbase(args, st, env, flags, affinity):
     st.set("kldbase", {"file": str(base)})
 
 
+def stage_indepbase(args, st, env, flags, affinity):
+    """source-model logits over --indep-chunks chunks of --indep-text (human-written, another domain than the
+    self-generated eval chats); then the arms measured before it get the i_ terms, so their scores keep one term set"""
+    work = Path(args.work)
+    base = Path(args.scratch or args.work) / "kld-base-indep.bin"
+    lf = work / "indepbase.log"
+    lf.unlink(missing_ok=True)
+    with GpuLock("v100quant-indepbase", not args.no_lock):
+        run(ppl_args(args.src, args.kld_ctx, ["-f", args.indep_text, "--chunks", str(args.indep_chunks),
+                                              "--kl-divergence-base", base]), common_env(env), None, lf)
+    m = re.findall(r"calculating perplexity over (\d+) chunks", lf.read_text(encoding="utf-8", errors="replace"))
+    n = int(m[-1]) if m else args.indep_chunks
+    st.set("indepbase", {"file": str(base), "text": str(Path(args.indep_text).resolve()), "chunks_req": args.indep_chunks,
+                         "chunks": n, "tokens": n * (args.kld_ctx // 2 - 1)})
+    log(f"indepbase: {n} chunks of {Path(args.indep_text).name} ({n * (args.kld_ctx // 2 - 1)} scored tokens), "
+        f"{base.stat().st_size / 1e9:.1f} GB")
+    if st.done("arms"):
+        backfill_indep(args, st, env)
+
+
+def backfill_indep(args, st, env):
+    """add the i_ terms and their per-token arrays to the arms measured before the indep base existed"""
+    ar = st["arms"]
+    todo = [t for t, r in ar["arms"].items() if lacks_indep(args, st, r["kld"])]
+    if not todo:
+        return
+    with GpuLock("v100quant-indepbase", not args.no_lock):
+        ks = measure_many(args, st, env, [(ar["arms"][t]["file"], f"{t}-backfill") for t in todo], what=("indep",))
+    for t, k in zip(todo, ks):
+        kk = ar["arms"][t]["kld"]
+        tok = k.pop("tok", None)
+        kk.update(k)
+        if tok and kk.get("tok") and Path(kk["tok"]).exists():   # one npz per measurement: merge the i_ arrays in
+            with np.load(kk["tok"]) as z0, np.load(tok) as z1:
+                z = {n: z0[n] for n in z0.files}
+                z.update({n: z1[n] for n in z1.files})
+            np.savez(kk["tok"], **z)
+            Path(tok).unlink(missing_ok=True)
+        elif tok:   # measured before per-token dumps: the i_ arrays alone (paired then compares the i_ terms only)
+            kk["tok"] = tok
+        log(f"indepbase: arm {t} {kld_str(kk)}")
+    st.set("arms", ar)
+
+
 def first_token_probs(srv, prompts, n_par, n_probs=64):
     """top-n_probs log-probabilities of the first generated token for each rendered prompt"""
     def one(p):
@@ -708,7 +761,8 @@ def chat_probs_sliced(args, env, model, prompts):
 KLD_KEYS = {"mean": r"Mean\s+KLD:\s+([-\d.e]+)", "p99": r"99\.0%\s+KLD:\s+([-\d.e]+)", "p999": r"99\.9%\s+KLD:\s+([-\d.e]+)",
             "max": r"Maximum KLD:\s+([-\d.e]+)", "same_top": r"Same top p:\s+([\d.]+)", "tv": r"Mean\s+TV:\s+([-\d.e]+)"}
 KLD_OPTIONAL = {"tv"}   # printed by llama perplexity since 12-06
-KLD_SHOW = (("mean", "mean", 5), ("tv", "TV", 5), ("p999", "p99.9", 4), ("chat", "chat", 5))
+KLD_SHOW = (("mean", "mean", 5), ("tv", "TV", 5), ("p999", "p99.9", 4), ("chat", "chat", 5), ("i_mean", "indep mean", 5),
+            ("i_tv", "indep TV", 5))
 
 
 def kld_str(k):
@@ -823,23 +877,41 @@ def gpu_map(args, env, jobs, nbytes):
     return results
 
 
-def measure_many(args, st, env, items, on_done=None):
-    """KLD (+ chat term) of several models at once: items [(model, tag)] -> results in item order; on_done(i, result)
-    is called (under a lock) as each one completes, to save partial state. Each item is one perplexity job plus its chat
-    prompts in slices for one-slot servers (one slice, or one per GPU group when there are fewer items than groups);
-    gpu_map runs the jobs on groups that hold the largest item."""
+def indep_on(args, st):
+    """--indep-text given and its KLD base built: every measurement adds the i_ terms"""
+    return bool(getattr(args, "indep_text", None)) and st.done("indepbase")
+
+
+def indep_id(ib):
+    """which indep base a measurement's i_ terms came from (text and chunk count)"""
+    return f"{Path(ib['text']).name}:{ib['chunks']}"
+
+
+def lacks_indep(args, st, k):
+    """a stored measurement without i_ terms from the current indep base (taken before it existed, or against another
+    text / chunk count): measure it again, or scores mix term sets"""
+    return indep_on(args, st) and (k or {}).get("i_id") != indep_id(st["indepbase"])
+
+
+def measure_many(args, st, env, items, on_done=None, what=("ppl", "chat", "indep")):
+    """KLD (+ chat term, + the --indep-text terms) of several models at once: items [(model, tag)] -> results in item
+    order; on_done(i, result) is called (under a lock) as each one completes, to save partial state. Each item is one
+    perplexity job on the eval chats, one on the --indep-text slice (its terms prefixed i_) and its chat prompts in
+    slices for one-slot servers (one slice, or one per GPU group when there are fewer items than groups); gpu_map runs
+    the jobs on groups that hold the largest item. what: the parts to measure (backfill_indep measures only "indep")."""
     work = Path(args.work)
     cb = st.d.get("chatbase") or {}
     prompts, ref = [], []
-    if cb.get("n"):
+    if cb.get("n") and "chat" in what:
         d = json.loads(Path(cb["file"]).read_text(encoding="utf-8"))
         prompts, ref = d["prompts"], [{int(k): v for k, v in x.items()} for x in d["probs"]]
+    ib = st["indepbase"] if "indep" in what and indep_on(args, st) else None
     nbytes = max(model_bytes(m) for m, _ in items)
     n_groups = len(gpu_groups(args, env, nbytes))
     n_slices = min((n_groups if len(items) < n_groups else 1) if prompts else 0, len(prompts))
     step = -(-len(prompts) // max(n_slices, 1))
     parts = [{} for _ in items]
-    left = [1 + n_slices for _ in items]
+    left = [int("ppl" in what) + int(ib is not None) + n_slices for _ in items]
     out = [None] * len(items)
     lock = threading.Lock()
     tokdir = work / "tok"
@@ -851,8 +923,14 @@ def measure_many(args, st, env, items, on_done=None):
             left[i] -= 1
             if left[i]:
                 return
-            res, arrays = parts[i]["ppl"]
-            res = dict(res)
+            res, arrays = {}, {}
+            for part, pre in (("ppl", ""), ("indep", "i_")):
+                if part in parts[i]:
+                    r, a = parts[i][part]
+                    res.update({pre + k: v for k, v in r.items()})
+                    arrays = None if a is None or arrays is None else {**arrays, **{pre + k: v for k, v in a.items()}}
+            if "indep" in parts[i]:
+                res["i_id"] = indep_id(ib)
             if n_slices:
                 kls, flips = chat_kl_each(ref, [p for j in range(n_slices) for p in parts[i][j]])
                 m, nf = float(np.nanmean(kls)), int(flips.sum())
@@ -860,7 +938,7 @@ def measure_many(args, st, env, items, on_done=None):
                 res.update({"chat": m, "chat_flips": nf})
                 if arrays is not None:
                     arrays.update({"chat_kl": kls, "chat_flip": flips})
-            if arrays is not None:   # per-token / per-prompt values for paired comparisons (paired)
+            if arrays:   # per-token / per-prompt values for paired comparisons (paired)
                 f = tokdir / f"{items[i][1]}.npz"
                 np.savez(f, **arrays)
                 res["tok"] = str(f)
@@ -868,25 +946,25 @@ def measure_many(args, st, env, items, on_done=None):
             if on_done:
                 on_done(i, res)
 
-    def ppl_job(i):
+    def text_job(i, part, base, suffix):
         model, tag = items[i]
 
         def job(devs, slot):
             path, menv = model_cli(model)
-            lf = work / f"kld-{tag}.log"
+            lf = work / f"kld-{tag}{suffix}.log"
             lf.unlink(missing_ok=True)
-            dump = tokdir / f"{tag}.kldtok"
+            dump = tokdir / f"{tag}{suffix}.kldtok"
             dump.unlink(missing_ok=True)
             try:
-                run(ppl_args(path, args.kld_ctx, ["--kl-divergence-base", st["kldbase"]["file"], "--kl-divergence"]),
+                run(ppl_args(path, args.kld_ctx, ["--kl-divergence-base", base, "--kl-divergence"]),
                     {**common_env(env), **menv, "CUDA_VISIBLE_DEVICES": devs, "LLAMA_KLD_DUMP": str(dump)}, None, lf)
             except RuntimeError:
                 if oom_in(lf):
-                    raise GpuOOM(f"KLD {tag}")
+                    raise GpuOOM(f"KLD {tag}{suffix}")
                 raise
             arrays = read_kldtok(dump)
             dump.unlink(missing_ok=True)
-            finish(i, "ppl", (parse_kld(lf, tag), arrays))
+            finish(i, part, (parse_kld(lf, tag + suffix), arrays))
         return job
 
     def chat_job(i, j):
@@ -897,7 +975,11 @@ def measure_many(args, st, env, items, on_done=None):
 
     jobs = []
     for i in range(len(items)):
-        jobs += [ppl_job(i)] + [chat_job(i, j) for j in range(n_slices)]
+        if "ppl" in what:
+            jobs.append(text_job(i, "ppl", st["kldbase"]["file"], ""))
+        if ib is not None:
+            jobs.append(text_job(i, "indep", ib["file"], ".indep"))
+        jobs += [chat_job(i, j) for j in range(n_slices)]
     if len(items) > 1 or n_groups > 1:
         log(f"measuring {len(items)} models: {len(jobs)} jobs on {n_groups} GPU groups")
     gpu_map(args, env, jobs, nbytes)
@@ -932,24 +1014,36 @@ def load_tok(k):
 TOKEN_STATS = {"mean": ("kld", lambda x: x.mean(-1)), "tv": ("tv", lambda x: x.mean(-1)),
                "p99": ("kld", lambda x: np.quantile(x, 0.99, axis=-1)), "p999": ("kld", lambda x: np.quantile(x, 0.999, axis=-1)),
                "max": ("kld", lambda x: x.max(-1))}
+TOKEN_STATS.update({"i_" + k: ("i_" + c, f) for k, (c, f) in list(TOKEN_STATS.items())})   # --indep-text terms
 
 
 def paired(a, b, hi, lo, keys, n_boot=2000, block=64, seed=0):
     """paired comparison of two measurements over the same eval tokens and chat prompts: {term: (a - b, low, high)} as
     fractions of the term's hi..lo gap with a 95% bootstrap interval (64-token moving blocks for the text terms, prompts
-    for chat), plus "score" over the score terms among keys. None when either lacks per-token values."""
+    for chat, the same over the --indep-text tokens for the i_ terms), plus "score" over the score terms among keys (the
+    two texts' resamples are independent, so their average is resampled draw by draw). None when either lacks per-token
+    values."""
     ta, tb = load_tok(a), load_tok(b)
-    if ta is None or tb is None or ta["kld"].shape != tb["kld"].shape:
+    if ta is None or tb is None:
         return None
-    n = ta["kld"].size
     rng = np.random.default_rng(seed)
-    starts = rng.integers(0, max(n - block, 0) + 1, size=(n_boot, max(1, n // block)))
-    tix = (starts[:, :, None] + np.arange(min(block, n))[None, None, :]).reshape(n_boot, -1)
-    has_chat = all("chat_kl" in t for t in (ta, tb)) and ta["chat_kl"].shape == tb["chat_kl"].shape and ta["chat_kl"].size
+
+    def block_ix(n):
+        starts = rng.integers(0, max(n - block, 0) + 1, size=(n_boot, max(1, n // block)))
+        return (starts[:, :, None] + np.arange(min(block, n))[None, None, :]).reshape(n_boot, -1)
+
+    def both(col):   # the column in both measurements, same length, not empty
+        return all(col in t for t in (ta, tb)) and ta[col].shape == tb[col].shape and ta[col].size > 0
+    has_txt, has_chat, has_ind = both("kld"), both("chat_kl"), both("i_kld")   # an arm backfilled with i_ only: no kld
+    if not (has_txt or has_ind):
+        return None
+    tix = block_ix(ta["kld"].size) if has_txt else None
     pix = rng.integers(0, ta["chat_kl"].size, size=(n_boot, ta["chat_kl"].size)) if has_chat else None
+    iix = block_ix(ta["i_kld"].size) if has_ind else None   # drawn after the others: older comparisons do not move
     out, boots = {}, {}
     for key in keys:
-        if key not in hi or key not in lo or (key == "chat" and not has_chat) or (key != "chat" and key not in TOKEN_STATS):
+        if key not in hi or key not in lo or (key == "chat" and not has_chat) or (key != "chat" and key not in TOKEN_STATS) \
+                or (key.startswith("i_") and not has_ind) or (key != "chat" and not key.startswith("i_") and not has_txt):
             continue
         g = max(lo[key] - hi[key], 1e-12)
         if key == "chat":
@@ -958,7 +1052,7 @@ def paired(a, b, hi, lo, keys, n_boot=2000, block=64, seed=0):
         else:
             col, f = TOKEN_STATS[key]
             stat = lambda t, ix, col=col, f=f: f(t[col] if ix is None else t[col][ix])
-            ix = tix
+            ix = iix if key.startswith("i_") else tix
         d = float(stat(ta, None) - stat(tb, None)) / g
         db = (stat(ta, ix) - stat(tb, ix)) / g
         boots[key] = db
@@ -1420,11 +1514,11 @@ def stage_arms(args, st, env, flags, affinity):
     res = st.d.get("arms_partial", {})
     build_arms(args, st)
     with GpuLock("v100quant-arms", not args.no_lock):
-        new = [t for t in tags if t not in res]
+        new = [t for t in tags if t not in res or lacks_indep(args, st, res[t]["kld"])]
 
         def done(i, k):
             out = work / f"arm-{new[i]}.gguf"
-            res[new[i]] = {"file": str(out), "kld": k, "size": out.stat().st_size}
+            res[new[i]] = {**res.get(new[i], {}), "file": str(out), "kld": k, "size": out.stat().st_size}   # keeps a bench
             st.set("arms_partial", res)
 
         if new:
@@ -1459,7 +1553,7 @@ def bands(st, band):
 def stage_probe(args, st, env, flags, affinity):
     low = st["arms"]["low"]
     res = st.d.get("probe_partial", {})
-    todo = [b for b in bands(st, args.band) if b["name"] not in res]
+    todo = [b for b in bands(st, args.band) if b["name"] not in res or lacks_indep(args, st, res[b["name"]]["kld"])]
     if todo:
         hi_s, lo_s = stores(args, st, ["hi", low])
         with GpuLock("v100quant-probe", not args.no_lock):
@@ -1470,13 +1564,14 @@ def stage_probe(args, st, env, flags, affinity):
     st.set("probe", res)
 
 
-SCORE_KEYS = ("tv",)              # --score
-GUARD_KEYS = ("p999", "chat")     # reported; a GPTQ step may not raise them by more than --guard-gap of their gap
+SCORE_KEYS = ("tv",)                    # --score (tv + i_tv with --indep-text)
+GUARD_KEYS = ("p999", "chat", "i_p999")  # reported; a GPTQ step may not raise them by more than --guard-gap of their gap
 
 
 def shown_keys():
-    """the terms a paired comparison reports: mean, TV, p99, the score terms and the guards"""
-    return tuple(dict.fromkeys(("mean", "tv", "p99") + tuple(SCORE_KEYS) + GUARD_KEYS))
+    """the terms a paired comparison reports: mean, TV, p99 (and their --indep-text twins), the score terms and the
+    guards; terms a measurement lacks are skipped"""
+    return tuple(dict.fromkeys(("mean", "tv", "p99", "i_mean", "i_tv") + tuple(SCORE_KEYS) + GUARD_KEYS))
 
 
 def score_keys(*ks):
@@ -1576,9 +1671,10 @@ def stage_alloc(args, st):
 # progressive allocation: grow from the all-low arm, re-measuring every candidate against the current mix
 
 
-def gap_score(k, hi, lo):
-    """fraction of the hi..lo gap still open, averaged over the score terms: 1 = as bad as all-low, 0 = as good as all-high"""
-    keys = score_keys(k, hi, lo)
+def gap_score(k, hi, lo, keys=None):
+    """fraction of the hi..lo gap still open, averaged over the score terms: 1 = as bad as all-low, 0 = as good as all-high.
+    keys: the terms to use (two scores that are subtracted must share them: score_keys of all four measurements)"""
+    keys = keys or score_keys(k, hi, lo)
     return sum((k[s] - hi[s]) / max(lo[s] - hi[s], 1e-12) for s in keys) / len(keys)
 
 
@@ -1627,7 +1723,8 @@ def grow_pick(units, low, cands, start, hik, lok, max_size, evaluate, min_gain=0
             ks = evaluate_many(accepted, [b[1] for b in batch]) if len(batch) > 1 else [evaluate(accepted, c)]
             for (n2, c2), k in zip(batch, ks):
                 ex2 = nbytes(c2["units"])
-                gain = gap_score(cur, hik, lok) - gap_score(k, hik, lok)
+                sk = score_keys(cur, k, hik, lok)
+                gain = gap_score(cur, hik, lok, sk) - gap_score(k, hik, lok, sk)
                 if log_fn:
                     log_fn(f"  {n2}: gain {gain:+.4f} of the gap ({gain / ex2 * 1e9:+.5f} per GB), KLD mean {k['mean']:.5f}")
                 heapq.heappush(heap, (-gain if per_band else -gain / ex2, n2, len(history), {**c2, "kld": k, "gain": gain}))
@@ -1663,7 +1760,7 @@ def stage_grow(args, st, env, flags, affinity):
 
     def evaluate_many(accepted, cs):
         keys = [",".join(sorted(accepted)) + "|" + c["name"] for c in cs]
-        todo = [(k, c) for k, c in zip(keys, cs) if k not in cache]
+        todo = [(k, c) for k, c in zip(keys, cs) if k not in cache or lacks_indep(args, st, cache[k])]
         if todo:
             if not locked:
                 locked.append(stack.enter_context(GpuLock("v100quant-grow", not args.no_lock)))
@@ -1732,7 +1829,7 @@ def stage_control(args, st, env, flags, affinity):
         chosen, *_ = additive_choice(args, st)
         sets["additive"] = set(units) - chosen
     res = st.d.get("control_partial", {})
-    todo = [k for k in sets if k not in res]
+    todo = [k for k in sets if k not in res or lacks_indep(args, st, res[k]["kld"])]
     if todo:
         lo_s, hi_s = stores(args, st, [low, "hi"])
         with GpuLock("v100quant-control", not args.no_lock):
@@ -1878,6 +1975,9 @@ def stage_gptq(args, st, env, flags, affinity):
         shutil.rmtree(tdump, ignore_errors=True)
     check_types(out)
     with GpuLock("v100quant-gptq-k", not args.no_lock):
+        if lacks_indep(args, st, before["kld"]):   # measured before --indep-text: again, so both sides carry the i_ terms
+            before["kld"] = kld(args, st, env, cur, f"{Path(cur).stem}-indep")
+            st.set("router" if st.d.get("router") else "build", before)
         k = kld(args, st, env, out, "gptq")
     arms, low = st["arms"]["arms"], st["arms"]["low"]
     s0, s1 = (gap_score(x, arms["hi"]["kld"], arms[low]["kld"]) for x in (before["kld"], k))
@@ -1935,23 +2035,33 @@ def report(args, st):
 
     def num(k, s, d):   # a KLD term, or - when the measurement predates it
         return f"{k[s]:.{d}f}" if s in k else "-"
+    ib = st.d.get("indepbase")
+    has_ind = "i_tv" in b["kld"]
+
+    def ind_cols(k):   # "" when the run has no --indep-text terms
+        return f" {num(k, 'i_mean', 5)} | {num(k, 'i_tv', 5)} |" if has_ind else ""
+    ind_h, ind_s = (" indep KLD | indep TV |", "---|---|") if has_ind else ("", "")
     L = [f"# v100quant report: {Path(args.src).name}", "",
          f"Low type: **{low}** (IQ4_NL only if its tg is within {args.iq4nl_tol}% of Q4_1 and its KLD lower). High type: "
          f"q8_0.", ""]
     if has_chat:
         L += [f"Chat = mean first-token KL of the reply over {n_chat} self-generated user turns (vs the source), flips = "
               f"turns whose top first token changed.", ""]
+    if has_ind and ib:
+        L += [f"Indep = KLD mean and TV against the source on {ib['chunks']} chunks of {Path(ib['text']).name} "
+              f"(--indep-text: human-written, another domain than the self-generated eval chats).", ""]
     L += [f"Score: {' + '.join(score_keys(b['kld'], *(r['kld'] for r in arms.values())))} as fractions of the all-high.."
           f"all-low gap; guards (reported, GPTQ may not raise them by more than {args.guard_gap} of their gap): "
           f"{', '.join(GUARD_KEYS)}. TV = mean total variation per token.", ""]
-    L += ["| file | size GB | KLD mean | TV | KLD 99.9% | same top % |" + (" chat KL | flips |" if has_chat else "") + " tg t/s | pp t/s |",
-          "|---|---|---|---|---|---|" + ("---|---|" if has_chat else "") + "---|---|"]
+    L += ["| file | size GB | KLD mean | TV | KLD 99.9% | same top % |" + (" chat KL | flips |" if has_chat else "") + ind_h +
+          " tg t/s | pp t/s |", "|---|---|---|---|---|---|" + ("---|---|" if has_chat else "") + ind_s + "---|---|"]
     for tag, r in arms.items():
         L.append(f"| arm {tag} | {r['size'] / 1e9:.2f} | {r['kld']['mean']:.5f} | {num(r['kld'], 'tv', 5)} | {r['kld']['p999']:.4f} | "
-                 f"{r['kld']['same_top']:.2f} |{chat_cols(r['kld'])} {r['bench']['tg']:.1f} | {r['bench']['pp']:.0f} |")
+                 f"{r['kld']['same_top']:.2f} |{chat_cols(r['kld'])}{ind_cols(r['kld'])} {r['bench']['tg']:.1f} | "
+                 f"{r['bench']['pp']:.0f} |")
     L.append(f"| **final** | {b['size'] / 1e9:.2f} | {b['kld']['mean']:.5f} | {num(b['kld'], 'tv', 5)} | {b['kld']['p999']:.4f} | "
              f"{b['kld']['same_top']:.2f} |"
-             f"{chat_cols(b['kld'])} {b['tg']:.1f} (hi {b['tg_hi']:.1f}, {100 * (b['tg'] / b['tg_hi'] - 1):+.1f}%) | {b['pp']:.0f} |")
+             f"{chat_cols(b['kld'])}{ind_cols(b['kld'])} {b['tg']:.1f} (hi {b['tg_hi']:.1f}, {100 * (b['tg'] / b['tg_hi'] - 1):+.1f}%) | {b['pp']:.0f} |")
     pc = paired(b["kld"], arms["hi"]["kld"], arms["hi"]["kld"], arms[low]["kld"], shown_keys())
     if pc:
         L += ["", "Final vs the all-high arm, paired over the same tokens / prompts (fractions of the all-high..all-low gap, "
@@ -1988,36 +2098,37 @@ def report(args, st):
               f"**{'kept' if gq['kept'] else 'rejected'}** (score {gq['score_before']:.4f} -> {gq['score']:.4f}"
               + (f"; guard {', '.join(gq['guards_broken'])} broken" if gq.get("guards_broken") else "") + "), "
               f"file `{gq['gptq_file']}`." + (f" Paired, after - before: {paired_str(gq['paired'])}." if gq.get("paired") else ""), "",
-              "| | KLD mean | TV | KLD 99.9% | same top % |" + (" chat KL | flips |" if has_chat else ""),
-              "|---|---|---|---|---|" + ("---|---|" if has_chat else "")]
+              "| | KLD mean | TV | KLD 99.9% | same top % |" + (" chat KL | flips |" if has_chat else "") + ind_h,
+              "|---|---|---|---|---|" + ("---|---|" if has_chat else "") + ind_s]
         for name, k in (("before", gq["kld_before"]), ("after", gq["kld"])):
-            L.append(f"| {name} | {k['mean']:.5f} | {num(k, 'tv', 5)} | {k['p999']:.4f} | {k['same_top']:.2f} |{chat_cols(k)}")
+            L.append(f"| {name} | {k['mean']:.5f} | {num(k, 'tv', 5)} | {k['p999']:.4f} | {k['same_top']:.2f} |{chat_cols(k)}"
+                     f"{ind_cols(k)}")
     ctl = st.d.get("control") or {}
     if ctl:
         L += ["", f"## Control: same-size mixes (allocation mode: {al.get('mode', 'additive')}, "
                   f"{al.get('probes', 'n/a')} probes)", "",
-              "| mix | units high | size GB | KLD mean | TV | KLD 99.9% |" + (" chat KL | flips |" if has_chat else ""),
-              "|---|---|---|---|---|---|" + ("---|---|" if has_chat else ""),
+              "| mix | units high | size GB | KLD mean | TV | KLD 99.9% |" + (" chat KL | flips |" if has_chat else "") + ind_h,
+              "|---|---|---|---|---|---|" + ("---|---|" if has_chat else "") + ind_s,
               f"| **allocation** (measured on the final file) | {len(units) - len(al['low_units'])} | {b['size'] / 1e9:.2f} | "
-              f"{b['kld']['mean']:.5f} | {num(b['kld'], 'tv', 5)} | {b['kld']['p999']:.4f} |{chat_cols(b['kld'])}"]
+              f"{b['kld']['mean']:.5f} | {num(b['kld'], 'tv', 5)} | {b['kld']['p999']:.4f} |{chat_cols(b['kld'])}{ind_cols(b['kld'])}"]
         for name, c in ctl.items():
             L.append(f"| {name} | {c['n_high']} | {c['size'] / 1e9:.2f} | {c['kld']['mean']:.5f} | {num(c['kld'], 'tv', 5)} | "
-                     f"{c['kld']['p999']:.4f} |{chat_cols(c['kld'])}")
+                     f"{c['kld']['p999']:.4f} |{chat_cols(c['kld'])}{ind_cols(c['kld'])}")
     if al.get("history"):
         L += ["", "## Growth steps (progressive)", "",
-              "| step | candidate | units | gap closed | KLD mean | TV |" + (" chat KL | flips |" if has_chat else "") + " size GB |",
-              "|---|---|---|---|---|---|" + ("---|---|" if has_chat else "") + "---|"]
+              "| step | candidate | units | gap closed | KLD mean | TV |" + (" chat KL | flips |" if has_chat else "") + ind_h +
+              " size GB |", "|---|---|---|---|---|---|" + ("---|---|" if has_chat else "") + ind_s + "---|"]
         for i, h in enumerate(al["history"], 1):
             L.append(f"| {i} | {h['name']} | {len(h['units'])} | {h['gain']:.4f} | {h['kld']['mean']:.5f} | {num(h['kld'], 'tv', 5)} |"
-                     f"{chat_cols(h['kld'])} {h['size'] / 1e9:.2f} |")
+                     f"{chat_cols(h['kld'])}{ind_cols(h['kld'])} {h['size'] / 1e9:.2f} |")
     L += ["", "## Lint of the source", ""] + [f"- {i}" for i in st["inspect"]["issues"][:40]]
     _ = units
     (work / "report.md").write_text("\n".join(L) + "\n", encoding="utf-8")
     log(f"report -> {work / 'report.md'}")
 
 
-STAGES = ["ablate", "inspect", "gen", "imatrix", "kldbase", "chatbase", "prep", "arms", "probe", "alloc", "grow", "control", "build",
-          "router", "gptq", "q8diag"]
+STAGES = ["ablate", "inspect", "gen", "imatrix", "kldbase", "indepbase", "chatbase", "prep", "arms", "probe", "alloc", "grow",
+          "control", "build", "router", "gptq", "q8diag"]
 
 
 def main():
@@ -2104,12 +2215,20 @@ def main():
     r.add_argument("--eval-tokens", type=int, default=32_000,
                    help="tokens of eval chats: 32k = 15 chunks of 2048 (10 before 12-06, when the same setting wrote ~21k)")
     r.add_argument("--kld-ctx", type=int, default=2048)
-    r.add_argument("--score", type=lambda v: tuple(x for x in v.split(",") if x), default=("tv",),
+    r.add_argument("--indep-text",
+                   help="human-written text from another domain (e.g. wiki.test.raw): every KLD also runs on its first "
+                        "--indep-chunks chunks (terms i_mean, i_tv, ...), the default score becomes tv + i_tv and i_p999 "
+                        "a guard. The eval and calibration chats come from the model itself, so gains measured only there "
+                        "can be domain fit (Qwen4: GPTQ TV -0.157 of the gap on them, -0.032 on wiki)")
+    r.add_argument("--indep-chunks", type=int, default=20,
+                   help="chunks of --kld-ctx tokens of --indep-text (20 = 20,460 scored tokens; ~40 s more per measurement)")
+    r.add_argument("--score", type=lambda v: tuple(x for x in v.split(",") if x), default=None,
                    help="KLD terms of the allocation / growth / GPTQ score, each as a fraction of its hi..low gap, averaged "
-                        "(mean, tv, p99, p999, max, chat); default tv (the mean follows a few knife-edge tokens)")
+                        "(mean, tv, p99, p999, max, chat, and i_ + a text term with --indep-text); default tv, or tv,i_tv "
+                        "with --indep-text (the mean follows a few knife-edge tokens)")
     r.add_argument("--guard-gap", type=float, default=0.5,
-                   help="GPTQ is rejected when it raises p99.9 or chat by more than this share of their hi..low gap, even "
-                        "if the score improves (Qwen4 noise: whole-mix 95%% intervals reach about 0.3); 0 = off")
+                   help="GPTQ is rejected when it raises p99.9, chat or i_p999 by more than this share of their hi..low gap, "
+                        "even if the score improves (Qwen4 noise: whole-mix 95%% intervals reach about 0.3); 0 = off")
     r.add_argument("--chat-prompts", type=int, default=512,
                    help="self-generated user turns (half of them one-sentence instructions) whose first reply token is scored "
                         "in every KLD (0 = text KLD only)")
@@ -2156,10 +2275,15 @@ def main():
 
     if a.cmd == "run":
         global SCORE_KEYS
-        bad = [s for s in a.score if s not in KLD_KEYS and s != "chat" or s == "same_top"]
+        if a.score is None:
+            a.score = ("tv", "i_tv") if a.indep_text else ("tv",)
+        bad = [s for s in a.score if (s[2:] if s.startswith("i_") else s) not in KLD_KEYS and s != "chat"
+               or s.endswith("same_top") or (s.startswith("i_") and not a.indep_text)]
         if bad or not a.score:
-            sys.exit(f"--score: unknown terms {bad}; use mean, tv, p99, p999, max, chat")
+            sys.exit(f"--score: unknown terms {bad}; use mean, tv, p99, p999, max, chat (i_mean, i_tv, ... with --indep-text)")
         SCORE_KEYS = a.score
+        if a.indep_text and not Path(a.indep_text).is_file():
+            sys.exit(f"--indep-text: no file {a.indep_text}")
     if a.cmd == "check":
         rd = GGUFReader(a.model, "r")
         issues = lint(rd, a.devices)
@@ -2184,7 +2308,18 @@ def main():
         if not a.gptq:
             drop = drop | {"gptq"}
         drop = drop | {"q8diag"}
+        if not a.indep_text:
+            drop = drop | {"indepbase"}
         stages = [x for x in stages if x not in drop]
+    ib = st.d.get("indepbase")
+    if a.stage == "indepbase" and not a.indep_text:
+        sys.exit("--stage indepbase needs --indep-text")
+    if a.indep_text and "indepbase" not in stages and not ib:
+        sys.exit("--indep-text: its KLD base does not exist yet; run --stage indepbase first")
+    if a.indep_text and ib and not (a.stage == "indepbase" and a.redo) and \
+            (Path(ib["text"]) != Path(a.indep_text).resolve() or ib.get("chunks_req", ib["chunks"]) != a.indep_chunks):
+        sys.exit(f"--indep-text / --indep-chunks differ from the indep base in state ({ib['text']}, "
+                 f"{ib.get('chunks_req', ib['chunks'])} chunks): rerun with --stage indepbase --redo")
     if not a.abliterate:
         stages = [x for x in stages if x != "ablate"]
     elif not (a.harmful and a.harmless) and not st.done("ablate"):

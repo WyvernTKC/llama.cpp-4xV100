@@ -154,6 +154,49 @@ def main():
     ok &= per_gb[0]["name"] == "down-L0-3" and per_bd[0]["name"] == "gateup-L0-3"
     ok &= [h["name"] for h in per_gb] == [h["name"] for h in free[:3]]
     ok &= per_bd[-1]["kld"]["mean"] < per_gb[-1]["kld"]["mean"]   # 3 slots: per band closes more of the gap
+    # --indep-text: the score averages tv and i_tv; a comparison where one side lacks i_tv scores on tv alone
+    keep, vq.SCORE_KEYS = vq.SCORE_KEYS, ("tv", "i_tv")
+    h3, l3 = dict(hi0, tv=0.0, i_tv=0.0), dict(lo0, tv=1.0, i_tv=1.0)
+    g4 = vq.gap_score(dict(k0, tv=0.7, i_tv=0.3), h3, l3)
+    g5 = vq.gap_score(dict(k0, tv=0.7), h3, l3)
+    sk = vq.score_keys(dict(k0, tv=0.7, i_tv=0.3), dict(k0, tv=0.6), h3, l3)
+    print("indep score", g4, "(expect 0.5), without i_tv", g5, "(expect 0.7), joint keys", sk, "(expect ['tv'])")
+    ok &= abs(g4 - 0.5) < 1e-12 and abs(g5 - 0.7) < 1e-12 and sk == ["tv"]
+    # paired: the i_ arrays get their own block bootstrap, and adding them does not move the eval-text terms
+    import shutil
+    import tempfile
+    import numpy as np
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        rng = np.random.default_rng(1)
+        arr = {}
+        for name, shift in (("a", 0.0), ("b", 0.01)):
+            arr[name] = {"kld": rng.gamma(0.5, 0.05, 1000) + shift, "tv": rng.uniform(0, 0.2, 1000) + shift,
+                         "same": np.ones(1000, bool), "i_kld": rng.gamma(0.5, 0.03, 640) + 2 * shift,
+                         "i_tv": rng.uniform(0, 0.1, 640) + 2 * shift, "i_same": np.ones(640, bool)}
+        meas = {}
+        for name, z in arr.items():
+            for kind, cols in (("ind", z), ("plain", {c: v for c, v in z.items() if not c.startswith("i_")})):
+                f = tmp / f"{name}-{kind}.npz"
+                np.savez(f, **cols)
+                meas[name, kind] = {"tok": str(f), **{c: float(v.mean()) for c, v in [("mean", z["kld"]), ("tv", z["tv"])]},
+                                    **({"i_mean": float(z["i_kld"].mean()), "i_tv": float(z["i_tv"].mean())} if kind == "ind" else {})}
+        hp, lp = dict(mean=0.0, tv=0.0, i_mean=0.0, i_tv=0.0), dict(mean=0.1, tv=0.2, i_mean=0.1, i_tv=0.2)
+        pa = vq.paired(meas["a", "ind"], meas["b", "ind"], hp, lp, ("mean", "tv", "i_tv"))
+        pb = vq.paired(meas["a", "plain"], meas["b", "plain"], hp, lp, ("mean", "tv", "i_tv"))
+        print("paired with i_:", vq.paired_str(pa))
+        print("paired without:", vq.paired_str(pb))
+        ok &= pa["tv"] == pb["tv"] and pa["mean"] == pb["mean"] and "i_tv" in pa and "i_tv" not in pb
+        ok &= abs(pa["score"][0] - (pa["tv"][0] + pa["i_tv"][0]) / 2) < 1e-12 and pa["i_tv"][2] < 0 and pb["score"] == pb["tv"]
+        # an arm measured before per-token dumps and backfilled: i_ arrays only -> the i_ terms alone are compared
+        f = tmp / "b-ionly.npz"
+        np.savez(f, **{c: v for c, v in arr["b"].items() if c.startswith("i_")})
+        pi = vq.paired(meas["a", "ind"], dict(meas["b", "ind"], tok=str(f)), hp, lp, ("mean", "tv", "i_tv"))
+        print("paired vs i_-only:", vq.paired_str(pi))
+        ok &= set(pi) == {"i_tv", "score"} and pi["i_tv"][0] == pa["i_tv"][0]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        vq.SCORE_KEYS = keep
     print("ALL OK" if ok else "FAILED")
     sys.exit(0 if ok else 1)
 
