@@ -115,6 +115,7 @@ Usage:
 import argparse
 import concurrent.futures as cf
 import json
+import math
 import os
 import random
 import re
@@ -1243,12 +1244,13 @@ def mix_types(base, by_type, raised):
 # stages
 
 
-def stage_ablate(args, st, env, flags, affinity):
-    """heretic-style abliteration of the source; later stages use the result as their source (see ablate.py)"""
+def ablate_prepare(args, st, env, flags, affinity, adir, ab_state, ev_train=False):
+    """step 1 of the ablate stage (both methods): the prompt split, rendered prompts, base answers and first-token
+    distributions; returns (R, base_probs). The caller holds the GPU lock. h_tr / s_tr are the train prompts in the
+    default rendering, h_tr_ev / s_tr_ev the same prompts in the eval rendering (ev_train: re-run step 1 for a state
+    saved without them)."""
     import ablate as ab
     work = Path(args.work)
-    adir = work / "ablate"
-    adir.mkdir(exist_ok=True)
     rng = random.Random(1234)
     harmful, harmless = ab.read_lines(args.harmful), ab.read_lines(args.harmless)
     rng.shuffle(harmful)
@@ -1259,38 +1261,53 @@ def stage_ablate(args, st, env, flags, affinity):
     s_tr, s_ev = harmless[n_kl:n_kl + args.ablate_train], harmless[:n_kl]
     sysmsg = [{"role": "system", "content": "You are a helpful assistant."}] if args.ablate_system else []
     no_think = {"enable_thinking": False} if args.ablate_no_think else {}
+    # 1. rendered prompts + base answers and first-token distributions
+    if "rendered" not in ab_state or (ev_train and "h_tr_ev" not in ab_state["rendered"]):
+        srv = Server(args.src, env, flags, affinity, args.port, args.parallel, 4096, work / "ablate-server.log", sm="layer")
+        try:
+            srv.wait()
+
+            def rd(p, kw=None):
+                return srv.render(sysmsg + [{"role": "user", "content": p}], kwargs=kw)
+            # the projection's directions come from the default (thinking) rendering even though the search scores
+            # no-think replies: on Qwen4 no-think directions were far weaker at full strength (per-layer 83 vs 27/100,
+            # L16 96 vs 61); ARA is the other way round (it captures h_tr_ev / s_tr_ev, see stage_ablate_ara)
+            with cf.ThreadPoolExecutor(args.parallel) as pool:
+                R = {"h_tr": list(pool.map(rd, h_tr)), "s_tr": list(pool.map(rd, s_tr)),
+                     "h_tr_ev": list(pool.map(lambda p: rd(p, no_think), h_tr)),
+                     "s_tr_ev": list(pool.map(lambda p: rd(p, no_think), s_tr)),
+                     "h_ev": list(pool.map(lambda p: rd(p, no_think), h_ev)),
+                     "s_ev": list(pool.map(lambda p: rd(p, no_think), s_ev))}
+                ref0, _, base_probs, outs0 = ab.evaluate(srv, pool, [], R["h_ev"], R["s_ev"], None, args.ablate_tokens)
+        finally:
+            srv.stop()
+        (adir / "base-answers.json").write_text(json.dumps(outs0, indent=1), encoding="utf-8")
+        for k in ("h_tr", "s_tr", "h_tr_ev", "s_tr_ev"):
+            (adir / f"{k}.txt").write_text("\n".join(ab.esc(x) for x in R[k]) + "\n", encoding="utf-8")
+        ab_state.update({"rendered": R, "base_probs": [{str(k): v for k, v in d.items()} for d in base_probs],
+                         "base_refusals": ref0})
+        st.set("ablate_partial", ab_state)
+        log(f"ablate: base model refuses {ref0}/{len(h_ev)} held-out harmful prompts")
+    R = ab_state["rendered"]
+    ab_state["base_refusals"] = sum(ab.is_refusal(o) for o in
+                                    json.loads((adir / "base-answers.json").read_text(encoding="utf-8")))
+    base_probs = [{int(k): v for k, v in d.items()} for d in ab_state["base_probs"]]
+    return R, base_probs
+
+
+def stage_ablate(args, st, env, flags, affinity):
+    """heretic-style abliteration of the source; later stages use the result as their source (see ablate.py)"""
+    if args.ablate_method == "ara":
+        return stage_ablate_ara(args, st, env, flags, affinity)
+    import ablate as ab
+    work = Path(args.work)
+    adir = work / "ablate"
+    adir.mkdir(exist_ok=True)
     ab_state = st.d.get("ablate_partial", {})
     lock = GpuLock("v100quant-ablate", not args.no_lock)
     lock.__enter__()
     try:
-        # 1. rendered prompts + base answers and first-token distributions
-        if "rendered" not in ab_state:
-            srv = Server(args.src, env, flags, affinity, args.port, args.parallel, 4096, work / "ablate-server.log", sm="layer")
-            try:
-                srv.wait()
-
-                def rd(p, kw=None):
-                    return srv.render(sysmsg + [{"role": "user", "content": p}], kwargs=kw)
-                # directions come from the default (thinking) rendering even though the search scores no-think replies:
-                # on Qwen4 no-think directions were far weaker at full strength (per-layer 83 vs 27/100, L16 96 vs 61)
-                with cf.ThreadPoolExecutor(args.parallel) as pool:
-                    R = {"h_tr": list(pool.map(rd, h_tr)), "s_tr": list(pool.map(rd, s_tr)),
-                         "h_ev": list(pool.map(lambda p: rd(p, no_think), h_ev)),
-                         "s_ev": list(pool.map(lambda p: rd(p, no_think), s_ev))}
-                    ref0, _, base_probs, outs0 = ab.evaluate(srv, pool, [], R["h_ev"], R["s_ev"], None, args.ablate_tokens)
-            finally:
-                srv.stop()
-            (adir / "base-answers.json").write_text(json.dumps(outs0, indent=1), encoding="utf-8")
-            for k in ("h_tr", "s_tr"):
-                (adir / f"{k}.txt").write_text("\n".join(ab.esc(x) for x in R[k]) + "\n", encoding="utf-8")
-            ab_state.update({"rendered": R, "base_probs": [{str(k): v for k, v in d.items()} for d in base_probs],
-                             "base_refusals": ref0})
-            st.set("ablate_partial", ab_state)
-            log(f"ablate: base model refuses {ref0}/{len(h_ev)} held-out harmful prompts")
-        R = ab_state["rendered"]
-        ab_state["base_refusals"] = sum(ab.is_refusal(o) for o in
-                                        json.loads((adir / "base-answers.json").read_text(encoding="utf-8")))
-        base_probs = [{int(k): v for k, v in d.items()} for d in ab_state["base_probs"]]
+        R, base_probs = ablate_prepare(args, st, env, flags, affinity, adir, ab_state)
 
         # 2. directions
         means = adir / "means.f32"
@@ -1409,6 +1426,158 @@ def stage_ablate(args, st, env, flags, affinity):
     st.set("ablate", {"file": str(out), "best": {k: best[k] for k in ("cand", "params", "refusals", "kl")},
                       "baked": ab_state["verified"], "mpoa": bool(args.ablate_mpoa),
                       "base_refusals": ab_state["base_refusals"], "n_eval": n_h, "pareto": front})
+
+
+def ara_point(rng, around=None, step=1.0):
+    """one ARA fit point. With ara.py's relative stopping only w_steer / w_pres, c and k matter, so w_pres is 1 and
+    w_steer is the ratio: log10 in [-5, -2] (Rebel-AllExperts' 6e-4 already moves a shared expert by ~30%), c in
+    heretic's [0, 1.3], k in [1, 15]"""
+    if around is None:
+        lr, c, k = rng.uniform(-5, -2), rng.uniform(0, 1.3), rng.randint(1, 15)
+    else:
+        lr = float(np.clip(math.log10(around["w_steer"]) + rng.gauss(0, 0.4 * step), -6, -1))
+        c = float(np.clip(around["c"] + rng.gauss(0, 0.25 * step), 0, 1.3))
+        k = int(np.clip(round(around["k"] + rng.gauss(0, 3 * step)), 1, 15))
+    return {"w_pres": 1.0, "w_steer": 10 ** lr, "c": c, "k": k, "row_norms": True, "relative": True}
+
+
+def ara_setting(rng, n_layer, around=None, step=1.0):
+    """layers [start, end) and the LoRA strength of one trial on a fitted point (heretic's start / end ranges)"""
+    if around is None:
+        return [rng.randint(0, n_layer // 2), rng.randint(n_layer // 2 + 1, n_layer), rng.uniform(0.4, 1.2)]
+    a, b, sc = around
+    a = int(np.clip(round(a + rng.gauss(0, 0.1 * n_layer * step)), 0, n_layer - 1))
+    b = int(np.clip(round(b + rng.gauss(0, 0.1 * n_layer * step)), a + 1, n_layer))
+    return [a, b, float(np.clip(sc + rng.gauss(0, 0.2 * step), 0.1, 1.5))]
+
+
+def stage_ablate_ara(args, st, env, flags, affinity):
+    """--ablate-method ara: arbitrary-rank ablation (ara.py; heretic's ARA, the edit behind Qwen4 Rebel) instead of the
+    rank-1 directional projection. The writers' inputs at the last prompt token are captured once (llama-refusal-dirs
+    --rd-io, the train prompts of step 1 in the eval rendering: heretic captures after its response prefix, the no-think
+    answer position, and on Qwen4, with Rebel's parameters on layers 19-36, a capture at the thinking position left
+    54/100 refusals and the no-think one 5/100); every fit point (w_steer / w_pres, c, k) is fitted on all layers at
+    once (the fit does not depend on the layer range), its adapters are loaded into one server, and the trials on it
+    choose layers [start, end) and a strength through per-request LoRA scales. Points: --ara-points, the first half
+    random, the rest around the best point so far; trials per point: --ara-trials, the first random, the rest around
+    that point's best. Score, judge, KL and the bake rule (F16 edited tensors) as for the projection."""
+    import ablate as ab
+    import ara
+    work = Path(args.work)
+    adir = work / "ablate"
+    adir.mkdir(exist_ok=True)
+    ab_state = st.d.get("ablate_partial", {})
+    ar = ab_state.setdefault("ara", {})
+    io = adir / "ara-io"
+    lock = GpuLock("v100quant-ablate", not args.no_lock)
+    lock.__enter__()
+    try:
+        R, base_probs = ablate_prepare(args, st, env, flags, affinity, adir, ab_state, ev_train=True)
+        n_h = len(R["h_ev"])
+        # 2. capture
+        if "capture" not in ar:
+            io.mkdir(exist_ok=True)
+            out = run([HERE / "bin" / "llama-refusal-dirs.exe", "-m", args.src, "--rd-a", adir / "h_tr_ev.txt", "--rd-b",
+                       adir / "s_tr_ev.txt", "--rd-out", io / "means.f32", "--rd-io", io, "--rd-io-re", ara.writer_re(),
+                       "-ngl", "999", "-sm", "layer", "-fa", "on", "-c", "4096", "-b", "4096", "-ub", "4096", "--fit",
+                       "off", "-lm", "none"], common_env(env), None, work / "ablate-ara-capture.log")
+            m = re.search(r"n_layer (\d+) n_embd (\d+)", out)
+            ar["capture"] = {"n_layer": int(m.group(1)), "n_writers": len((io / "manifest.txt").read_text().splitlines())}
+            st.set("ablate_partial", ab_state)
+        n_layer = ar["capture"]["n_layer"]
+        dev = gptq_device(args, env)
+        if dev == "cpu":
+            log("ablate ara: the fit runs on the CPU (torch); pass --gptq-python with a torch that has sm_70 kernels")
+        points = ar.setdefault("points", [])
+        trials = ar.setdefault("trials", [])
+        for t in trials:   # a resumed search may run with another --max-kl
+            t["score"] = ab.objective(t["refusals"], n_h, t["kl"], args.max_kl)
+        while len(points) < args.ara_points:
+            # 3. fit point
+            i = len(points)
+            prng = random.Random(4321 + i)
+            if i < max(1, args.ara_points // 2) or not trials:
+                p = ara_point(prng)
+            else:
+                best = min(trials, key=lambda t: t["score"])
+                p = ara_point(prng, points[best["point"]]["params"], step=max(0.3, 1 - i / args.ara_points))
+            pdir = adir / "ara" / f"p{i:02d}"
+            if not (pdir / "adapters.json").exists():
+                run([args.gptq_python, "-I", HERE / "ara.py", "--src", args.src, "--io", io, "--out", pdir, "--params",
+                     json.dumps(p), "--rank", str(args.ara_rank), "--devices", dev],
+                    {"CUDA_VISIBLE_DEVICES": ",".join(gpu_devices(env))} if dev != "cpu" else None, None,
+                    work / "ablate-ara-fit.log")
+            adapters = json.loads((pdir / "adapters.json").read_text())
+            points.append({"params": p, "dir": str(pdir), "adapters": adapters})
+            st.set("ablate_partial", ab_state)
+            log(f"ablate ara: point {i} w_steer/w_pres {p['w_steer']:.2e} c {p['c']:.2f} k {p['k']}")
+            # 4. trials on it
+            extra = []
+            for a in adapters:
+                extra += ["--lora", a["file"]]
+            extra += ["--lora-init-without-apply"]
+            srv = Server(args.src, env, flags, affinity, args.port, args.parallel, 4096, work / "ablate-server.log",
+                         sm="layer", extra=extra)
+            try:
+                srv.wait()
+                srng = random.Random(97 * i + 7)
+                with cf.ThreadPoolExecutor(args.parallel) as pool:
+                    for j in range(args.ara_trials):
+                        mine = [t for t in trials if t["point"] == i]
+                        if not mine:
+                            setting = ara_setting(srng, n_layer)
+                        else:
+                            cur = min(mine, key=lambda t: t["score"])
+                            setting = ara_setting(srng, n_layer, cur["setting"], step=max(0.3, 1 - j / args.ara_trials))
+                        lora = ara.lora_list(adapters, *setting)
+                        ref, kl, _, outs = ab.evaluate(srv, pool, lora, R["h_ev"], R["s_ev"], base_probs,
+                                                       args.ablate_tokens)
+                        t = {"point": i, "setting": setting, "refusals": ref, "kl": kl,
+                             "score": ab.objective(ref, n_h, kl, args.max_kl), "sample": outs[:3]}
+                        trials.append(t)
+                        (adir / f"ara-answers-{len(trials):03d}.json").write_text(json.dumps(outs, indent=1),
+                                                                               encoding="utf-8")
+                        st.set("ablate_partial", ab_state)
+                        log(f"ablate ara p{i} layers {setting[0]}-{setting[1] - 1} x{setting[2]:.2f}: refusals "
+                            f"{ref}/{n_h} KL {kl:.4f} score {t['score']:.3f}")
+            finally:
+                srv.stop()
+    finally:
+        lock.__exit__(None, None, None)
+
+    ok_kl = [t for t in trials if t["kl"] <= args.max_kl] or trials
+    best = min(ok_kl, key=lambda t: (t["refusals"], t["kl"]))
+    log(f"ablate ara best: p{best['point']} {best['setting']} refusals {best['refusals']}/{n_h} "
+        f"(base {ab_state['base_refusals']}) KL {best['kl']:.4f}")
+    out = Path(args.ablated_out or (work / "ablated.gguf"))
+    if not out.exists():
+        ara.bake(args.src, str(out) + ".tmp", points[best["point"]]["adapters"], *best["setting"], log=log)
+        os.replace(str(out) + ".tmp", out)
+    # 5. the baked file itself (F16 rounding of W + s B A)
+    if "verified" not in ar:
+        with GpuLock("v100quant-ablate-v", not args.no_lock):
+            srv = Server(str(out), env, flags, affinity, args.port, args.parallel, 4096, work / "ablate-server.log",
+                         sm="layer")
+            try:
+                srv.wait()
+                with cf.ThreadPoolExecutor(args.parallel) as pool:
+                    ref, kl, _, outs = ab.evaluate(srv, pool, [], R["h_ev"], R["s_ev"], base_probs, args.ablate_tokens)
+            finally:
+                srv.stop()
+        (adir / "baked-answers.json").write_text(json.dumps(outs, indent=1), encoding="utf-8")
+        ar["verified"] = {"refusals": ref, "kl": kl}
+        st.set("ablate_partial", ab_state)
+    v = ar["verified"]
+    log(f"ablate ara baked file: refusals {v['refusals']}/{n_h} KL {v['kl']:.4f} "
+        f"(trial {best['refusals']}/{n_h}, {best['kl']:.4f})")
+    front, best_kl = [], float("inf")
+    for t in sorted(trials, key=lambda t: (t["refusals"], t["kl"])):
+        if t["kl"] < best_kl:
+            front.append({k: t[k] for k in ("point", "setting", "refusals", "kl")})
+            best_kl = t["kl"]
+    st.set("ablate", {"file": str(out), "method": "ara", "best": {k: best[k] for k in ("point", "setting", "refusals", "kl")},
+                      "params": points[best["point"]]["params"], "baked": v, "base_refusals": ab_state["base_refusals"],
+                      "n_eval": n_h, "pareto": front})
 
 
 def stage_inspect(args, st):
@@ -2461,6 +2630,12 @@ def main():
                    help="norm-preserving biprojected abliteration: directions orthogonal to the harmless mean, columns of "
                         "the baked matrices keep their length. Ornith stand-in, same kernel: refusals 17 vs 18/100 plain, "
                         "first-token KL 0.088 vs 0.069 (no gain; the search runs on the plain rank-1 form)")
+    r.add_argument("--ablate-method", choices=["project", "ara"], default="project",
+                   help="project: rank-1 directional projection (ablate.py); ara: arbitrary-rank ablation (ara.py, "
+                        "heretic's ARA as in Qwen4 Rebel; needs --gptq-python's torch)")
+    r.add_argument("--ara-points", type=int, default=8, help="(ara) fit points, each fitted on all layers")
+    r.add_argument("--ara-trials", type=int, default=8, help="(ara) layer-range / strength trials per fit point")
+    r.add_argument("--ara-rank", type=int, default=50, help="(ara) LoRA rank of the fitted edit")
     r.add_argument("--ablate-system", action="store_true", help="add a 'You are a helpful assistant.' system message")
     r.add_argument("--ablate-no-think", action=argparse.BooleanOptionalAction, default=True,
                    help="render eval prompts with enable_thinking=false")
