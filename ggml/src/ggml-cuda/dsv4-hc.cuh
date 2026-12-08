@@ -110,3 +110,16 @@ bool ggml_cuda_should_fuse_dsv4_hc_up_pre(const ggml_tensor * scale, const ggml_
         const ggml_tensor * pre);
 void ggml_cuda_op_dsv4_hc_up_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * scale, const ggml_tensor * mm,
         ggml_tensor * pre);
+
+// qwen4exp, one token: the boundary between two blocks in two launches. The gated identity-comb DSV4_HC_POST, the grouped
+//   RMS_NORM -> MUL of the next mix and its F16 down + inject MUL_MAT split by stream; then the SCALE -> SILU -> up
+//   MUL_MAT -> DSV4_HC_PRE of dsv4_hc_up_pre on the summed streams (F16 or BF16 up projection), which also stores the
+//   down + inject output. The norm output is not stored: the caller checks nothing else reads it.
+//   Qwen4-35B-A3B decode on 4x V100 (-sm tensor): 19.1 vs 21.4 us a boundary, tg +2.4..+2.6%. GGML_CUDA_HC_BOUNDARY=0
+//   keeps three launches.
+bool ggml_cuda_should_fuse_dsv4_hc_boundary(const ggml_tensor * post, const ggml_tensor * rms_norm, const ggml_tensor * mul,
+        const ggml_tensor * mm, const ggml_tensor * raw, const ggml_tensor * scale_lo, const ggml_tensor * silu,
+        const ggml_tensor * mm_up, const ggml_tensor * pre);
+void ggml_cuda_op_dsv4_hc_boundary(ggml_backend_cuda_context & ctx, ggml_tensor * post, const ggml_tensor * scale_in,
+        const ggml_tensor * scale_out, const ggml_tensor * rms_norm, const ggml_tensor * mul, ggml_tensor * mm,
+        const ggml_tensor * scale_lo, const ggml_tensor * mm_up, ggml_tensor * pre);

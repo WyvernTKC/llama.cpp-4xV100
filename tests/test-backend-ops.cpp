@@ -7876,10 +7876,13 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_tokens;
     const bool    identity;
     const bool    gated;
-    const int     norm; // 1: the grouped RMS_NORM -> MUL of the next block after it (qwen4exp), 2: and a q8_0 matmul of it
+    const int     norm; // 1: the grouped RMS_NORM -> MUL of the next block after it (qwen4exp), 2: and a q8_0 matmul of it,
+                        //   3: the whole boundary of qwen4exp: the F16 down + inject projection (260 rows) of the norm, the
+                        //   SCALE -> SILU of its first 256 rows, their F16 up projection and the gated DSV4_HC_PRE
 
     ggml_tensor * normed = nullptr;
     ggml_tensor * mm     = nullptr;
+    ggml_tensor * mixed  = nullptr;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -7900,6 +7903,9 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     std::vector<ggml_tensor *> fusion_test_nodes() override {
         if (!norm) {
             return {};
+        }
+        if (mixed) {
+            return { out, mm, mixed }; // the norm stays in registers
         }
         if (mm) {
             return { out, normed, mm };
@@ -7946,12 +7952,32 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
         if (norm < 2) {
             return normed;
         }
-        ggml_set_output(normed);
-        ggml_tensor * wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd*hc, 64);
-        ggml_set_name(wq, "wq");
-        mm = ggml_mul_mat(ctx, wq, ggml_reshape_2d(ctx, normed, n_embd*hc, n_tokens));
+        if (norm == 2) {
+            ggml_set_output(normed);
+            ggml_tensor * wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd*hc, 64);
+            ggml_set_name(wq, "wq");
+            mm = ggml_mul_mat(ctx, wq, ggml_reshape_2d(ctx, normed, n_embd*hc, n_tokens));
+            ggml_set_name(mm, "mm");
+            return mm;
+        }
+        constexpr int64_t n_lo = 256;
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_embd*hc, n_lo + hc);
+        ggml_set_name(w_down, "w_down");
+        mm = ggml_mul_mat(ctx, w_down, ggml_reshape_2d(ctx, normed, n_embd*hc, n_tokens));
         ggml_set_name(mm, "mm");
-        return mm;
+        ggml_set_output(mm); // its inject rows feed the next combine
+        ggml_tensor * lo = ggml_view_2d(ctx, mm, n_lo, n_tokens, mm->nb[1], 0);
+        if (n_tokens > 1) {
+            lo = ggml_cont(ctx, lo);
+        }
+        lo = ggml_silu(ctx, ggml_scale(ctx, lo, 1.0f / (float) hc));
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_lo, n_embd*hc);
+        ggml_set_name(w_up, "w_up");
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
+        mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, normed, n_embd, hc, n_tokens),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f / (float) hc);
+        ggml_set_name(mixed, "mixed");
+        return mixed;
     }
 };
 
@@ -16980,6 +17006,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(2048, 5, true, true, 1));
     test_cases.emplace_back(new test_dsv4_hc_post(512,  3, true, true, 2));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 4, true, true, 2));
+    // and the rest of the boundary, two launches at one token (GGML_CUDA_HC_BOUNDARY=0: three); two tokens take the ops apart
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 1, true, true, 3));
+    test_cases.emplace_back(new test_dsv4_hc_post(1024, 1, true, true, 3));
+    test_cases.emplace_back(new test_dsv4_hc_post(4096, 1, true, true, 3));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 2, true, true, 3));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 2, true, true, 1));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode

@@ -9719,6 +9719,45 @@ static int ggml_cuda_try_fuse_mm_ext(ggml_backend_cuda_context * cuda_ctx, ggml_
     return ggml_cuda_try_fuse_mm_id_scale_reduction(cuda_ctx, cgraph, i);
 }
 
+// every reader of the node t_idx, directly or through views, is one of the nodes (t_idx, last]: a view there, a or b; and
+//   none of them is a graph output. A launch that elides t_idx and its views (stores none of them) may then run
+static bool ggml_cuda_only_read_by(const ggml_cgraph * cgraph, const int t_idx, const int last, const ggml_tensor * a,
+        const ggml_tensor * b) {
+    std::array<int, 8> todo;
+    int n_todo = 0;
+    todo[n_todo++] = t_idx;
+    while (n_todo > 0) {
+        const int ti = todo[--n_todo];
+        const ggml_tensor * t = cgraph->nodes[ti];
+        if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
+            return false;
+        }
+        int readers = 0;
+        for (int k = ti + 1; k <= last; ++k) {
+            const ggml_tensor * node = cgraph->nodes[k];
+            int reads = 0;
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                reads += node->src[s] == t;
+            }
+            if (reads == 0) {
+                continue;
+            }
+            readers += reads;
+            if (node == a || node == b) {
+                continue;
+            }
+            if (!ggml_cuda_is_view_or_noop(node) || n_todo == (int) todo.size()) {
+                return false;
+            }
+            todo[n_todo++] = k;
+        }
+        if (readers != ggml_node_get_use_count(cgraph, ti)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     ggml_cuda_try_gather_expert_group(cuda_ctx, cgraph, i);
 
@@ -11319,6 +11358,36 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 (cgraph->nodes[i + 4]->flags & GGML_TENSOR_FLAG_COMPUTE) && (cgraph->nodes[i + 5]->flags & GGML_TENSOR_FLAG_COMPUTE) &&
                 !(cgraph->nodes[i + 4]->flags & GGML_TENSOR_FLAG_OUTPUT) ?
                 ggml_cuda_should_fuse_dsv4_hc_post_rms_norm(post, cgraph->nodes[i + 4], cgraph->nodes[i + 5], raw) : 0;
+            if (fuse != 0) {
+                // and the down + inject projection of the next mix and its up_pre: the boundary in two launches
+                const int n = cgraph->n_nodes;
+                const auto next_op = [&](int k) {
+                    while (k < n && ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
+                        k++;
+                    }
+                    return k;
+                };
+                const int j  = next_op(i + 6);                        // the down + inject MUL_MAT
+                const int i2 = j < n ? next_op(j + 1) : n;            // the SCALE -> SILU -> up MUL_MAT of its mix rows
+                const int j2 = i2 + 3 < n ? next_op(i2 + 3) : n;      // the DSV4_HC_PRE
+                bool ok = j2 < n;
+                for (const int k : { j, i2, i2 + 1, i2 + 2, j2 }) {
+                    ok = ok && (cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_COMPUTE);
+                }
+                for (int k = i2; ok && k < i2 + 3; k++) {
+                    ok = ggml_node_has_n_uses(cgraph, k, 1) && !(cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_OUTPUT);
+                }
+                ok = ok && !ggml_cuda_mm_is_ext(cgraph->nodes[j]) && !ggml_cuda_mm_is_ext(cgraph->nodes[i2 + 2]) &&
+                    ggml_cuda_should_fuse_dsv4_hc_boundary(post, cgraph->nodes[i + 4], cgraph->nodes[i + 5], cgraph->nodes[j], raw,
+                        cgraph->nodes[i2], cgraph->nodes[i2 + 1], cgraph->nodes[i2 + 2], cgraph->nodes[j2]) &&
+                    ggml_cuda_only_read_by(cgraph, i + 5, j2, cgraph->nodes[j], cgraph->nodes[j2]);
+                if (ok) {
+                    ggml_cuda_q8_1_request(cuda_ctx, cgraph, j2);
+                    ggml_cuda_op_dsv4_hc_boundary(*cuda_ctx, post, node, sc2, cgraph->nodes[i + 4], cgraph->nodes[i + 5],
+                        cgraph->nodes[j], cgraph->nodes[i2], cgraph->nodes[i2 + 2], cgraph->nodes[j2]);
+                    return j2 - i;
+                }
+            }
             if (fuse == 1 || (fuse == 2 && !no_sync)) {
                 ggml_cuda_q8_1_request(cuda_ctx, cgraph, i + 5, /*flat =*/ true);
                 ggml_cuda_op_dsv4_hc_post_rms_norm(*cuda_ctx, post, node, sc2, cgraph->nodes[i + 4], cgraph->nodes[i + 5], fuse == 2);
