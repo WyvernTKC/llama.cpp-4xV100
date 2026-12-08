@@ -213,6 +213,13 @@
 			?.scrollIntoView({ block: 'nearest' });
 	});
 
+	let showAllBadges = $derived(
+		settingsStore.config[SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR] === true
+	);
+
+	// the height of the sheet's floating foot, which the list keeps clear below its last row
+	let footHeight = $state(0);
+
 	function openAllModels() {
 		pages.push({ id: ModelsSheetPage.ALL });
 		void tick().then(() => scrollEl?.scrollTo({ top: 0 }));
@@ -256,12 +263,15 @@
 		{/snippet}
 
 		<span class="flex min-w-0 flex-1 items-center gap-1.5">
+			<!-- the parameters, the quant and the drafts; the tags on request -->
 			<ModelId
 				class="min-w-0"
 				draftSidecars={item.option.draftSidecars}
 				hideCapabilities
 				hideModalities
 				{hideOrgName}
+				hideQuantization={false}
+				hideTags={showAllBadges ? undefined : true}
 				modelId={item.option.model}
 				tags={item.option.tags}
 			/>
@@ -316,6 +326,7 @@
 		]}
 		onOpenAutoFocus={(event) => event.preventDefault()}
 		overlayClass={uiStore.isModelDetailsOpen ? 'z-40' : undefined}
+		style="--sheet-foot: {footHeight}px"
 	>
 		<SheetHeader
 			canGoBack={pages.canGoBack}
@@ -327,7 +338,15 @@
 
 		<Drawer.Description class="sr-only">{MODELS_SHEET_TEXT.DESCRIPTION}</Drawer.Description>
 
-		<SheetPages bind:ref={scrollEl} class="gap-6 px-4 pb-4" pageKey={page.id} {pages}>
+		<!-- the first page's boxes, the reasoning row and the search keep one gap (the foot's top
+		     padding), which is also the search's gap from the sheet's foot; the full list's titled
+		     groups sit further apart -->
+		<SheetPages
+			bind:ref={scrollEl}
+			class="px-4 pb-(--sheet-foot) {showFull ? 'gap-6' : 'gap-4'}"
+			pageKey={page.id}
+			{pages}
+		>
 			{#if unavailableModel}
 				{@render unavailableRow(unavailableModel)}
 			{/if}
@@ -366,17 +385,22 @@
 
 		<!-- the reasoning effort, then the search at the sheet's foot: a plain text field in the chat
 		     form's shape; both keep the lists' gutter -->
-		<div class="flex shrink-0 flex-col gap-3 px-4 pt-2 pb-[max(0.5rem,var(--safe-area-bottom))]">
-			<!-- a search gives the sheet to its results: the reasoning row steps aside until it is
-			     cleared, and stays mounted so its levels are as they were left -->
+		<!-- the foot floats over the list with no fill of its own, so the rows scroll under the
+		     search and show through around it; the list keeps the foot's height clear at its end -->
+		<div
+			bind:clientHeight={footHeight}
+			class="pointer-events-none absolute inset-x-0 bottom-0 flex flex-col gap-4 px-4 pt-4 pb-[max(1rem,var(--safe-area-bottom))] *:pointer-events-auto"
+		>
+			<!-- the full list, on the All models page or under a search, has the sheet to itself: the
+			     reasoning row steps aside, and stays mounted so its levels are as they were left -->
 			{#if hasEffort}
-				<div class={isSearching ? 'hidden' : 'contents'}>
+				<div class={showFull ? 'hidden' : 'contents'}>
 					<ModelsSelectorReasoning variant="list" />
 				</div>
 			{/if}
 
 			<SearchInput
-				inputClass="h-12 max-md:h-12 rounded-(--chat-form-single-row-radius)"
+				inputClass="h-12 max-md:h-12 rounded-(--chat-form-single-row-radius) bg-(--surface-glass) backdrop-blur-2xl dark:bg-(--surface-glass)"
 				onInput={(value) => onSearchChange?.(value)}
 				onKeyDown={handleSearchKeyDown}
 				placeholder={MODELS_SHEET_TEXT.SEARCH_PLACEHOLDER}

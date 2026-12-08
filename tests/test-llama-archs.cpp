@@ -974,7 +974,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     //   the head ratio split rules see a ratio above 1 and each of 4 devices gets a key head
     // TODO: Qwen 3 Next too, its [q|k|v] split of two segment sizes cannot take a weighted split at ratio 2 yet
     const bool gdn_qwen = arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP;
-    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            gdn_qwen ? 1024 : arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_ZONOS3 ? 256 : 2*n_embd);
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            gdn_qwen ? 1024 :
+                                                    arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_ZONOS3 ? 256 : 2*n_embd);
     ms.add_kv(LLM_KV_ROUTER_HIDDEN_SIZE,        n_embd);
     ms.add_kv(LLM_KV_SSM_CONV_KERNEL,           uint32_t(arch == LLM_ARCH_ZAYA1 ? 2 : 4)); // ZAYA CCA convs have kernel 2
     // Mamba-1 has a decay per state and the backends implement that variant only for the shape the real

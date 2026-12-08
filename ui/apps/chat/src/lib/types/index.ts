@@ -143,7 +143,8 @@ export type {
 	SettingsEntry,
 	SettingsSectionTitle,
 	SettingsSectionEntry,
-	SettingsSection
+	SettingsSection,
+	SettingsTarget
 } from './settings';
 
 // Common types
