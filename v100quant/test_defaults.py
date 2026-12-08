@@ -155,8 +155,9 @@ try:
     keep_report = vq.report
     vq.report = lambda args, st: reports.append(1)
     try:
-        class A:
+        class A:   # thinking check on, but this ablation has no "think" record (pre-12-08 state): no thinking pass
             work, no_lock, port, ablate_tokens = str(w7), True, 18199, 8
+            ablate_think, ablate_think_weight = True, 0.5
         vq.stage_refusals(A, st, {}, [], None)
         rf = st["refusals"]
         check("refusals: one slot, source then final (GPTQ file)",
@@ -224,6 +225,7 @@ try:
     class A8:
         work, no_lock, port, parallel, harmful, harmless = str(w8), True, 18199, 4, str(w8 / "harmful.txt"), str(w8 / "harmless.txt")
         ablate_eval, ablate_kl_prompts, ablate_train, ablate_system, ablate_no_think, ablate_tokens = 100, 300, 400, False, True, 96
+        ablate_method, ablate_think = "project", False
         src = str(w8 / "src.gguf")
     try:
         keep["ablate"](A8, vq.State(w8), {}, [], None)

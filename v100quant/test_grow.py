@@ -1,6 +1,8 @@
 """Offline checks of the progressive allocation logic (grow_pick) against fake KLD models. No GPU, no model files."""
 import math
 import sys
+
+import numpy as np
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -105,6 +107,29 @@ def main():
     ok &= len(hist) == 3 and hist[-1]["kld"]["mean"] <= tgt and all(h["kld"]["mean"] > tgt for h in hist[:-1])
     acc, hist = vq.grow_pick(UNITS, LOW, cands(4), base, hik, lok, 1e12, ev, 0.0, False, None, lok["mean"])
     ok &= len(acc) == 0
+    # --grow-min-gain-per-gb: the uncapped path cut before the first step whose gain per GB, as a median with the
+    # previous window - 1 steps, is below the price; with a cap too, whichever comes first. Additive model: its gains per
+    # GB fall along the path like Qwen4's (the saturating one's rise in the middle)
+    hik, lok, kf = make_model("additive")
+    ev = lambda a, c: kf(set(a) | set(c["units"]))
+    _, full_hist = vq.grow_pick(UNITS, LOW, cands(4), base, hik, lok, 1e12, ev, 0.0, False)
+    pgs = [h["gain_per_gb"] for h in full_hist]
+    ok &= all(abs(h["gain_per_gb"] - h["gain"] / (h["size"] - (full_hist[i - 1]["size"] if i else base)) * 1e9) < 1e-9
+              for i, h in enumerate(full_hist))
+    cuts = []
+    for w in (1, 3):
+        for t in (pgs[len(pgs) // 4], pgs[len(pgs) // 2], 0.5 * min(pgs)):
+            want = next((i for i in range(len(pgs)) if float(np.median(pgs[max(0, i - w + 1):i + 1])) < t), len(pgs))
+            _, hist = vq.grow_pick(UNITS, LOW, cands(4), base, hik, lok, 1e12, ev, 0.0, False,
+                                   min_gain_per_gb=t, gain_window=w)
+            cuts.append(len(hist))
+            ok &= hist == full_hist[:want]
+    print("price stops (window 1, then 3):", cuts, "of", len(pgs), "steps")
+    ok &= 0 < cuts[0] < cuts[1] < len(pgs) and cuts[2] == len(pgs) and cuts[5] == len(pgs)
+    capped = base + 0.3 * (base * (vq.BPW[vq.HIGH] - LOW_BPW) / LOW_BPW)
+    _, h_cap = vq.grow_pick(UNITS, LOW, cands(4), base, hik, lok, capped, ev, 0.0, False)
+    _, h_both = vq.grow_pick(UNITS, LOW, cands(4), base, hik, lok, capped, ev, 0.0, False, min_gain_per_gb=0.5 * min(pgs))
+    ok &= h_both == h_cap
     # default score = TV when all three measurements carry it, mean alone otherwise; --score mean,tv averages both;
     # p99.9 and chat are guards, not scored
     hi0, lo0, k0 = {"mean": 0.0, "p999": 0.0}, {"mean": 1.0, "p999": 1.0}, {"mean": 0.5, "p999": 0.9}
@@ -166,7 +191,6 @@ def main():
     # paired: the i_ arrays get their own block bootstrap, and adding them does not move the eval-text terms
     import shutil
     import tempfile
-    import numpy as np
     tmp = Path(tempfile.mkdtemp())
     try:
         rng = np.random.default_rng(1)

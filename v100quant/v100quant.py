@@ -51,7 +51,10 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
            splice units from the split stores of all three arms. The exact scales leave Q5 blocks as llama-quantize
            makes them; the gptq stage rewrites Q5_0 gate/up like Q4_1's. Predicted on Qwen4-35B from its band probes:
            at 52.8 GB the open gap 0.195 -> 0.14, or the same gap ~1.3 GB smaller; measured 12-07 (re-ablated source):
-           51.0 GB, 31 units Q8_0 + 49 Q5_0, 0.33 of the TV gap open, wiki 0.35
+           51.0 GB, 31 units Q8_0 + 49 Q5_0, 0.33 of the TV gap open, wiki 0.35. Stops at --max-size, or with
+           --grow-min-gain-per-gb at a price: the step whose gain per GB (median of the last --grow-gain-window steps)
+           falls below it. Qwen4-35B 12-07: gap closed ~0.31 ln(1 + GB/0.71) (each doubling of the added GB buys ~0.21),
+           Q5_0 moves ~0.21 per GB, Q5_0 -> Q8_0 ~0.045; 0.10 stops at 47.4 GB, 0.05 at 49.6, the 51G cap came to ~0.03
   control  same-size random mixes (and the additive pick if its probes exist) measured like the final mix
   router   (--router, after build) calibrate the F32 MoE routers of the final file against the all-high arm: dump the router
            inputs of both over the same calibration chunks, fit each layer's router to the teacher's routing distribution
@@ -1995,7 +1998,7 @@ def guard_rises(before, after, hi, lo):
 
 
 def grow_pick(units, low, cands, start, hik, lok, max_size, evaluate, min_gain=0.0, exact=False, log_fn=None, target=None,
-              max_steps=None, per_band=False, width=1, evaluate_many=None, mid=None):
+              max_steps=None, per_band=False, width=1, evaluate_many=None, mid=None, min_gain_per_gb=None, gain_window=3):
     """Lazy-greedy growth of the raised set. Pure logic (no files), so it can be tested with a fake `evaluate`.
 
     cands: [{"name", "units"}]; start: bytes of the all-low file; evaluate(raised, cand) -> KLD dict of
@@ -2004,6 +2007,11 @@ def grow_pick(units, low, cands, start, hik, lok, max_size, evaluate, min_gain=0
     and it is taken once it is still on top. exact=True re-measures every remaining candidate each round instead.
     A candidate that no longer fits --max-size is split into single units that are tried the same way.
     target: stop once the accepted mix measures a KLD mean <= target. max_steps: accept at most this many candidates.
+    min_gain_per_gb: a price; stop before the step whose gain per GB (fraction of the gap per 1e9 bytes), as a median
+    with the previous gain_window - 1 accepted steps, is below it. The step on top is the best one left per byte (the
+    others' gains are bounds), so nothing left is worth the price; the median rides out one noisy probe. The path is the
+    one without the price, cut there. Qwen4-35B r2 (12-07): the gap closed grew as 0.31 ln(1 + GB/0.71), so the gains
+    per GB fall as 1/GB and the curve has no knee of its own: the price, not the curve, decides the size.
     per_band: rank by gain per candidate instead of per byte (with a band cap, a gate/up band costs one slot like a down band).
     width (int, or a function of the mix size in bytes) + evaluate_many(raised, [cand, ...]) -> [KLD dict, ...]: measure
     that many stale candidates at once, the top entry and the ones below it down to the first that is fresh or does not
@@ -2058,10 +2066,20 @@ def grow_pick(units, low, cands, start, hik, lok, max_size, evaluate, min_gain=0
             continue
         if c["gain"] <= min_gain:   # best measured candidate does not help any more
             break
+        per_gb = c["gain"] / max(extra, 1) * 1e9
+        if min_gain_per_gb is not None:
+            recent = [h["gain_per_gb"] for h in history[-(gain_window - 1):]] if gain_window > 1 else []
+            m = float(np.median(recent + [per_gb]))
+            if m < min_gain_per_gb:
+                if log_fn:
+                    log_fn(f"stop before {name}: {per_gb:+.4f} of the gap per GB, median of the last {len(recent) + 1} "
+                           f"steps {m:.4f} < --grow-min-gain-per-gb {min_gain_per_gb}")
+                break
         for u in c["units"]:
             raised[u] = c["to"]
         cur, size = c["kld"], size + extra
-        history.append({"name": name, "units": list(c["units"]), "to": c["to"], "kld": cur, "size": size, "gain": c["gain"]})
+        history.append({"name": name, "units": list(c["units"]), "to": c["to"], "kld": cur, "size": size, "gain": c["gain"],
+                        "gain_per_gb": per_gb})
         if log_fn:
             n_mid = sum(t != HIGH for t in raised.values())
             log_fn(f"accept {name}: {len(raised) - n_mid} units high" + (f", {n_mid} at {mid}" if mid else "") +
@@ -2123,7 +2141,8 @@ def stage_grow(args, st, env, flags, affinity):
         raised, history = grow_pick(units, low, cands, base, hik, lok, max_size, lambda a, c: evaluate_many(a, [c])[0],
                                     args.grow_min_gain, args.grow_exact, log, args.target_kld, args.grow_max_bands,
                                     per_band=args.grow_max_bands is not None,
-                                    width=lambda size: len(gpu_groups(args, env, size)), evaluate_many=evaluate_many, mid=mid)
+                                    width=lambda size: len(gpu_groups(args, env, size)), evaluate_many=evaluate_many, mid=mid,
+                                    min_gain_per_gb=args.grow_min_gain_per_gb, gain_window=args.grow_gain_window)
     finally:
         stack.close()
     split = lambda r: (set(units) - set(r), {u for u, t in r.items() if t != HIGH})   # (low units, mid units)
@@ -2645,7 +2664,15 @@ def main():
                         "calibration chunks: each tensor moves by this share of the least-squares correction for the "
                         "error its inputs already carry, then GPTQ rounds it (QEP / GPTAQ); 0 = plain GPTQ")
     r.add_argument("--grow-min-gain", type=float, default=0.0,
-                   help="progressive: stop when the best candidate closes less than this fraction of the hi..low KLD gap")
+                   help="progressive: stop when the best candidate closes less than this fraction of the hi..low KLD gap "
+                        "(per step, whatever its size; --grow-min-gain-per-gb prices the bytes)")
+    r.add_argument("--grow-min-gain-per-gb", type=float,
+                   help="progressive: a price per GB; stop before the step whose gain per GB (fraction of the hi..low gap "
+                        "per 1e9 bytes, median with the previous --grow-gain-window - 1 accepted steps) is below it. With "
+                        "--max-size, whichever comes first. Qwen4-35B r2 (12-07): 0.10 -> 47.4 GB, 0.05 -> 49.6 GB, "
+                        "0.04 -> 50.4 GB; its 51G cap came to ~0.03")
+    r.add_argument("--grow-gain-window", type=int, default=3,
+                   help="progressive: accepted steps in the --grow-min-gain-per-gb median (1 = the step alone)")
     r.add_argument("--target-kld", type=float,
                    help="progressive: stop raising units once the measured KLD mean is at or below this")
     r.add_argument("--grow-max-bands", type=int,
