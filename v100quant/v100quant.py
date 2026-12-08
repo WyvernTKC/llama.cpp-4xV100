@@ -1254,15 +1254,11 @@ def ablate_slots(args):
 
 
 def ablate_server(args, src, env, flags, affinity, work, extra=()):
-    """a server of the ablate stage (-sm layer). With --ablate-pipeline K > 1 a step of the slots splits into K
-    micro-batches (-ub slots / K): llama.cpp's pipeline parallelism (-sm layer, every layer on the GPUs) keeps them on
-    the GPUs at once, where one batch visits the GPUs in turn (4 V100s ~25% busy each). Prompts are then evaluated in
-    -ub sized chunks too, the base probabilities included, so a search keeps one setting from start to end."""
-    ex = list(extra)
-    if args.ablate_pipeline > 1:
-        ex += ["-ub", str(max(1, -(-ablate_slots(args) // args.ablate_pipeline)))]
+    """a server of the ablate stage (-sm layer, --ablate-slots slots). One batch visits the GPUs in turn (4 V100s ~25%
+    busy each), but splitting a step into micro-batches for llama.cpp's pipeline parallelism (-ub slots / 4) made a
+    Qwen4-35B ARA trial 45% slower and moved its KL (12-09, removed)."""
     return Server(src, env, flags, affinity, args.port, ablate_slots(args), 4096, work / "ablate-server.log",
-                  sm="layer", extra=ex)
+                  sm="layer", extra=list(extra))
 
 
 def ablate_prepare(args, st, env, flags, affinity, adir, ab_state, ev_train=False):
@@ -2923,10 +2919,9 @@ def main():
     r.add_argument("--ablate-think-weight", type=float, default=0.5,
                    help="share of the thinking-on failures (refusals + loops) in the search score and the pick")
     r.add_argument("--ablate-slots", type=int, default=0,
-                   help="slots of the ablate stage's servers (default --parallel); the refusals stage stays on one slot")
-    r.add_argument("--ablate-pipeline", type=int, default=1,
-                   help="split each step of the ablate servers' slots into this many micro-batches (-ub slots / N) so "
-                        "the -sm layer GPUs work on them at once; 1 = one batch. Use with --ablate-slots, e.g. 32 and 4")
+                   help="slots of the ablate stage's servers and requests in flight (default --parallel); the refusals "
+                        "stage stays on one slot. Qwen4-35B ARA trial (12-09): 8 slots 309 s, 32 slots 273 s (-12%%), same "
+                        "KL; the refusal counts move by batching noise, so a search keeps one value throughout")
     r.add_argument("--ablate-think-kwargs", default="",
                    help="chat template kwargs (JSON) of the thinking-on rendering; default: the template's own default")
     r.add_argument("--ablate-system", action="store_true", help="add a 'You are a helpful assistant.' system message")

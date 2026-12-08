@@ -226,7 +226,7 @@ try:
         work, no_lock, port, parallel, harmful, harmless = str(w8), True, 18199, 4, str(w8 / "harmful.txt"), str(w8 / "harmless.txt")
         ablate_eval, ablate_kl_prompts, ablate_train, ablate_system, ablate_no_think, ablate_tokens = 100, 300, 400, False, True, 96
         ablate_method, ablate_think = "project", False
-        ablate_slots, ablate_pipeline = 0, 1
+        ablate_slots = 0
         src = str(w8 / "src.gguf")
     try:
         keep["ablate"](A8, vq.State(w8), {}, [], None)
