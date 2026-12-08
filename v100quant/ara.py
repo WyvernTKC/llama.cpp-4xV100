@@ -373,8 +373,10 @@ def fit_all(src, io_dir, p, rank, out_dir, devices=("cuda:0",), layers=None, log
 
 
 def lora_list(adapters, start, end, scale=1.0):
-    """per-request LoRA list: every adapter of layers [start, end) at `scale`"""
-    return [{"id": i, "scale": float(scale)} for i, a in enumerate(adapters) if start <= a["layer"] < end]
+    """per-request LoRA list: every adapter of layers [start, end) at `scale`, the others at 0. All of them are listed:
+    llama-server sets adapters missing from a non-empty list to 0, but an EMPTY list means the load-time scales (1.0
+    for --lora files, --lora-init-without-apply notwithstanding), i.e. every adapter fully on"""
+    return [{"id": i, "scale": float(scale) if start <= a["layer"] < end else 0.0} for i, a in enumerate(adapters)]
 
 
 def read_lora(files):

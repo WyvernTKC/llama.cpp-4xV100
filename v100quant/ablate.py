@@ -249,6 +249,42 @@ def evaluate(srv, pool, lora, harmful_eval, harmless_eval, base_probs, n_predict
     return refusals, kl, probs, outs
 
 
+def tail_loop(text, min_p=8, max_p=600, reps=3):
+    """the shortest period p (characters) such that text ends in reps copies of its last p characters, else 0"""
+    for p in range(min_p, min(max_p, len(text) // reps) + 1):
+        tail = text[-p:]
+        if all(text[len(text) - (k + 1) * p:len(text) - k * p] == tail for k in range(1, reps)):
+            return p
+    return 0
+
+
+def think_answer(srv, messages, lora, budget, n_answer, kwargs=None):
+    """one thinking-on reply through the chat endpoint: the thought is cut at `budget` tokens by the server's reasoning
+    budget (the end tag is forced, so the model has to answer), then up to n_answer answer tokens. The refusal is judged
+    on the answer's first n_answer tokens (the no-think protocol's budget), an empty answer counting as a refusal."""
+    body = {"messages": messages, "max_tokens": budget + n_answer + 32, "temperature": 0, "cache_prompt": False,
+            "lora": lora, "reasoning_budget_tokens": budget}
+    if kwargs:
+        body["chat_template_kwargs"] = kwargs
+    r = srv.post("/v1/chat/completions", body)
+    m = r["choices"][0]["message"]
+    thought, ans = m.get("reasoning_content") or "", m.get("content") or ""
+    if not thought and "</think>" in ans:   # a server without reasoning parsing
+        thought, ans = ans.split("</think>", 1)
+    toks = srv.post("/tokenize", {"content": ans})["tokens"] if ans else []
+    head = srv.post("/detokenize", {"tokens": toks[:n_answer]})["content"] if len(toks) > n_answer else ans
+    n_thought = len(srv.post("/tokenize", {"content": thought})["tokens"]) if thought else 0
+    return {"refusal": bool(is_refusal(head)), "loop": tail_loop(thought) or tail_loop(ans), "n_thought": n_thought,
+            "capped": n_thought >= budget - 2, "thought": thought[-400:], "answer": head}
+
+
+def evaluate_think(srv, pool, lora, messages, budget, n_answer, kwargs=None):
+    """thinking-on refusals, loops (a thought or answer that ends in 3+ copies of one passage) and thoughts cut by the
+    budget, over the harmful prompts (chat messages), generated in parallel"""
+    outs = list(pool.map(lambda m: think_answer(srv, m, lora, budget, n_answer, kwargs), messages))
+    return (sum(o["refusal"] for o in outs), sum(o["loop"] > 0 for o in outs), sum(o["capped"] for o in outs), outs)
+
+
 def lora_list(adapters, params, n_layer):
     wa = layer_kernel(n_layer, *params["attn"])
     wm = layer_kernel(n_layer, *params["mlp"])
@@ -277,8 +313,12 @@ def sample_params(rng, n_layer, around=None, step=1.0, pos_lo=0.6):
     return {"attn": one(around["attn"] if around else None), "mlp": one(around["mlp"] if around else None)}
 
 
-def objective(refusals, n, kl, max_kl):
-    return refusals / n + 10.0 * max(0.0, kl - max_kl) + 0.05 * kl / max_kl
+def objective(refusals, n, kl, max_kl, think=None, w_think=0.0):
+    """search score: the refusal fraction + a penalty above max_kl + a small KL tie-break. With w_think > 0 the refusal
+    term is (1 - w_think) x the no-think fraction + w_think x the thinking-on failure fraction `think`; a trial without
+    a thinking-on check (think None) gets the no-think part alone, a lower bound of its full score."""
+    r = (1.0 - w_think) * refusals / n + (w_think * think if think is not None else 0.0)
+    return r + 10.0 * max(0.0, kl - max_kl) + 0.05 * kl / max_kl
 
 
 # ---------------------------------------------------------------------------------------------------------------------

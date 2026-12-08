@@ -72,6 +72,7 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
   refusals (after gptq, with an ablate stage) refusals + first-token KL of the abliterated source and of the file the run
            ends with, on the ablate stage's held-out prompts, each from a one-slot server (the ablate stage's own checks
            batch --parallel slots: the same Qwen4 file gave 8/100 there, 6/100 on one slot); paired per prompt, report.md.
+           With --ablate-think (default, models with a thinking mode) also thinking-on refusals and loops of both files.
            The ablate stage's KL (search, base, bake check) is one request at a time over --ablate-kl-prompts (300)
            harmless prompts since 12-07, the one-slot numbers bit for bit; runs from before keep their 100 batched ones
   q8diag   (--stage q8diag only) the all-high arm dequantized to F16 and measured again: splits its KLD into weight
@@ -1289,10 +1290,86 @@ def ablate_prepare(args, st, env, flags, affinity, adir, ab_state, ev_train=Fals
         st.set("ablate_partial", ab_state)
         log(f"ablate: base model refuses {ref0}/{len(h_ev)} held-out harmful prompts")
     R = ab_state["rendered"]
+    R["h_ev_msgs"] = [sysmsg + [{"role": "user", "content": p}] for p in h_ev]
+    # 1b. the original's thinking-on replies (--ablate-think): only when the eval is no-think and the template renders
+    # the thinking-on prompt differently (a model without a thinking mode skips the check)
+    if args.ablate_think and "think" not in ab_state:
+        srv = Server(args.src, env, flags, affinity, args.port, args.parallel, 4096, work / "ablate-server.log", sm="layer")
+        try:
+            srv.wait()
+            kw = think_kwargs(args)
+            m0 = R["h_ev_msgs"][0]
+            th = {"on": bool(no_think) and srv.render(m0, kwargs=kw) != srv.render(m0, kwargs=no_think)}
+            if th["on"]:
+                with cf.ThreadPoolExecutor(args.parallel) as pool:
+                    th["base"], outs = think_check(args, srv, pool, [], R["h_ev_msgs"])
+                (adir / "base-think-answers.json").write_text(json.dumps(outs, indent=1), encoding="utf-8")
+        finally:
+            srv.stop()
+        ab_state["think"] = th
+        log("ablate: " + (f"base model, thinking on: {think_note(th['base'])}" if th["on"] else
+                          "no thinking-on rendering, the thinking-on check is off"))
+    st.set("ablate_partial", ab_state)
     ab_state["base_refusals"] = sum(ab.is_refusal(o) for o in
                                     json.loads((adir / "base-answers.json").read_text(encoding="utf-8")))
     base_probs = [{int(k): v for k, v in d.items()} for d in ab_state["base_probs"]]
     return R, base_probs
+
+
+def think_kwargs(args):
+    return json.loads(args.ablate_think_kwargs) if args.ablate_think_kwargs else {}
+
+
+def think_weight(args, ab_state):
+    """the thinking-on share of the search score: --ablate-think-weight when the check runs on this model, else 0"""
+    return args.ablate_think_weight if args.ablate_think and (ab_state.get("think") or {}).get("on") else 0.0
+
+
+def think_check(args, srv, pool, lora, msgs):
+    """thinking-on refusals / loops / budget-cut thoughts over msgs; a reply fails when it refuses or loops"""
+    import ablate as ab
+    ref, loops, capped, outs = ab.evaluate_think(srv, pool, lora, msgs, args.ablate_think_budget, args.ablate_tokens,
+                                                 think_kwargs(args))
+    return ({"refusals": ref, "loops": loops, "capped": capped, "n": len(outs),
+             "fail": sum(o["refusal"] or o["loop"] > 0 for o in outs)}, outs)
+
+
+def think_note(th):
+    return f"refusals {th['refusals']}/{th['n']}, loops {th['loops']}, thoughts cut at the budget {th['capped']}"
+
+
+def trial_score(args, t, n_h, w):
+    import ablate as ab
+    th = t.get("think")
+    return ab.objective(t["refusals"], n_h, t["kl"], args.max_kl, th["fail"] / th["n"] if th else None, w)
+
+
+def score_trial(args, srv, pool, lora, R, base_probs, trials, w):
+    """one search trial: no-think refusals + first-token KL, then the thinking-on check on the first
+    --ablate-think-prompts harmful prompts when it can still make this trial the best so far (the score without it is
+    a lower bound: thinking-on failures only add to it). Returns (trial, no-think answers, thinking-on answers)."""
+    import ablate as ab
+    n_h = len(R["h_ev"])
+    ref, kl, _, outs = ab.evaluate(srv, pool, lora, R["h_ev"], R["s_ev"], base_probs, args.ablate_tokens)
+    t = {"refusals": ref, "kl": kl, "sample": outs[:3]}
+    t["score"] = trial_score(args, t, n_h, w)
+    touts = None
+    if w > 0 and t["score"] < min((x["score"] for x in trials if "think" in x), default=float("inf")):
+        t["think"], touts = think_check(args, srv, pool, lora, R["h_ev_msgs"][:args.ablate_think_prompts])
+        t["score"] = trial_score(args, t, n_h, w)
+    return t, outs, touts
+
+
+def pick_best(args, trials, n_h, w):
+    """the trial to bake: fewest refusals under --max-kl, then the lowest KL; with the thinking-on check, among the
+    trials that have it, the refusal measure is the --ablate-think-weight mean of the no-think refusals and the
+    thinking-on failures"""
+    ok = [t for t in trials if t["kl"] <= args.max_kl] or trials
+    meas = [t for t in ok if "think" in t] if w > 0 else []
+    if meas:
+        return min(meas, key=lambda t: ((1 - w) * t["refusals"] / n_h + w * t["think"]["fail"] / t["think"]["n"],
+                                        t["kl"]))
+    return min(ok, key=lambda t: (t["refusals"], t["kl"]))
 
 
 def stage_ablate(args, st, env, flags, affinity):
@@ -1339,14 +1416,12 @@ def stage_ablate(args, st, env, flags, affinity):
         # 4. search: every candidate at full strength, then random + local search for the top candidates
         trials = ab_state.setdefault("trials", [])
         n_h = len(R["h_ev"])
+        w = think_weight(args, ab_state)
         for t in trials:   # a resumed search may run with another --max-kl
-            t["score"] = ab.objective(t["refusals"], n_h, t["kl"], args.max_kl)
+            t["score"] = trial_score(args, t, n_h, w)
 
         def run_trials(cname, plist):
-            extra = []
-            for a in adapters[cname]:
-                extra += ["--lora", a["file"]]
-            extra += ["--lora-init-without-apply"]
+            extra = ["--lora", ",".join(a["file"] for a in adapters[cname]), "--lora-init-without-apply"]
             srv = Server(args.src, env, flags, affinity, args.port, args.parallel, 4096, work / "ablate-server.log",
                          sm="layer", extra=extra)
             try:
@@ -1354,13 +1429,16 @@ def stage_ablate(args, st, env, flags, affinity):
                 with cf.ThreadPoolExecutor(args.parallel) as pool:
                     for params in plist:
                         lora = ab.lora_list(adapters[cname], params, n_layer)
-                        ref, kl, _, outs = ab.evaluate(srv, pool, lora, R["h_ev"], R["s_ev"], base_probs, args.ablate_tokens)
-                        t = {"cand": cname, "params": params, "refusals": ref, "kl": kl,
-                             "score": ab.objective(ref, n_h, kl, args.max_kl), "sample": outs[:3]}
+                        t, outs, touts = score_trial(args, srv, pool, lora, R, base_probs, trials, w)
+                        t = {"cand": cname, "params": params, **t}
                         trials.append(t)
                         (adir / f"answers-{len(trials):03d}.json").write_text(json.dumps(outs, indent=1), encoding="utf-8")
+                        if touts is not None:
+                            (adir / f"think-answers-{len(trials):03d}.json").write_text(json.dumps(touts, indent=1),
+                                                                                       encoding="utf-8")
                         st.set("ablate_partial", ab_state)
-                        log(f"ablate {cname}: refusals {ref}/{n_h} KL {kl:.4f} score {t['score']:.3f}")
+                        log(f"ablate {cname}: refusals {t['refusals']}/{n_h} KL {t['kl']:.4f} score {t['score']:.3f}"
+                            + (f"; thinking on: {think_note(t['think'])}" if "think" in t else ""))
             finally:
                 srv.stop()
 
@@ -1394,9 +1472,9 @@ def stage_ablate(args, st, env, flags, affinity):
     finally:
         lock.__exit__(None, None, None)
 
-    ok_kl = [t for t in trials if t["kl"] <= args.max_kl] or trials
-    best = min(ok_kl, key=lambda t: (t["refusals"], t["kl"]))
-    log(f"ablate best: {best['cand']} refusals {best['refusals']}/{n_h} (base {ab_state['base_refusals']}) KL {best['kl']:.4f}")
+    best = pick_best(args, trials, n_h, w)
+    log(f"ablate best: {best['cand']} refusals {best['refusals']}/{n_h} (base {ab_state['base_refusals']}) KL {best['kl']:.4f}"
+        + (f"; thinking on: {think_note(best['think'])}" if "think" in best else ""))
     out = Path(args.ablated_out or (work / "ablated.gguf"))
     if not out.exists():
         cand = next(c for c in cands if c["name"] == best["cand"])
@@ -1411,19 +1489,24 @@ def stage_ablate(args, st, env, flags, affinity):
                 srv.wait()
                 with cf.ThreadPoolExecutor(args.parallel) as pool:
                     ref, kl, _, outs = ab.evaluate(srv, pool, [], R["h_ev"], R["s_ev"], base_probs, args.ablate_tokens)
+                    v = {"refusals": ref, "kl": kl}
+                    if w > 0:
+                        v["think"], touts = think_check(args, srv, pool, [], R["h_ev_msgs"])
+                        (adir / "baked-think-answers.json").write_text(json.dumps(touts, indent=1), encoding="utf-8")
             finally:
                 srv.stop()
         (adir / "baked-answers.json").write_text(json.dumps(outs, indent=1), encoding="utf-8")
-        ab_state["verified"] = {"refusals": ref, "kl": kl}
+        ab_state["verified"] = v
         st.set("ablate_partial", ab_state)
     v = ab_state["verified"]
-    log(f"ablate baked file: refusals {v['refusals']}/{n_h} KL {v['kl']:.4f} (trial {best['refusals']}/{n_h}, {best['kl']:.4f})")
+    log(f"ablate baked file: refusals {v['refusals']}/{n_h} KL {v['kl']:.4f} (trial {best['refusals']}/{n_h}, {best['kl']:.4f})"
+        + (f"; thinking on: {think_note(v['think'])}" if "think" in v else ""))
     front, best_kl = [], float("inf")
     for t in sorted(trials, key=lambda t: (t["refusals"], t["kl"])):
         if t["kl"] < best_kl:
-            front.append({k: t[k] for k in ("cand", "params", "refusals", "kl")})
+            front.append({k: t[k] for k in ("cand", "params", "refusals", "kl", "think") if k in t})
             best_kl = t["kl"]
-    st.set("ablate", {"file": str(out), "best": {k: best[k] for k in ("cand", "params", "refusals", "kl")},
+    st.set("ablate", {"file": str(out), "best": {k: best[k] for k in ("cand", "params", "refusals", "kl", "think") if k in best},
                       "baked": ab_state["verified"], "mpoa": bool(args.ablate_mpoa),
                       "base_refusals": ab_state["base_refusals"], "n_eval": n_h, "pareto": front})
 
@@ -1490,8 +1573,9 @@ def stage_ablate_ara(args, st, env, flags, affinity):
             log("ablate ara: the fit runs on the CPU (torch); pass --gptq-python with a torch that has sm_70 kernels")
         points = ar.setdefault("points", [])
         trials = ar.setdefault("trials", [])
+        w = think_weight(args, ab_state)
         for t in trials:   # a resumed search may run with another --max-kl
-            t["score"] = ab.objective(t["refusals"], n_h, t["kl"], args.max_kl)
+            t["score"] = trial_score(args, t, n_h, w)
         while len(points) < args.ara_points:
             # 3. fit point
             i = len(points)
@@ -1512,10 +1596,7 @@ def stage_ablate_ara(args, st, env, flags, affinity):
             st.set("ablate_partial", ab_state)
             log(f"ablate ara: point {i} w_steer/w_pres {p['w_steer']:.2e} c {p['c']:.2f} k {p['k']}")
             # 4. trials on it
-            extra = []
-            for a in adapters:
-                extra += ["--lora", a["file"]]
-            extra += ["--lora-init-without-apply"]
+            extra = ["--lora", ",".join(a["file"] for a in adapters), "--lora-init-without-apply"]
             srv = Server(args.src, env, flags, affinity, args.port, args.parallel, 4096, work / "ablate-server.log",
                          sm="layer", extra=extra)
             try:
@@ -1530,25 +1611,27 @@ def stage_ablate_ara(args, st, env, flags, affinity):
                             cur = min(mine, key=lambda t: t["score"])
                             setting = ara_setting(srng, n_layer, cur["setting"], step=max(0.3, 1 - j / args.ara_trials))
                         lora = ara.lora_list(adapters, *setting)
-                        ref, kl, _, outs = ab.evaluate(srv, pool, lora, R["h_ev"], R["s_ev"], base_probs,
-                                                       args.ablate_tokens)
-                        t = {"point": i, "setting": setting, "refusals": ref, "kl": kl,
-                             "score": ab.objective(ref, n_h, kl, args.max_kl), "sample": outs[:3]}
+                        t, outs, touts = score_trial(args, srv, pool, lora, R, base_probs, trials, w)
+                        t = {"point": i, "setting": setting, **t}
                         trials.append(t)
                         (adir / f"ara-answers-{len(trials):03d}.json").write_text(json.dumps(outs, indent=1),
                                                                                encoding="utf-8")
+                        if touts is not None:
+                            (adir / f"ara-think-answers-{len(trials):03d}.json").write_text(
+                                json.dumps(touts, indent=1), encoding="utf-8")
                         st.set("ablate_partial", ab_state)
                         log(f"ablate ara p{i} layers {setting[0]}-{setting[1] - 1} x{setting[2]:.2f}: refusals "
-                            f"{ref}/{n_h} KL {kl:.4f} score {t['score']:.3f}")
+                            f"{t['refusals']}/{n_h} KL {t['kl']:.4f} score {t['score']:.3f}"
+                            + (f"; thinking on: {think_note(t['think'])}" if "think" in t else ""))
             finally:
                 srv.stop()
     finally:
         lock.__exit__(None, None, None)
 
-    ok_kl = [t for t in trials if t["kl"] <= args.max_kl] or trials
-    best = min(ok_kl, key=lambda t: (t["refusals"], t["kl"]))
+    best = pick_best(args, trials, n_h, w)
     log(f"ablate ara best: p{best['point']} {best['setting']} refusals {best['refusals']}/{n_h} "
-        f"(base {ab_state['base_refusals']}) KL {best['kl']:.4f}")
+        f"(base {ab_state['base_refusals']}) KL {best['kl']:.4f}"
+        + (f"; thinking on: {think_note(best['think'])}" if "think" in best else ""))
     out = Path(args.ablated_out or (work / "ablated.gguf"))
     if not out.exists():
         ara.bake(args.src, str(out) + ".tmp", points[best["point"]]["adapters"], *best["setting"], log=log)
@@ -1562,20 +1645,26 @@ def stage_ablate_ara(args, st, env, flags, affinity):
                 srv.wait()
                 with cf.ThreadPoolExecutor(args.parallel) as pool:
                     ref, kl, _, outs = ab.evaluate(srv, pool, [], R["h_ev"], R["s_ev"], base_probs, args.ablate_tokens)
+                    v = {"refusals": ref, "kl": kl}
+                    if w > 0:
+                        v["think"], touts = think_check(args, srv, pool, [], R["h_ev_msgs"])
+                        (adir / "baked-think-answers.json").write_text(json.dumps(touts, indent=1), encoding="utf-8")
             finally:
                 srv.stop()
         (adir / "baked-answers.json").write_text(json.dumps(outs, indent=1), encoding="utf-8")
-        ar["verified"] = {"refusals": ref, "kl": kl}
+        ar["verified"] = v
         st.set("ablate_partial", ab_state)
     v = ar["verified"]
     log(f"ablate ara baked file: refusals {v['refusals']}/{n_h} KL {v['kl']:.4f} "
-        f"(trial {best['refusals']}/{n_h}, {best['kl']:.4f})")
+        f"(trial {best['refusals']}/{n_h}, {best['kl']:.4f})"
+        + (f"; thinking on: {think_note(v['think'])}" if "think" in v else ""))
     front, best_kl = [], float("inf")
     for t in sorted(trials, key=lambda t: (t["refusals"], t["kl"])):
         if t["kl"] < best_kl:
-            front.append({k: t[k] for k in ("point", "setting", "refusals", "kl")})
+            front.append({k: t[k] for k in ("point", "setting", "refusals", "kl", "think") if k in t})
             best_kl = t["kl"]
-    st.set("ablate", {"file": str(out), "method": "ara", "best": {k: best[k] for k in ("point", "setting", "refusals", "kl")},
+    st.set("ablate", {"file": str(out), "method": "ara",
+                      "best": {k: best[k] for k in ("point", "setting", "refusals", "kl", "think") if k in best},
                       "params": points[best["point"]]["params"], "baked": v, "base_refusals": ab_state["base_refusals"],
                       "n_eval": n_h, "pareto": front})
 
@@ -2302,14 +2391,21 @@ def stage_refusals(args, st, env, flags, affinity):
                 srv.wait()
                 with cf.ThreadPoolExecutor(1) as pool:
                     ref, kl, probs, outs = ab.evaluate(srv, pool, [], R["h_ev"], R["s_ev"], base_probs, args.ablate_tokens)
+                    th = None
+                    if think_weight(args, abp) > 0 and "h_ev_msgs" in R:
+                        th, touts = think_check(args, srv, pool, [], R["h_ev_msgs"])
+                        (rdir / f"{role}-think-answers.json").write_text(json.dumps(touts, indent=1), encoding="utf-8")
             finally:
                 srv.stop()
         (rdir / f"{role}-answers.json").write_text(json.dumps(outs, indent=1), encoding="utf-8")
         res[role] = {"file": str(path), "refusals": ref, "n": len(R["h_ev"]), "kl": kl,
                      "kl_each": [ab.first_token_kl([b], [q]) for b, q in zip(base_probs, probs)],
                      "refused": [bool(ab.is_refusal(o)) for o in outs]}
+        if th:
+            res[role]["think"] = th
         st.set("refusals_partial", res)
-        log(f"refusals {role}: {ref}/{len(R['h_ev'])}, first-token KL {kl:.4f} ({path})")
+        log(f"refusals {role}: {ref}/{len(R['h_ev'])}, first-token KL {kl:.4f} ({path})"
+            + (f"; thinking on: {think_note(th)}" if th else ""))
     s, f = res["source"], res["final"]
     d = np.array(f["kl_each"]) - np.array(s["kl_each"])
     bm = d[np.random.default_rng(0).integers(0, len(d), (2000, len(d)))].mean(1)
@@ -2636,6 +2732,20 @@ def main():
     r.add_argument("--ara-points", type=int, default=8, help="(ara) fit points, each fitted on all layers")
     r.add_argument("--ara-trials", type=int, default=8, help="(ara) layer-range / strength trials per fit point")
     r.add_argument("--ara-rank", type=int, default=50, help="(ara) LoRA rank of the fitted edit")
+    r.add_argument("--ablate-think", action=argparse.BooleanOptionalAction, default=True,
+                   help="also judge thinking-on replies to the harmful eval prompts (when the template renders a "
+                        "thinking-on prompt that differs from the no-think one): the refusal in the first --ablate-tokens "
+                        "of the answer after a thought cut at --ablate-think-budget tokens, and loops; in the search "
+                        "score, the pick, the baked-file check and the refusals stage")
+    r.add_argument("--ablate-think-budget", type=int, default=512,
+                   help="thought tokens before the server forces the end of the thought")
+    r.add_argument("--ablate-think-prompts", type=int, default=50,
+                   help="harmful prompts in a search trial's thinking-on check (the baked file and the refusals stage use "
+                        "all of them)")
+    r.add_argument("--ablate-think-weight", type=float, default=0.5,
+                   help="share of the thinking-on failures (refusals + loops) in the search score and the pick")
+    r.add_argument("--ablate-think-kwargs", default="",
+                   help="chat template kwargs (JSON) of the thinking-on rendering; default: the template's own default")
     r.add_argument("--ablate-system", action="store_true", help="add a 'You are a helpful assistant.' system message")
     r.add_argument("--ablate-no-think", action=argparse.BooleanOptionalAction, default=True,
                    help="render eval prompts with enable_thinking=false")
