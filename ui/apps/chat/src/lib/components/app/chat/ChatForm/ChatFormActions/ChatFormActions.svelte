@@ -9,14 +9,27 @@
 		ChatFormContextGauge,
 		ModelsSelector
 	} from '#lib/components/app/index.ts';
-	import { ICON_CLASS_DEFAULT, SET_WORKING_DIRECTORY_LABEL } from '#lib/constants/index.ts';
+	import {
+		CHAT_FORM_CONTROLS_FADE_MS,
+		CHAT_FORM_CONTROLS_GROW_MS,
+		ICON_CLASS_DEFAULT,
+		SET_WORKING_DIRECTORY_LABEL
+	} from '#lib/constants/index.ts';
 	import { setChatFormActionsContext } from '#lib/contexts/index.ts';
 	import { FileTypeCategory } from '#lib/enums/index.ts';
 	import { useChatFormModel } from '#lib/hooks/use-chat-form-model.svelte.ts';
 	import { useShowContextGauge } from '#lib/hooks/use-context-gauge.svelte.ts';
 	import { ChatService } from '#lib/services/index.ts';
-	import { conversationsStore, deviceStore, settingsStore, toolsStore } from '#lib/stores/index.ts';
+	import {
+		contextStatsStore,
+		conversationsStore,
+		deviceStore,
+		settingsStore,
+		toolsStore
+	} from '#lib/stores/index.ts';
 	import { abbreviateWorkingDir, getFileTypeCategory } from '#lib/utils/index.ts';
+	import { cubicInOut } from 'svelte/easing';
+	import { fade } from 'svelte/transition';
 
 	interface Props {
 		canSend?: boolean;
@@ -34,6 +47,8 @@
 		showAddButton?: boolean;
 		showDictateButton?: boolean;
 		showModelSelector?: boolean;
+		/** Draws the context gauge and model selector here; off when the form shows them below. */
+		showModelControls?: boolean;
 		uploadedFiles?: ChatUploadedFile[];
 		/** The chat's working directory, which the + menu names. */
 		workingDirectory?: string | null;
@@ -43,6 +58,7 @@
 		onMicClick?: () => void;
 		onStop?: () => void;
 		onSystemPromptClick?: () => void;
+		onToolsClick?: () => void;
 		onWorkingDirectoryClick?: () => void;
 	}
 
@@ -63,9 +79,11 @@
 		onMicClick,
 		onStop,
 		onSystemPromptClick,
+		onToolsClick,
 		onWorkingDirectoryClick,
 		showAddButton = true,
 		showDictateButton = false,
+		showModelControls = true,
 		showModelSelector = true,
 		uploadedFiles = [],
 		workingDirectory = null
@@ -130,6 +148,9 @@
 		get onSystemPromptClick() {
 			return onSystemPromptClick;
 		},
+		get onToolsClick() {
+			return onToolsClick;
+		},
 		get onWorkingDirectoryClick() {
 			return onWorkingDirectoryClick;
 		},
@@ -158,23 +179,36 @@
 		</div>
 	{/if}
 
-	<div class="flex items-center gap-1.5">
-		<!-- a phone shows the gauge pinned to the chat screen's top right instead -->
-		{#if showContextGauge.current && !deviceStore.isMobile}
-			<ChatFormContextGauge />
-		{/if}
+	<!-- the model and its gauge leave the form before the room under it opens for them, and come
+	     back once that room has closed. They stand a little apart from the keys, and from each
+	     other, as what the message goes to rather than what sends it -->
+	{#if showModelControls}
+		<div
+			in:fade={{
+				delay: CHAT_FORM_CONTROLS_FADE_MS + CHAT_FORM_CONTROLS_GROW_MS,
+				duration: CHAT_FORM_CONTROLS_FADE_MS,
+				easing: cubicInOut
+			}}
+			out:fade={{ duration: CHAT_FORM_CONTROLS_FADE_MS, easing: cubicInOut }}
+			class="flex items-center gap-0.5 md:mr-2 md:gap-1.5"
+		>
+			{#if showModelSelector}
+				<!-- the reasoning effort sits in the model picker, under the models -->
+				<ModelsSelector
+					bind:this={selectorModelRef}
+					{disabled}
+					forceForegroundText
+					showReasoning
+					useGlobalSelection
+				/>
+			{/if}
 
-		{#if showModelSelector}
-			<!-- the reasoning effort sits in the model picker, under the models -->
-			<ModelsSelector
-				bind:this={selectorModelRef}
-				{disabled}
-				forceForegroundText
-				showReasoning
-				useGlobalSelection
-			/>
-		{/if}
-	</div>
+			<!-- a phone shows the gauge pinned to the chat screen's top right instead -->
+			{#if (showContextGauge.current || contextStatsStore.activeModelId) && !deviceStore.isMobile}
+				<ChatFormContextGauge />
+			{/if}
+		</div>
+	{/if}
 
 	{#if isReasoning && !canSend}
 		<Button

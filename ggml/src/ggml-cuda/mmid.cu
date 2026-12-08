@@ -24,6 +24,10 @@ static_assert(sizeof(mm_ids_helper_store) == 4, "unexpected size for mm_ids_help
 // ids_dst describes the same mapping but for the dst tensor.
 // The upper and lower bounds for the ith expert in the compact src1 tensor are stored in expert_bounds[i:i+1].
 //
+// A skipped slot (id -1) has no expert. The block after the expert blocks takes these slots as expert -1, so that they
+// get valid indices: their compact columns come before those of expert 0 and no matmul reads them. The blocks after it
+// zero the dst rows of the skipped slots.
+//
 // A block is one expert. Its warps each scan a contiguous range of tokens, a lane per id, and keep their matches in shared
 // memory from their first token on: the ids of a token follow each other and its experts differ, so a token matches at
 // most once and the order of the ids is that of the tokens. The matches are written after the counts of the warps
@@ -107,6 +111,39 @@ static __device__ __noinline__ int mm_ids_helper_repeated(
     return n_compact;
 }
 
+// Zeroes the dst rows of the skipped slots (id -1) in part `part` of `nparts` of the (token, slot) indices. A warp checks
+// 32 ids with one ballot and writes the rows of the skipped ones together. Out of line, as mm_ids_helper_repeated.
+static __device__ __noinline__ void mm_ids_zero_skipped(
+        const int32_t * __restrict__ ids, float * __restrict__ dst, const int n_tokens, const int n_expert_used, const int si1,
+        const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, const int part, const int nparts) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int n_ids   = n_tokens*n_expert_used;
+    const int n_part  = (n_ids + nparts - 1) / nparts;
+    const int i_begin = part*n_part;
+    const int i_end   = min(i_begin + n_part, n_ids);
+
+    for (int i0 = i_begin + (int) threadIdx.y*warp_size; i0 < i_end; i0 += (int) blockDim.y*warp_size) {
+        const int i  = i0 + threadIdx.x;
+        const int it = i / n_expert_used;
+        const ggml_cuda_thread_mask_t skipped = ggml_cuda_ballot(i < i_end && ids[it*si1 + i - it*n_expert_used] < 0);
+        if (skipped == 0) {
+            continue;
+        }
+#pragma unroll 1
+        for (int l = 0; l < warp_size; ++l) {
+            if (((skipped >> l) & 1) == 0) {
+                continue;
+            }
+            const int is  = i0 + l;
+            const int its = is / n_expert_used;
+            float * row = dst + its*stride_col_dst + (is - its*n_expert_used)*stride_channel_dst;
+            for (int r = threadIdx.x; r < nrows; r += warp_size) {
+                row[r] = 0.0f;
+            }
+        }
+    }
+}
+
 // vec4: n_expert_used_template and the row stride of the ids are multiples of 4, and the ids are 16-byte aligned. A lane
 //   then reads 4 ids of one token at once, of which at most one is the expert unless the ids repeat: one ballot ranks 4
 //   ids a lane.
@@ -114,11 +151,20 @@ template <int n_expert_used_template, bool vec4>
 __launch_bounds__(MM_IDS_HELPER_MAX_WARPS*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mm_ids_helper(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
-        const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse,
-        const int room) {
+        const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1,
+        const bool write_inverse, const int room,
+        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
-    const int expert = blockIdx.x;
+
+    if ((int) blockIdx.x > n_experts) {
+        mm_ids_zero_skipped(ids, dst, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst,
+            blockIdx.x - n_experts - 1, gridDim.x - n_experts - 1);
+        return;
+    }
+
+    // the block after the last expert takes the skipped slots (id -1)
+    const int expert = (int) blockIdx.x == n_experts ? -1 : (int) blockIdx.x;
     const int warp   = threadIdx.y;
     const int nwarps = blockDim.y;
 
@@ -248,23 +294,24 @@ static __global__ void mm_ids_helper(
             n_expert_used, nex_prev, nchannels_y, si1, sis1, write_inverse);
     }
 
-    if (warp != 0 || threadIdx.x != 0) {
+    if (warp != 0 || threadIdx.x != 0 || expert < 0) {
         return;
     }
 
     expert_bounds[expert] = nex_prev;
 
-    if (expert < static_cast<int>(gridDim.x) - 1) {
+    if (expert < n_experts - 1) {
         return;
     }
 
-    expert_bounds[gridDim.x] = nex_prev + n_compact;
+    expert_bounds[n_experts] = nex_prev + n_compact;
 }
 
 template <int n_expert_used_template>
 static void launch_mm_ids_helper(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
-        const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+        const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse,
+        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
     GGML_ASSERT(n_tokens          < (1 << 22) && "too few bits in mm_ids_helper_store");
     GGML_ASSERT(n_expert_used_var < (1 << 10) && "too few bits in mm_ids_helper_store");
 
@@ -285,7 +332,11 @@ static void launch_mm_ids_helper(
     const int    tokens_per_warp = (n_tokens + nwarps - 1) / nwarps;
     const int    room            = (int) std::min<size_t>(tokens_per_warp, (smpbo - nbytes_counts) / (nwarps*sizeof(mm_ids_helper_store)));
 
-    const dim3 num_blocks(n_experts, 1, 1);
+    // the expert blocks, the block of the skipped slots, then up to one zeroing block per SM, each a range of the ids
+    const int  n_ids        = n_tokens*n_expert_used_var;
+    const int  nsm          = ggml_cuda_info().devices[id].nsm;
+    const int  nblocks_zero = dst == nullptr ? 0 : std::min(nsm, (n_ids + nwarps*warp_size - 1) / (nwarps*warp_size));
+    const dim3 num_blocks(n_experts + 1 + nblocks_zero, 1, 1);
     const dim3 block_size(warp_size, nwarps, 1);
     const size_t nbytes_shared = size_t(nwarps)*room*sizeof(mm_ids_helper_store) + nbytes_counts;
     GGML_ASSERT(nbytes_shared <= smpbo);
@@ -293,12 +344,14 @@ static void launch_mm_ids_helper(
         if constexpr (vec4_ok) {
             CUDA_SET_SHARED_MEMORY_LIMIT((mm_ids_helper<n_expert_used_template, true>), smpbo);
             mm_ids_helper<n_expert_used_template, true><<<num_blocks, block_size, nbytes_shared, stream>>>
-                (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse, room);
+                (ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse, room,
+                 dst, nrows, stride_channel_dst, stride_col_dst);
         }
     } else {
         CUDA_SET_SHARED_MEMORY_LIMIT((mm_ids_helper<n_expert_used_template, false>), smpbo);
         mm_ids_helper<n_expert_used_template, false><<<num_blocks, block_size, nbytes_shared, stream>>>
-            (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse, room);
+            (ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse, room,
+             dst, nrows, stride_channel_dst, stride_col_dst);
     }
 }
 
@@ -349,33 +402,61 @@ void ggml_cuda_launch_mmq_ids_tile_map(
         (expert_bounds, tile_map, n_experts, J, n_tiles_max, jt_empty);
 }
 
+static __global__ void mm_ids_zero(
+        const int32_t * __restrict__ ids, float * __restrict__ dst, const int n_tokens, const int n_expert_used, const int si1,
+        const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
+    mm_ids_zero_skipped(ids, dst, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst, blockIdx.x, gridDim.x);
+}
+
+void ggml_cuda_launch_mm_ids_zero(
+        const int32_t * ids, float * dst, const int n_tokens, const int n_expert_used, const int si1,
+        const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
+    const int id        = ggml_cuda_get_device();
+    const int warp_size = ggml_cuda_info().devices[id].warp_size;
+    const int nsm       = ggml_cuda_info().devices[id].nsm;
+    constexpr int nwarps = 4;
+    const int n_ids   = n_tokens*n_expert_used;
+    const int nblocks = std::max(1, std::min(nsm, (n_ids + nwarps*warp_size - 1) / (nwarps*warp_size)));
+    mm_ids_zero<<<nblocks, dim3(warp_size, nwarps, 1), 0, stream>>>
+        (ids, dst, n_tokens, n_expert_used, si1, nrows, stride_channel_dst, stride_col_dst);
+}
+
 void ggml_cuda_launch_mm_ids_helper(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
-        const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+        const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int si1, const int sis1, const bool write_inverse,
+        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
     switch (n_expert_used) {
         case  2:
-            launch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
+            launch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse,
+                dst, nrows, stride_channel_dst, stride_col_dst, stream);
             break;
         case  4:
-            launch_mm_ids_helper< 4>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
+            launch_mm_ids_helper< 4>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse,
+                dst, nrows, stride_channel_dst, stride_col_dst, stream);
             break;
         case  6:
-            launch_mm_ids_helper< 6>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
+            launch_mm_ids_helper< 6>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse,
+                dst, nrows, stride_channel_dst, stride_col_dst, stream);
             break;
         case  8:
-            launch_mm_ids_helper< 8>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
+            launch_mm_ids_helper< 8>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse,
+                dst, nrows, stride_channel_dst, stride_col_dst, stream);
             break;
         case 10:
-            launch_mm_ids_helper<10>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
+            launch_mm_ids_helper<10>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse,
+                dst, nrows, stride_channel_dst, stride_col_dst, stream);
             break;
         case 16:
-            launch_mm_ids_helper<16>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
+            launch_mm_ids_helper<16>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse,
+                dst, nrows, stride_channel_dst, stride_col_dst, stream);
             break;
         case 32:
-            launch_mm_ids_helper<32>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
+            launch_mm_ids_helper<32>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse,
+                dst, nrows, stride_channel_dst, stride_col_dst, stream);
             break;
         default:
-            launch_mm_ids_helper< 0>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
+            launch_mm_ids_helper< 0>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse,
+                dst, nrows, stride_channel_dst, stride_col_dst, stream);
             break;
     }
 }

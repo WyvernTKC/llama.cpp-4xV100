@@ -408,7 +408,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                     // the reference computes the indexer scores in F32: https://github.com/huggingface/transformers/blob/0f53828e83f2212060233d2ea552cc76617b8712/src/transformers/models/minimax_m3_vl/modeling_minimax_m3_vl.py#L562
                     ggml_prec_set_acc(sc, GGML_PREC_F32);
                     // unmapped positions come out -inf, so they can never rank into the top-k
-                    sc = ggml_add_inplace(ctx0, sc,
+                    sc = ggml_add(ctx0, sc,
                             ggml_reshape_4d(ctx0, msa->pos_mask, n_ps, 1, 1, ns));
                     ggml_tensor * bs = ggml_pool_2d(ctx0, sc, GGML_OP_POOL_MAX, blk, 1, blk, 1, 0, 0);
                     cb(bs, "msa_bs", il);
@@ -516,7 +516,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                             sc = ggml_reshape_3d(ctx0, sc, n_ps, nt, Hd);
                             // positions after the token or without a cell are -inf
                             ggml_tensor * pm_c = ggml_kq_mask(ctx0, pk_s, qp_c, GGML_KQ_MASK_SWA_NONE, 0, GGML_TYPE_F32);
-                            sc = ggml_add_inplace(ctx0, sc, ggml_reshape_3d(ctx0, pm_c, n_ps, nt, 1));
+                            sc = ggml_add(ctx0, sc, ggml_reshape_3d(ctx0, pm_c, n_ps, nt, 1));
                             ggml_tensor * bs = ggml_pool_2d(ctx0, sc, GGML_OP_POOL_MAX, blk, 1, blk, 1, 0, 0);
                             cb(bs, "msa_bs", il);
 

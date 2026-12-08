@@ -697,8 +697,16 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     // VEGA20 devices are the only devices with dense MMQ -> ggml_cuda_should_use_mmq()
     if (cc == GGML_CUDA_CC_VEGA20) {
         switch (type) { // tuned on MI50 (gfx906)
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q4_1:
+                return ne11 <= 4;
+            case GGML_TYPE_Q3_K:
             case GGML_TYPE_Q4_K:
-                return ne11 <= 7;
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_Q8_0:
+                return ne11 <= 5;
             case GGML_TYPE_NVFP4:
                 return ne11 <= 6;
             default:
@@ -1161,9 +1169,19 @@ static __global__ void mul_mat_vec_q(
         }
     }
 
-    channel_x  = shared_expert ? 0 : ncols_dst == 1 && ids ? (sib ? 0 : ids[channel_dst]) : fastdiv(channel_dst, channel_ratio);
-    channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
+    // a negative id skips the slot: the block reads expert 0 and writes zeros, so no load waits on a branch over the id
+    bool skip = false;
+    if (ncols_dst == 1 && ids) {
+        // the shared expert and the sibling channel have no id
+        const int32_t id = shared_expert || sib ? 0 : ids[channel_dst];
+        skip      = id < 0;
+        channel_x = skip ? 0 : id;
+        channel_y = fastmodulo(channel_dst, nchannels_y);
+    } else {
+        channel_x = shared_expert ? 0 : fastdiv(channel_dst, channel_ratio);
+        channel_y = channel_dst;
+    }
 
     const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y    = sample_dst;
@@ -1219,7 +1237,7 @@ static __global__ void mul_mat_vec_q(
         }
         // gate_ids: the gate's expert sits at its own channel, so its rows are offset from x's
         if constexpr (ncols_dst == 1) {
-            if (ids && fusion.gate_ids != nullptr && !sib) {
+            if (ids && fusion.gate_ids != nullptr && !sib && !skip) {
                 vgate = (const char *) vgate + ((int64_t) fusion.gate_ids[channel_dst] - (int64_t) channel_x)*
                     stride_channel_x*ggml_cuda_type_traits<type>::bs;
             }
@@ -1484,6 +1502,7 @@ static __global__ void mul_mat_vec_q(
                         }
                     }
                 }
+                result = skip ? 0.0f : result;
                 dst[j*col_stride_dst + i] = result;
                 if constexpr (q8) {
                     mmvq_q8_1_slot_store(conv_args.slots + channel_dst*stride_channel_dst + row0 + i,
@@ -1520,8 +1539,8 @@ static __global__ void mul_mat_vec_q(
         for (int p = 0; p < rows_per_cuda_block/2; ++p) {
             if (threadIdx.x == p) {
                 const int r = row0 + 2*p;
-                float v0 = tmp[0][2*p];
-                float v1 = tmp[0][2*p + 1];
+                float v0 = skip ? 0.0f : tmp[0][2*p];
+                float v1 = skip ? 0.0f : tmp[0][2*p + 1];
                 if (ar_bias != nullptr) {
                     v0 += ar_bias[r];
                     v1 += ar_bias[r + 1];
@@ -1782,7 +1801,10 @@ static __global__ void mul_mat_vec_q_short(
         dst = fusion.sib_dst;
     }
 
-    const uint32_t channel_x   = ids ? (sib ? 0 : ids[channel_dst])                         : fastdiv(channel_dst, channel_ratio);
+    // a negative id skips the slot: the block reads expert 0 and writes zeros, so no load waits on a branch over the id
+    const int32_t  id          = ids && !sib ? ids[channel_dst] : 0;
+    const bool     skip        = id < 0;
+    const uint32_t channel_x   = ids ? (uint32_t) (skip ? 0 : id)                       : fastdiv(channel_dst, channel_ratio);
     const uint32_t channel_y   = ids ? (sib ? 0 : fastmodulo(channel_dst, nchannels_y)) : channel_dst;
 
     const int lane = threadIdx.x % lanes;
@@ -1876,7 +1898,7 @@ static __global__ void mul_mat_vec_q_short(
             }
             result += x_biases[i];
         }
-        dst[row] = result;
+        dst[row] = skip ? 0.0f : result;
     }
 }
 
@@ -1890,7 +1912,7 @@ static __global__ void mul_mat_vec_q_short(
 template <ggml_type type, int lanes, bool coop>
 static __device__ __forceinline__ void mmvq_short_ar_moe_rows(float * sums, float * dst, const void * __restrict__ vx,
         const float * __restrict__ vy, const uint32_t ncols_x, const uint32_t channel_x, const uint32_t stride_channel_x,
-        const uint32_t stride_row_x, const int r0, const int nrows) {
+        const uint32_t stride_row_x, const int r0, const int nrows, const bool skip) {
     constexpr int rows_per_warp   = WARP_SIZE / lanes;
     constexpr int rows_per_thread = MMVQ_SHORT_AR_ROWS / rows_per_warp;
     const int lane = threadIdx.x % lanes;
@@ -1904,8 +1926,8 @@ static __device__ __forceinline__ void mmvq_short_ar_moe_rows(float * sums, floa
         tmp[i] = warp_reduce_sum<lanes>(tmp[i]);
         if (lane == 0) {
             const int r = threadIdx.x / lanes + i*rows_per_warp;
-            dst[r0 + r] = tmp[i];
-            sums[r]     = tmp[i];
+            dst[r0 + r] = skip ? 0.0f : tmp[i];
+            sums[r]     = skip ? 0.0f : tmp[i];
         }
     }
 }
@@ -1931,7 +1953,10 @@ static __global__ void mul_mat_vec_q_short_ar_moe(
     const void  * GGML_CUDA_RESTRICT vx  = sib ? fusion.sib_x : vx_ptr;
     const float * GGML_CUDA_RESTRICT vy  = sib ? fusion.sib_y : (const float *) vy_ptr + fastmodulo(channel, nchannels_y)*stride_channel_y;
     float       * GGML_CUDA_RESTRICT dst = sib ? fusion.sib_dst : dst_ptr + channel*stride_channel_dst;
-    const uint32_t channel_x = sib ? 0 : ids[channel];
+    // a negative id skips the slot: the warp reads expert 0, its rows of dst are zero and it adds nothing to the sums
+    const int32_t  id        = sib ? 0 : ids[channel];
+    const bool     skip      = id < 0;
+    const uint32_t channel_x = skip ? 0 : id;
 
     const int r0    = MMVQ_SHORT_AR_ROWS*blockIdx.x;
     const int nrows = MMVQ_SHORT_AR_ROWS*gridDim.x;
@@ -1939,10 +1964,10 @@ static __global__ void mul_mat_vec_q_short_ar_moe(
     __shared__ float sums[nwarps][MMVQ_SHORT_AR_ROWS];
     if (sib_type != type && sib) {
         mmvq_short_ar_moe_rows<sib_type, sib_lanes, coop>(sums[channel], dst, vx, vy, ncols_x, channel_x, stride_channel_x,
-            stride_row_x, r0, nrows);
+            stride_row_x, r0, nrows, skip);
     } else {
         mmvq_short_ar_moe_rows<type, lanes, coop>(sums[channel], dst, vx, vy, ncols_x, channel_x, stride_channel_x,
-            stride_row_x, r0, nrows);
+            stride_row_x, r0, nrows, skip);
     }
     __syncthreads();
 
@@ -1982,12 +2007,21 @@ static __global__ void __launch_bounds__(MMVQ_STAGED_ROWS/8*WARP_SIZE) mul_mat_v
     extern __shared__ int4 xs[]; // MMVQ_STAGED_ROWS rows of nb blocks: the blocks of the launch resident at once
 
     const uint32_t channel   = blockIdx.y;
-    const uint32_t channel_x = ids ? ids[channel] : channel;
+    const int32_t  id        = ids ? ids[channel] : (int32_t) channel;
+    const uint32_t channel_x = id;
     const uint32_t channel_y = ids ? fastmodulo(channel, nchannels_y) : channel;
 
     const int row0 = blockIdx.x*MMVQ_STAGED_ROWS;
     const int nr   = min(MMVQ_STAGED_ROWS, nrows_x - row0); // a multiple of 8
     const int tid  = threadIdx.y*WARP_SIZE + threadIdx.x;
+
+    // a negative id skips the slot, its rows of dst are zero (the whole block, before the barrier)
+    if (id < 0) {
+        if (tid < nr) {
+            dst[channel*stride_channel_dst + row0 + tid] = 0.0f;
+        }
+        return;
+    }
 
     const int4 * src = (const int4 *) ((const block_q8_0 *) vx + (int64_t) channel_x*stride_channel_x + (int64_t) row0*nb);
     const int    n16 = nr*nb*(int) sizeof(block_q8_0)/(int) sizeof(int4);
@@ -2176,10 +2210,13 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     ggml_cuda_pdl_sync();
-    const uint32_t channel_x = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
+    // a negative id skips the expert: the warp reads expert 0 and writes zeros, so no load waits on a branch over the id
+    const int32_t  id        = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
+    const bool     skip      = id < 0;
+    const uint32_t channel_x = skip ? 0 : id;
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
     if constexpr (has_fusion) {
-        if (fusion.gate_ids != nullptr) {
+        if (fusion.gate_ids != nullptr && !skip) {
             vgate = (const char *) vgate + ((int64_t) fusion.gate_ids[channel_dst + token_idx * ids_stride] - (int64_t) channel_x)*
                 stride_channel_x*ggml_cuda_type_traits<type>::bs;
         }
@@ -2301,7 +2338,7 @@ static __global__ void mul_mat_vec_q_moe(
                 }
             }
         }
-        dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = result;
+        dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = skip ? 0.0f : result;
     }
 
     if constexpr (!has_fusion) {

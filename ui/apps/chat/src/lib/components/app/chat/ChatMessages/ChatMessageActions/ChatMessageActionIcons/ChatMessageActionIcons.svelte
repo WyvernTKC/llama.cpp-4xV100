@@ -35,6 +35,10 @@
 		onRawOutputToggle?: (enabled: boolean) => void;
 	}
 
+	// Under a message the actions are furniture: a size down from a button, quiet until the pointer
+	// arrives, and a little further apart now that they carry no fill to separate them.
+	const ACTION_ICON_PROPS = { class: 'size-5 text-muted-foreground hover:text-foreground' };
+
 	let {
 		actionsPosition,
 		isSpeaking = false,
@@ -89,30 +93,42 @@
 		{/if}
 
 		<div
-			class="pointer-events-auto inset-0 flex items-center gap-1 opacity-100 transition-all duration-150"
+			class="pointer-events-auto inset-0 flex items-center gap-1.5 opacity-100 transition-all duration-150"
 		>
-			<ActionIcon icon={Copy} onclick={messageActions.copy} tooltip="Copy" />
+			<ActionIcon {...ACTION_ICON_PROPS} icon={Copy} onclick={messageActions.copy} tooltip="Copy" />
 
 			{#if onSpeak}
 				<ActionIcon
+					{...ACTION_ICON_PROPS}
 					icon={isSpeaking ? Square : Volume2}
 					onclick={onSpeak}
 					tooltip={isSpeaking ? 'Stop reading' : 'Read aloud'}
 				/>
 			{/if}
 
-			<ActionIcon icon={Edit} onclick={editCtx.startEdit} tooltip="Edit" />
+			<ActionIcon {...ACTION_ICON_PROPS} icon={Edit} onclick={editCtx.startEdit} tooltip="Edit" />
 
 			{#if onRegenerate}
-				<ActionIcon icon={RefreshCw} onclick={() => onRegenerate()} tooltip="Regenerate" />
+				<ActionIcon
+					{...ACTION_ICON_PROPS}
+					icon={RefreshCw}
+					onclick={() => onRegenerate()}
+					tooltip="Regenerate"
+				/>
 			{/if}
 
 			{#if onContinue}
-				<ActionIcon icon={ArrowRight} onclick={onContinue} tooltip="Continue" />
+				<ActionIcon
+					{...ACTION_ICON_PROPS}
+					icon={ArrowRight}
+					onclick={onContinue}
+					tooltip="Continue"
+				/>
 			{/if}
 
 			{#if messageActions.forkConversation}
 				<ActionIcon
+					{...ACTION_ICON_PROPS}
 					icon={GitBranch}
 					onclick={() => messageActions.setShowForkDialog(true)}
 					tooltip="Fork conversation"
@@ -121,13 +137,19 @@
 
 			{#if messageActions.share}
 				<ActionIcon
+					{...ACTION_ICON_PROPS}
 					icon={SHARE_ACTION.icon}
 					onclick={messageActions.share}
 					tooltip={SHARE_ACTION.label}
 				/>
 			{/if}
 
-			<ActionIcon icon={Trash2} onclick={messageActions.requestDelete} tooltip="Delete" />
+			<ActionIcon
+				{...ACTION_ICON_PROPS}
+				icon={Trash2}
+				onclick={messageActions.requestDelete}
+				tooltip="Delete"
+			/>
 		</div>
 	</div>
 

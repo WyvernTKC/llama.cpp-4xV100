@@ -62,10 +62,14 @@ class ToolsStore {
 		return this.allTools.map((t) => t.definition);
 	}
 
-	/** Canonical flat list of tool entries with source metadata and stable keys, deduped by key */
+	/**
+	 * Canonical flat list of tool entries with source metadata and stable keys, deduped by key. A
+	 * plain chat gets the browser's tools and the MCP servers'.
+	 */
 	get allTools(): ToolEntry[] {
-		if (!agenticMode.enabled) return [];
+		if (!this.isAvailable) return [];
 
+		const agentic = agenticMode.enabled;
 		const entries: ToolEntry[] = [];
 		const seen = new SvelteSet<string>();
 		const push = (entry: ToolEntry) => {
@@ -75,7 +79,7 @@ class ToolsStore {
 			entries.push(entry);
 		};
 
-		for (const def of this._serverTools) {
+		for (const def of agentic ? this._serverTools : []) {
 			const name = def.function.name;
 
 			push({
@@ -107,7 +111,7 @@ class ToolsStore {
 			});
 		}
 
-		for (const def of this.customTools) {
+		for (const def of agentic ? this.customTools : []) {
 			const name = def.function.name;
 
 			push({
@@ -179,6 +183,14 @@ class ToolsStore {
 
 	get error(): string | null {
 		return this._error;
+	}
+
+	/**
+	 * Whether chats get tools: in a build with the agentic features every chat has the tools that
+	 * run in the browser, a plain one too, and the MCP servers' while Enable MCP is on.
+	 */
+	get isAvailable(): boolean {
+		return AGENTIC_ENABLED;
 	}
 
 	get isToolsEndpointUnreachable(): boolean {
@@ -572,6 +584,9 @@ class ToolsStore {
 		serverName: string;
 		definition: OpenAIToolDefinition;
 	}[] {
+		// with Enable MCP off, no server's tools count, not even those a health check listed
+		if (!mcpStore.isFeatureEnabled) return [];
+
 		const out: { serverId: string; serverName: string; definition: OpenAIToolDefinition }[] = [];
 		const connections = mcpStore.getConnections();
 

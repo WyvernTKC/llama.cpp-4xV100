@@ -197,6 +197,13 @@ static __global__ void mul_mat_vec_f(
         sample_dst = ids ? 0                                                   : blockIdx.z;
     }
 
+    // ar_moe: the warp of a skipped slot (id -1) reads the rows of expert 0 and adds zero
+    [[maybe_unused]] bool skip_ch = false;
+    if constexpr (ar_moe) {
+        skip_ch   = channel_x < 0;
+        channel_x = skip_ch ? 0 : channel_x;
+    }
+
     const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
     const int sample_y    = sample_dst;
 
@@ -224,6 +231,13 @@ static __global__ void mul_mat_vec_f(
     if constexpr (is_multi_token_id) {
         y   += token_idx*stride_col_y2*2;
         dst += token_idx*stride_col_dst;
+    }
+    // a negative id skips the slot, its rows of dst are zero: the whole block returns before any barrier
+    if (!ar_moe && ids && channel_x < 0) {
+        if (tid < rpb) {
+            dst[row + tid] = 0.0f;
+        }
+        return;
     }
     if constexpr (sib_ch) {
         if (channel_dst == nchannels_grid - 1) {
@@ -842,7 +856,7 @@ static __global__ void mul_mat_vec_f(
         if (tid == 0) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                sums[channel_dst][i] = sumf[i];
+                sums[channel_dst][i] = skip_ch ? 0.0f : sumf[i];
             }
         }
         __syncthreads();

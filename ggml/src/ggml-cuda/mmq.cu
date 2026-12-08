@@ -456,13 +456,18 @@ void ggml_cuda_mul_mat_q(
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
     const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
 
+    GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
+    const int si1 = ids->nb[1] / ggml_element_size(ids);
+
     if (!reuse) {
-        GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
-        const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
 
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1_p, ids_dst_p, expert_bounds_p,
-            ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
+            ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, stream);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        // the expert lists are those of the other matmul, the skipped slots of this dst still need zeros
+        ggml_cuda_launch_mm_ids_zero((const int32_t *) ids->data, dst_d, ne12, n_expert_used, si1, ne0, s1, s2, stream);
         CUDA_CHECK(cudaGetLastError());
     }
 
