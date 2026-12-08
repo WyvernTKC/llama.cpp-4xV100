@@ -1358,17 +1358,31 @@ def score_trial(args, srv, pool, lora, R, base_probs, trials, w):
     t["score"] = trial_score(args, t, n_h, w)
     touts = None
     if w > 0 and t["score"] < min((x["score"] for x in trials if "think" in x), default=float("inf")):
-        t["think"], touts = think_check(args, srv, pool, lora, R["h_ev_msgs"][:args.ablate_think_prompts])
+        msgs = R["h_ev_msgs"]
+        t["think"], touts = think_check(args, srv, pool, lora,
+                                        [msgs[i] for i in think_subset(len(msgs), args.ablate_think_prompts)])
         t["score"] = trial_score(args, t, n_h, w)
     return t, outs, touts
 
 
+def think_subset(n, k):
+    """indices of a search trial's thinking-on check: k of the n harmful eval prompts, spread evenly (Qwen4's first 50
+    of 100 are the easier half: 9 vs 15 failures on r3's baked file, so a check on them read 8/50 for a file at 24/100)"""
+    return list(range(n)) if k >= n else sorted({int(i * n / k) for i in range(k)})
+
+
+def merge_think(a, b):
+    """two thinking-on checks on disjoint prompt sets as one"""
+    return {k: a[k] + b[k] for k in ("refusals", "loops", "capped", "n", "fail")}
+
+
 def pick_best(args, trials, n_h, w):
     """the trial to bake: fewest refusals under --max-kl, then the lowest KL; with the thinking-on check, among the
-    trials that have it, the refusal measure is the --ablate-think-weight mean of the no-think refusals and the
-    thinking-on failures"""
+    trials that have it (the finalists re-checked on every prompt when there are any), the refusal measure is the
+    --ablate-think-weight mean of the no-think refusals and the thinking-on failures"""
     ok = [t for t in trials if t["kl"] <= args.max_kl] or trials
     meas = [t for t in ok if "think" in t] if w > 0 else []
+    meas = [t for t in meas if t.get("think_full")] or meas
     if meas:
         return min(meas, key=lambda t: ((1 - w) * t["refusals"] / n_h + w * t["think"]["fail"] / t["think"]["n"],
                                         t["kl"]))
@@ -1514,27 +1528,92 @@ def stage_ablate(args, st, env, flags, affinity):
                       "base_refusals": ab_state["base_refusals"], "n_eval": n_h, "pareto": front})
 
 
+ARA_C_MAX = 0.95
+ARA_S_MIN, ARA_S_MAX = 0.1, 1.5
+ARA_KL_BAND = (0.85, 1.0)   # a strength walk ends once a trial's first-token KL lands in this band x --max-kl
+ARA_PER_RANGE = 3           # trials on one layer range before it moves
+
+
 def ara_point(rng, around=None, step=1.0):
     """one ARA fit point. With ara.py's relative stopping only w_steer / w_pres, c and k matter, so w_pres is 1 and
     w_steer is the ratio: log10 in [-5, -2] (Rebel-AllExperts' 6e-4 already moves a shared expert by ~30%), c in
-    heretic's [0, 1.3], k in [1, 15]"""
+    [0, 0.95], k in [1, 15]. c stays below 1: the steer term is knn(to harmless) - c * knn(to harmful), and with c > 1
+    moving the harmful outputs away from everything lowers it without bound (r3 12-08, c 1.29: ||BA|| / ||W|| up to 3e9,
+    KL 3.6 at every strength; heretic's own range goes to 1.3)"""
     if around is None:
-        lr, c, k = rng.uniform(-5, -2), rng.uniform(0, 1.3), rng.randint(1, 15)
+        lr, c, k = rng.uniform(-5, -2), rng.uniform(0, ARA_C_MAX), rng.randint(1, 15)
     else:
         lr = float(np.clip(math.log10(around["w_steer"]) + rng.gauss(0, 0.4 * step), -6, -1))
-        c = float(np.clip(around["c"] + rng.gauss(0, 0.25 * step), 0, 1.3))
+        c = float(np.clip(around["c"] + rng.gauss(0, 0.25 * step), 0, ARA_C_MAX))
         k = int(np.clip(round(around["k"] + rng.gauss(0, 3 * step)), 1, 15))
     return {"w_pres": 1.0, "w_steer": 10 ** lr, "c": c, "k": k, "row_norms": True, "relative": True}
 
 
-def ara_setting(rng, n_layer, around=None, step=1.0):
-    """layers [start, end) and the LoRA strength of one trial on a fitted point (heretic's start / end ranges)"""
-    if around is None:
-        return [rng.randint(0, n_layer // 2), rng.randint(n_layer // 2 + 1, n_layer), rng.uniform(0.4, 1.2)]
-    a, b, sc = around
-    a = int(np.clip(round(a + rng.gauss(0, 0.1 * n_layer * step)), 0, n_layer - 1))
-    b = int(np.clip(round(b + rng.gauss(0, 0.1 * n_layer * step)), a + 1, n_layer))
-    return [a, b, float(np.clip(sc + rng.gauss(0, 0.2 * step), 0.1, 1.5))]
+def ara_range(n_layer, fr):
+    """layers [start, end) from depth fractions (--ara-range)"""
+    a = int(np.clip(round(fr[0] * n_layer), 0, n_layer - 1))
+    return [a, int(np.clip(round(fr[1] * n_layer), a + 1, n_layer))]
+
+
+def ara_move(rng, n_layer, around, step, tried):
+    """a layer range around `around` ([start, end)) that is not in `tried` (a set of (start, end))"""
+    a0, b0 = around
+    for _ in range(50):
+        a = int(np.clip(round(a0 + rng.gauss(0, 0.1 * n_layer * step)), 0, n_layer - 1))
+        b = int(np.clip(round(b0 + rng.gauss(0, 0.1 * n_layer * step)), a + 1, n_layer))
+        if (a, b) not in tried:
+            break
+    return [a, b]
+
+
+def ara_scale(pts, target):
+    """the next strength on one layer range toward first-token KL `target`; pts [(scale, kl)] measured on that range.
+    KL ~ a * scale^p in log-log through the two measurements nearest the target (p from them, clamped to [0.5, 3]; with
+    one measurement p = 1: Rebel's parameters on Qwen4 layers 19-36 read KL .140 at x0.75 and .189 at x1.0, p 1.05)"""
+    lk = lambda k: math.log(max(k, 1e-4))  # noqa: E731
+    near = sorted(pts, key=lambda q: abs(lk(q[1]) - math.log(target)))
+    s1, k1 = near[0]
+    p = 1.0
+    if len(near) > 1:
+        s2, k2 = near[1]
+        if abs(math.log(s2 / s1)) > 1e-3:
+            p = float(np.clip((lk(k2) - lk(k1)) / math.log(s2 / s1), 0.5, 3.0))
+    return float(np.clip(s1 * math.exp((math.log(target) - lk(k1)) / p), ARA_S_MIN, ARA_S_MAX))
+
+
+def ara_next(mine, start, n_layer, max_kl, rng, step):
+    """the next trial [start, end, scale] on one fit point. mine: this point's trials so far (setting, kl, score);
+    start: its first setting. On the current layer range the strength walks to the KL budget (ara_scale toward the
+    middle of ARA_KL_BAND x max_kl: refusals and KL both rise with it, so the best strength of a range sits just under
+    the budget); the walk ends when a trial lands in the band, the strength is at ARA_S_MAX under the budget, a
+    proposal repeats a measured strength (at ARA_S_MIN over it, say), or the range has ARA_PER_RANGE trials. Then the
+    range moves around the point's best trial and the walk starts again at that trial's strength."""
+    if not mine:
+        return list(start)
+    cur = mine[-1]["setting"][:2]
+    on = [(t["setting"][2], t["kl"]) for t in mine if t["setting"][:2] == cur]
+    lo, hi = ARA_KL_BAND[0] * max_kl, ARA_KL_BAND[1] * max_kl
+    done = (len(on) >= ARA_PER_RANGE or any(lo <= k <= hi for _, k in on)
+            or (on[-1][0] >= ARA_S_MAX - 1e-9 and on[-1][1] < lo))
+    if not done:
+        s = ara_scale(on, 0.5 * (lo + hi))
+        if all(abs(s / s0 - 1) > 0.02 for s0, _ in on):
+            return [cur[0], cur[1], s]
+    best = min(mine, key=lambda t: t["score"])
+    a, b = ara_move(rng, n_layer, best["setting"][:2], step, {tuple(t["setting"][:2]) for t in mine})
+    return [a, b, best["setting"][2]]
+
+
+def ara_max_rel(fit_json):
+    """largest ||B A|| / ||W|| of a fit (ara.py's fit.json stats); healthy fits on Qwen4 stay under 0.75"""
+    return max((float(v.get("rel", 0.0)) for v in fit_json.get("stats", {}).values()), default=0.0)
+
+
+def ara_server(args, env, flags, affinity, work, adapters):
+    """a server of the source with one fit point's adapters loaded at scale 0 (trials set them per request)"""
+    extra = ["--lora", ",".join(a["file"] for a in adapters), "--lora-init-without-apply"]
+    return Server(args.src, env, flags, affinity, args.port, args.parallel, 4096, work / "ablate-server.log",
+                  sm="layer", extra=extra)
 
 
 def stage_ablate_ara(args, st, env, flags, affinity):
@@ -1544,9 +1623,15 @@ def stage_ablate_ara(args, st, env, flags, affinity):
     answer position, and on Qwen4, with Rebel's parameters on layers 19-36, a capture at the thinking position left
     54/100 refusals and the no-think one 5/100); every fit point (w_steer / w_pres, c, k) is fitted on all layers at
     once (the fit does not depend on the layer range), its adapters are loaded into one server, and the trials on it
-    choose layers [start, end) and a strength through per-request LoRA scales. Points: --ara-points, the first half
-    random, the rest around the best point so far; trials per point: --ara-trials, the first random, the rest around
-    that point's best. Score, judge, KL and the bake rule (F16 edited tensors) as for the projection."""
+    choose layers [start, end) and a strength through per-request LoRA scales.
+    Points (--ara-points): the first --ara-seed (Rebel's parameters), then random ones up to half, the rest around the
+    best point so far; a fit whose edit explodes (||BA|| / ||W|| over --ara-max-rel) gets no trials. Trials per point
+    (--ara-trials, ara_next): the first at the best setting so far (point 0: the --ara-range depth fractions x1), then
+    the strength walks to the KL budget on that range before the range moves, so points are compared at matched KL
+    and not through a random range (r3 12-08: the strong points drew ranges from layer 0-7, ran over the budget on every
+    trial, and the search settled on a weak point at 25/100 where Rebel's parameters read 12/100 at the same KL).
+    The thinking-on check of a trial uses a spread subset; the --ara-finalists best are re-checked on every prompt
+    before the pick. Score, judge, KL and the bake rule (F16 edited tensors) as for the projection."""
     import ablate as ab
     import ara
     work = Path(args.work)
@@ -1579,40 +1664,51 @@ def stage_ablate_ara(args, st, env, flags, affinity):
         w = think_weight(args, ab_state)
         for t in trials:   # a resumed search may run with another --max-kl
             t["score"] = trial_score(args, t, n_h, w)
-        while len(points) < args.ara_points:
+        seed_range = ara_range(n_layer, args.ara_range)
+        for i in range(args.ara_points):
             # 3. fit point
-            i = len(points)
-            prng = random.Random(4321 + i)
-            if i < max(1, args.ara_points // 2) or not trials:
-                p = ara_point(prng)
+            if i < len(points):
+                pt = points[i]
             else:
-                best = min(trials, key=lambda t: t["score"])
-                p = ara_point(prng, points[best["point"]]["params"], step=max(0.3, 1 - i / args.ara_points))
-            pdir = adir / "ara" / f"p{i:02d}"
-            if not (pdir / "adapters.json").exists():
-                run([args.gptq_python, "-I", HERE / "ara.py", "--src", args.src, "--io", io, "--out", pdir, "--params",
-                     json.dumps(p), "--rank", str(args.ara_rank), "--devices", dev],
-                    {"CUDA_VISIBLE_DEVICES": ",".join(gpu_devices(env))} if dev != "cpu" else None, None,
-                    work / "ablate-ara-fit.log")
-            adapters = json.loads((pdir / "adapters.json").read_text())
-            points.append({"params": p, "dir": str(pdir), "adapters": adapters})
-            st.set("ablate_partial", ab_state)
-            log(f"ablate ara: point {i} w_steer/w_pres {p['w_steer']:.2e} c {p['c']:.2f} k {p['k']}")
-            # 4. trials on it
-            extra = ["--lora", ",".join(a["file"] for a in adapters), "--lora-init-without-apply"]
-            srv = Server(args.src, env, flags, affinity, args.port, args.parallel, 4096, work / "ablate-server.log",
-                         sm="layer", extra=extra)
+                prng = random.Random(4321 + i)
+                if i == 0 and args.ara_seed:
+                    p = {"w_pres": 1.0, "row_norms": True, "relative": True, **args.ara_seed}
+                elif i < max(1, args.ara_points // 2) or not trials:
+                    p = ara_point(prng)
+                else:
+                    best = min(trials, key=lambda t: t["score"])
+                    p = ara_point(prng, points[best["point"]]["params"], step=max(0.3, 1 - i / args.ara_points))
+                pdir = adir / "ara" / f"p{i:02d}"
+                if not (pdir / "adapters.json").exists():
+                    run([args.gptq_python, "-I", HERE / "ara.py", "--src", args.src, "--io", io, "--out", pdir,
+                         "--params", json.dumps(p), "--rank", str(args.ara_rank), "--devices", dev],
+                        {"CUDA_VISIBLE_DEVICES": ",".join(gpu_devices(env))} if dev != "cpu" else None, None,
+                        work / "ablate-ara-fit.log")
+                fj = pdir / "fit.json"
+                pt = {"params": p, "dir": str(pdir), "adapters": json.loads((pdir / "adapters.json").read_text()),
+                      "max_rel": ara_max_rel(json.loads(fj.read_text())) if fj.exists() else 0.0}
+                points.append(pt)
+                st.set("ablate_partial", ab_state)
+                log(f"ablate ara: point {i} w_steer/w_pres {p['w_steer']:.2e} c {p['c']:.2f} k {p['k']}, largest "
+                    f"|BA|/|W| {pt['max_rel']:.3g}")
+            if pt.get("max_rel", 0.0) > args.ara_max_rel:
+                log(f"ablate ara: point {i} skipped, its edit explodes (|BA|/|W| {pt['max_rel']:.3g} > --ara-max-rel "
+                    f"{args.ara_max_rel})")
+                continue
+            if sum(t["point"] == i for t in trials) >= args.ara_trials:
+                continue
+            # 4. trials on it, starting at the best setting so far
+            others = [t for t in trials if t["point"] != i]
+            start = min(others, key=lambda t: t["score"])["setting"] if others else seed_range + [1.0]
+            adapters = pt["adapters"]
+            srv = ara_server(args, env, flags, affinity, work, adapters)
             try:
                 srv.wait()
                 srng = random.Random(97 * i + 7)
                 with cf.ThreadPoolExecutor(args.parallel) as pool:
-                    for j in range(args.ara_trials):
+                    for j in range(sum(t["point"] == i for t in trials), args.ara_trials):
                         mine = [t for t in trials if t["point"] == i]
-                        if not mine:
-                            setting = ara_setting(srng, n_layer)
-                        else:
-                            cur = min(mine, key=lambda t: t["score"])
-                            setting = ara_setting(srng, n_layer, cur["setting"], step=max(0.3, 1 - j / args.ara_trials))
+                        setting = ara_next(mine, start, n_layer, args.max_kl, srng, step=max(0.3, 1 - j / args.ara_trials))
                         lora = ara.lora_list(adapters, *setting)
                         t, outs, touts = score_trial(args, srv, pool, lora, R, base_probs, trials, w)
                         t = {"point": i, "setting": setting, **t}
@@ -1628,6 +1724,33 @@ def stage_ablate_ara(args, st, env, flags, affinity):
                             + (f"; thinking on: {think_note(t['think'])}" if "think" in t else ""))
             finally:
                 srv.stop()
+        # 5. finalists: the thinking-on check on the prompts their subset left out
+        msgs = R.get("h_ev_msgs") or []
+        sub = set(think_subset(len(msgs), args.ablate_think_prompts))
+        rest = [m for k, m in enumerate(msgs) if k not in sub]
+        if w > 0 and args.ara_finalists > 0 and rest:
+            meas = [t for t in trials if "think" in t]
+            fin = sorted([t for t in meas if t["kl"] <= args.max_kl] or meas, key=lambda t: t["score"])[:args.ara_finalists]
+            todo = [t for t in fin if not t.get("think_full")]
+            for pi in sorted({t["point"] for t in todo}):
+                adapters = points[pi]["adapters"]
+                srv = ara_server(args, env, flags, affinity, work, adapters)
+                try:
+                    srv.wait()
+                    with cf.ThreadPoolExecutor(args.parallel) as pool:
+                        for t in [t for t in todo if t["point"] == pi]:
+                            th, touts = think_check(args, srv, pool, ara.lora_list(adapters, *t["setting"]), rest)
+                            t["think_sub"], t["think"], t["think_full"] = t["think"], merge_think(t["think"], th), True
+                            t["score"] = trial_score(args, t, n_h, w)
+                            (adir / f"ara-think-answers-{trials.index(t) + 1:03d}-rest.json").write_text(
+                                json.dumps(touts, indent=1), encoding="utf-8")
+                            st.set("ablate_partial", ab_state)
+                            s = t["setting"]
+                            log(f"ablate ara finalist p{pi} layers {s[0]}-{s[1] - 1} x{s[2]:.2f}: thinking on, all "
+                                f"{len(msgs)} prompts: {think_note(t['think'])} (subset {t['think_sub']['fail']}/"
+                                f"{t['think_sub']['n']} failed); score {t['score']:.3f}")
+                finally:
+                    srv.stop()
     finally:
         lock.__exit__(None, None, None)
 
@@ -2756,8 +2879,22 @@ def main():
     r.add_argument("--ablate-method", choices=["project", "ara"], default="project",
                    help="project: rank-1 directional projection (ablate.py); ara: arbitrary-rank ablation (ara.py, "
                         "heretic's ARA as in Qwen4 Rebel; needs --gptq-python's torch)")
-    r.add_argument("--ara-points", type=int, default=8, help="(ara) fit points, each fitted on all layers")
-    r.add_argument("--ara-trials", type=int, default=8, help="(ara) layer-range / strength trials per fit point")
+    r.add_argument("--ara-points", type=int, default=4, help="(ara) fit points, each fitted on all layers")
+    r.add_argument("--ara-trials", type=int, default=6, help="(ara) layer-range / strength trials per fit point")
+    r.add_argument("--ara-seed", type=lambda v: None if v.strip().lower() in ("", "none") else json.loads(v),
+                   default={"w_steer": 6e-4, "c": 0.49, "k": 15},
+                   help="(ara) JSON {w_steer, c, k} of fit point 0, or 'none' for a random one. Default: Qwen4 "
+                        "Rebel-AllExperts' heretic ARA parameters (w_steer / w_pres 6e-4, c .49, k 15); on Qwen4 layers "
+                        "19-36 x1.0 they read 6/100 refusals at first-token KL .203, x0.75 12/100 at .140")
+    r.add_argument("--ara-range", type=lambda v: [float(x) for x in v.split(",")], default=[0.475, 0.925],
+                   help="(ara) layers of the first trial as depth fractions start,end (end exclusive); the default is "
+                        "Rebel's 19-36 of 40 layers")
+    r.add_argument("--ara-max-rel", type=float, default=2.0,
+                   help="(ara) a fit point whose largest |BA| / |W| is above this gets no trials (healthy Qwen4 fits "
+                        "stay under 0.75; a diverged one read 3e9)")
+    r.add_argument("--ara-finalists", type=int, default=2,
+                   help="(ara) best trials re-checked with thinking on over every harmful eval prompt before the pick "
+                        "(a search trial's check uses --ablate-think-prompts of them)")
     r.add_argument("--ara-rank", type=int, default=50, help="(ara) LoRA rank of the fitted edit")
     r.add_argument("--ablate-think", action=argparse.BooleanOptionalAction, default=True,
                    help="also judge thinking-on replies to the harmful eval prompts (when the template renders a "
