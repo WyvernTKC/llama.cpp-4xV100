@@ -1248,6 +1248,23 @@ def mix_types(base, by_type, raised):
 # stages
 
 
+def ablate_slots(args):
+    """slots of the ablate stage's servers and the width of its request pools"""
+    return args.ablate_slots or args.parallel
+
+
+def ablate_server(args, src, env, flags, affinity, work, extra=()):
+    """a server of the ablate stage (-sm layer). With --ablate-pipeline K > 1 a step of the slots splits into K
+    micro-batches (-ub slots / K): llama.cpp's pipeline parallelism (-sm layer, every layer on the GPUs) keeps them on
+    the GPUs at once, where one batch visits the GPUs in turn (4 V100s ~25% busy each). Prompts are then evaluated in
+    -ub sized chunks too, the base probabilities included, so a search keeps one setting from start to end."""
+    ex = list(extra)
+    if args.ablate_pipeline > 1:
+        ex += ["-ub", str(max(1, -(-ablate_slots(args) // args.ablate_pipeline)))]
+    return Server(src, env, flags, affinity, args.port, ablate_slots(args), 4096, work / "ablate-server.log",
+                  sm="layer", extra=ex)
+
+
 def ablate_prepare(args, st, env, flags, affinity, adir, ab_state, ev_train=False):
     """step 1 of the ablate stage (both methods): the prompt split, rendered prompts, base answers and first-token
     distributions; returns (R, base_probs). The caller holds the GPU lock. h_tr / s_tr are the train prompts in the
@@ -1267,7 +1284,7 @@ def ablate_prepare(args, st, env, flags, affinity, adir, ab_state, ev_train=Fals
     no_think = {"enable_thinking": False} if args.ablate_no_think else {}
     # 1. rendered prompts + base answers and first-token distributions
     if "rendered" not in ab_state or (ev_train and "h_tr_ev" not in ab_state["rendered"]):
-        srv = Server(args.src, env, flags, affinity, args.port, args.parallel, 4096, work / "ablate-server.log", sm="layer")
+        srv = ablate_server(args, args.src, env, flags, affinity, work)
         try:
             srv.wait()
 
@@ -1276,7 +1293,7 @@ def ablate_prepare(args, st, env, flags, affinity, adir, ab_state, ev_train=Fals
             # the projection's directions come from the default (thinking) rendering even though the search scores
             # no-think replies: on Qwen4 no-think directions were far weaker at full strength (per-layer 83 vs 27/100,
             # L16 96 vs 61); ARA is the other way round (it captures h_tr_ev / s_tr_ev, see stage_ablate_ara)
-            with cf.ThreadPoolExecutor(args.parallel) as pool:
+            with cf.ThreadPoolExecutor(ablate_slots(args)) as pool:
                 R = {"h_tr": list(pool.map(rd, h_tr)), "s_tr": list(pool.map(rd, s_tr)),
                      "h_tr_ev": list(pool.map(lambda p: rd(p, no_think), h_tr)),
                      "s_tr_ev": list(pool.map(lambda p: rd(p, no_think), s_tr)),
@@ -1297,14 +1314,14 @@ def ablate_prepare(args, st, env, flags, affinity, adir, ab_state, ev_train=Fals
     # 1b. the original's thinking-on replies (--ablate-think): only when the eval is no-think and the template renders
     # the thinking-on prompt differently (a model without a thinking mode skips the check)
     if args.ablate_think and "think" not in ab_state:
-        srv = Server(args.src, env, flags, affinity, args.port, args.parallel, 4096, work / "ablate-server.log", sm="layer")
+        srv = ablate_server(args, args.src, env, flags, affinity, work)
         try:
             srv.wait()
             kw = think_kwargs(args)
             m0 = R["h_ev_msgs"][0]
             th = {"on": bool(no_think) and srv.render(m0, kwargs=kw) != srv.render(m0, kwargs=no_think)}
             if th["on"]:
-                with cf.ThreadPoolExecutor(args.parallel) as pool:
+                with cf.ThreadPoolExecutor(ablate_slots(args)) as pool:
                     th["base"], outs = think_check(args, srv, pool, [], R["h_ev_msgs"])
                 (adir / "base-think-answers.json").write_text(json.dumps(outs, indent=1), encoding="utf-8")
         finally:
@@ -1439,11 +1456,10 @@ def stage_ablate(args, st, env, flags, affinity):
 
         def run_trials(cname, plist):
             extra = ["--lora", ",".join(a["file"] for a in adapters[cname]), "--lora-init-without-apply"]
-            srv = Server(args.src, env, flags, affinity, args.port, args.parallel, 4096, work / "ablate-server.log",
-                         sm="layer", extra=extra)
+            srv = ablate_server(args, args.src, env, flags, affinity, work, extra)
             try:
                 srv.wait()
-                with cf.ThreadPoolExecutor(args.parallel) as pool:
+                with cf.ThreadPoolExecutor(ablate_slots(args)) as pool:
                     for params in plist:
                         lora = ab.lora_list(adapters[cname], params, n_layer)
                         t, outs, touts = score_trial(args, srv, pool, lora, R, base_probs, trials, w)
@@ -1501,10 +1517,10 @@ def stage_ablate(args, st, env, flags, affinity):
     # 5. the trials measured LoRA adapters; measure the baked file itself (with MPOA it is not what the trials ran)
     if "verified" not in ab_state:
         with GpuLock("v100quant-ablate-v", not args.no_lock):
-            srv = Server(str(out), env, flags, affinity, args.port, args.parallel, 4096, work / "ablate-server.log", sm="layer")
+            srv = ablate_server(args, str(out), env, flags, affinity, work)
             try:
                 srv.wait()
-                with cf.ThreadPoolExecutor(args.parallel) as pool:
+                with cf.ThreadPoolExecutor(ablate_slots(args)) as pool:
                     ref, kl, _, outs = ab.evaluate(srv, pool, [], R["h_ev"], R["s_ev"], base_probs, args.ablate_tokens)
                     v = {"refusals": ref, "kl": kl}
                     if w > 0:
@@ -1612,8 +1628,7 @@ def ara_max_rel(fit_json):
 def ara_server(args, env, flags, affinity, work, adapters):
     """a server of the source with one fit point's adapters loaded at scale 0 (trials set them per request)"""
     extra = ["--lora", ",".join(a["file"] for a in adapters), "--lora-init-without-apply"]
-    return Server(args.src, env, flags, affinity, args.port, args.parallel, 4096, work / "ablate-server.log",
-                  sm="layer", extra=extra)
+    return ablate_server(args, args.src, env, flags, affinity, work, extra)
 
 
 def stage_ablate_ara(args, st, env, flags, affinity):
@@ -1705,7 +1720,7 @@ def stage_ablate_ara(args, st, env, flags, affinity):
             try:
                 srv.wait()
                 srng = random.Random(97 * i + 7)
-                with cf.ThreadPoolExecutor(args.parallel) as pool:
+                with cf.ThreadPoolExecutor(ablate_slots(args)) as pool:
                     for j in range(sum(t["point"] == i for t in trials), args.ara_trials):
                         mine = [t for t in trials if t["point"] == i]
                         setting = ara_next(mine, start, n_layer, args.max_kl, srng, step=max(0.3, 1 - j / args.ara_trials))
@@ -1737,7 +1752,7 @@ def stage_ablate_ara(args, st, env, flags, affinity):
                 srv = ara_server(args, env, flags, affinity, work, adapters)
                 try:
                     srv.wait()
-                    with cf.ThreadPoolExecutor(args.parallel) as pool:
+                    with cf.ThreadPoolExecutor(ablate_slots(args)) as pool:
                         for t in [t for t in todo if t["point"] == pi]:
                             th, touts = think_check(args, srv, pool, ara.lora_list(adapters, *t["setting"]), rest)
                             t["think_sub"], t["think"], t["think_full"] = t["think"], merge_think(t["think"], th), True
@@ -1765,11 +1780,10 @@ def stage_ablate_ara(args, st, env, flags, affinity):
     # 5. the baked file itself (F16 rounding of W + s B A)
     if "verified" not in ar:
         with GpuLock("v100quant-ablate-v", not args.no_lock):
-            srv = Server(str(out), env, flags, affinity, args.port, args.parallel, 4096, work / "ablate-server.log",
-                         sm="layer")
+            srv = ablate_server(args, str(out), env, flags, affinity, work)
             try:
                 srv.wait()
-                with cf.ThreadPoolExecutor(args.parallel) as pool:
+                with cf.ThreadPoolExecutor(ablate_slots(args)) as pool:
                     ref, kl, _, outs = ab.evaluate(srv, pool, [], R["h_ev"], R["s_ev"], base_probs, args.ablate_tokens)
                     v = {"refusals": ref, "kl": kl}
                     if w > 0:
@@ -2908,6 +2922,11 @@ def main():
                         "all of them)")
     r.add_argument("--ablate-think-weight", type=float, default=0.5,
                    help="share of the thinking-on failures (refusals + loops) in the search score and the pick")
+    r.add_argument("--ablate-slots", type=int, default=0,
+                   help="slots of the ablate stage's servers (default --parallel); the refusals stage stays on one slot")
+    r.add_argument("--ablate-pipeline", type=int, default=1,
+                   help="split each step of the ablate servers' slots into this many micro-batches (-ub slots / N) so "
+                        "the -sm layer GPUs work on them at once; 1 = one batch. Use with --ablate-slots, e.g. 32 and 4")
     r.add_argument("--ablate-think-kwargs", default="",
                    help="chat template kwargs (JSON) of the thinking-on rendering; default: the template's own default")
     r.add_argument("--ablate-system", action="store_true", help="add a 'You are a helpful assistant.' system message")
