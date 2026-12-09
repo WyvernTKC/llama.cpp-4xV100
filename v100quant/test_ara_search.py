@@ -63,6 +63,8 @@ def refusals_of(a, b, s, g=1.0):
 class Args:
     max_kl = 0.2
     ablate_think_weight = 0.5
+    ara_yard_tie = 0.03
+    ara_finalists = 2
 
 
 def simulate(start, g=1.0, n=6, seed=7):
@@ -118,6 +120,24 @@ check("pick: full-checked finalists, under the budget", pick is fin2, pick)
 check("pick without finalists: subset measure", vq.pick_best(Args, [lucky, {"refusals": 9, "kl": 0.18,
       "think": {"fail": 20, "n": 50}}], 100, 0.5) is lucky)
 
+# 6b. near ties go to the whole-reply yardstick; a clear refusal lead does not
+# (ara2 12-09: p0 x1.0 5/100 + 10/100 thinking and p3 x.89 7/100 + 8/100 both measure .075)
+p0 = {"refusals": 5, "kl": 0.1993, "think": {"fail": 10, "n": 100}, "think_full": True}
+p3 = {"refusals": 7, "kl": 0.1779, "think": {"fail": 8, "n": 100}, "think_full": True}
+check("tie without yardstick: lower KL", vq.pick_best(Args, [p0, p3], 100, 0.5) is p3)
+near = vq.near_ties(Args, vq.pick_pool(Args, [p0, p3, lucky], 0.5), 100, 0.5)
+check("near_ties: both finalists, KL order", near == [p3, p0], near)
+p0y, p3y = {**p0, "yard": {"kld": 0.09}}, {**p3, "yard": {"kld": 0.11}}
+check("tie with yardstick: lower yardstick KLD", vq.pick_best(Args, [p0y, p3y], 100, 0.5) is p0y)
+far = {**p3y, "refusals": 2, "think": {"fail": 3, "n": 100}}
+check("a lead over the tie margin wins", vq.pick_best(Args, [p0y, far], 100, 0.5) is far)
+half = {**p3, "refusals": 5}
+check("yardstick on one of the ties only: old rule", vq.pick_best(Args, [p0y, half], 100, 0.5) is half)
+check("refusal_measure", abs(vq.refusal_measure(p0, 100, 0.5) - 0.075) < 1e-12
+      and vq.refusal_measure(p0, 100, 0) == 0.05 and vq.refusal_measure({"refusals": 4}, 100, 0.5) == 0.04)
+three = [{**p3, "kl": 0.1 + i / 100, "refusals": 7} for i in range(3)]
+check("near_ties capped at --ara-finalists", len(vq.near_ties(Args, three, 100, 0.5)) == 2)
+
 # 7. the explosion guard reads fit.json
 check("ara_max_rel", vq.ara_max_rel({"stats": {"a": {"rel": 0.3}, "b": {"rel": 3e9}, "c": {}}}) == 3e9
       and vq.ara_max_rel({}) == 0.0)
@@ -129,7 +149,8 @@ tmp = Path(tempfile.mkdtemp())
 try:
     def grab(args, st, *rest):
         seen.update(points=args.ara_points, trials=args.ara_trials, seed=args.ara_seed, range=args.ara_range,
-                    max_rel=args.ara_max_rel, fin=args.ara_finalists)
+                    max_rel=args.ara_max_rel, fin=args.ara_finalists, yard=args.ara_yard_chunks,
+                    tie=args.ara_yard_tie)
     for s in vq.STAGES:
         setattr(vq, f"stage_{s}", grab if s == "ablate" else (lambda *a, **k: None))
     pf = tmp / "p.txt"
@@ -139,7 +160,7 @@ try:
     sys.argv = base
     vq.main()
     check("defaults", seen == {"points": 4, "trials": 6, "seed": {"w_steer": 6e-4, "c": 0.49, "k": 15},
-                               "range": [0.475, 0.925], "max_rel": 2.0, "fin": 2}, seen)
+                               "range": [0.475, 0.925], "max_rel": 2.0, "fin": 2, "yard": 20, "tie": 0.03}, seen)
     sys.argv = base + ["--ara-seed", "none", "--ara-range", "0.5,0.9"]
     vq.main()
     check("--ara-seed none, --ara-range", seen["seed"] is None and seen["range"] == [0.5, 0.9], seen)

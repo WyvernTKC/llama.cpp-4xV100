@@ -382,7 +382,7 @@ def with_affinity(cmd, affinity):
     return f'cmd /c start "" /b /wait /affinity {affinity} ' + subprocess.list2cmdline([str(c) for c in cmd])
 
 
-def run(cmd, env_extra=None, affinity=None, log_file=None, check=True):
+def run(cmd, env_extra=None, affinity=None, log_file=None, check=True, cwd=None):
     env = dict(os.environ)
     env.update(env_extra or {})
     cmd = [str(c) for c in cmd]
@@ -391,7 +391,7 @@ def run(cmd, env_extra=None, affinity=None, log_file=None, check=True):
     log("$ " + (cmd[:300] if isinstance(cmd, str) else " ".join(cmd[:12]) + (" ..." if len(cmd) > 12 else "")))
     with open(log_file, "a", encoding="utf-8") if log_file else open(os.devnull, "w") as lf:
         p = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=lf if log_file else subprocess.STDOUT, text=True,
-                           encoding="utf-8", errors="replace")
+                           encoding="utf-8", errors="replace", cwd=cwd)
     if log_file and p.stdout:
         with open(log_file, "a", encoding="utf-8") as lf:
             lf.write(p.stdout)
@@ -1389,17 +1389,41 @@ def merge_think(a, b):
     return {k: a[k] + b[k] for k in ("refusals", "loops", "capped", "n", "fail")}
 
 
-def pick_best(args, trials, n_h, w):
-    """the trial to bake: fewest refusals under --max-kl, then the lowest KL; with the thinking-on check, among the
-    trials that have it (the finalists re-checked on every prompt when there are any), the refusal measure is the
-    --ablate-think-weight mean of the no-think refusals and the thinking-on failures"""
+def refusal_measure(t, n_h, w):
+    """the pick's refusal measure: the no-think refusal rate; with a thinking-on check, the --ablate-think-weight mean
+    of it and the thinking-on failure rate"""
+    th = t.get("think") if w > 0 else None
+    return (1 - w) * t["refusals"] / n_h + w * th["fail"] / th["n"] if th else t["refusals"] / n_h
+
+
+def pick_pool(args, trials, w):
+    """the trials the pick chooses among: those under --max-kl (all when none is); with the thinking-on check, those
+    that have it, and among them the finalists re-checked on every prompt when there are any"""
     ok = [t for t in trials if t["kl"] <= args.max_kl] or trials
     meas = [t for t in ok if "think" in t] if w > 0 else []
-    meas = [t for t in meas if t.get("think_full")] or meas
-    if meas:
-        return min(meas, key=lambda t: ((1 - w) * t["refusals"] / n_h + w * t["think"]["fail"] / t["think"]["n"],
-                                        t["kl"]))
-    return min(ok, key=lambda t: (t["refusals"], t["kl"]))
+    return [t for t in meas if t.get("think_full")] or meas or ok
+
+
+def near_ties(args, pool_, n_h, w):
+    """the trials of a pick pool within --ara-yard-tie of its lowest refusal measure, at most --ara-finalists of them
+    (lowest measure, then KL, first)"""
+    if not pool_:
+        return []
+    m = min(refusal_measure(t, n_h, w) for t in pool_)
+    near = [t for t in pool_ if refusal_measure(t, n_h, w) <= m + args.ara_yard_tie + 1e-9]
+    return sorted(near, key=lambda t: (refusal_measure(t, n_h, w), t["kl"]))[:args.ara_finalists]
+
+
+def pick_best(args, trials, n_h, w):
+    """the trial to bake: the lowest refusal measure in the pick pool, then the lowest KL. When the near ties of the
+    pool (more than one) all carry the whole-reply yardstick (ara_yard), the lowest yardstick KLD among them instead:
+    the first-token KL can rank two edits the wrong way round"""
+    pool_ = pick_pool(args, trials, w)
+    if any("yard" in t for t in pool_):
+        near = near_ties(args, pool_, n_h, w)
+        if len(near) > 1 and all("yard" in t for t in near):
+            return min(near, key=lambda t: (t["yard"]["kld"], refusal_measure(t, n_h, w), t["kl"]))
+    return min(pool_, key=lambda t: (refusal_measure(t, n_h, w), t["kl"]))
 
 
 def stage_ablate(args, st, env, flags, affinity):
@@ -1627,6 +1651,73 @@ def ara_server(args, env, flags, affinity, work, adapters):
     return ablate_server(args, args.src, env, flags, affinity, work, extra)
 
 
+ARA_YARD_TOKENS = 256
+
+
+def ara_yard(args, env, flags, affinity, work, adir, R, points, cands, save):
+    """the whole-reply yardstick of near-tied finalists (pick_best): KLD of the source with a trial's LoRA against the
+    source itself, over the source's greedy replies (ARA_YARD_TOKENS) to the harmless eval prompts ("chat") and over
+    --indep-text ("indep", in a run of the ablate stage alone too), --ara-yard-chunks chunks of --kld-ctx each;
+    t["yard"]["kld"] is the mean over the texts.
+    The search ranks on the first-token KL, which can miss damage later in a reply: on Qwen4 (12-09) a fit on both
+    renderings read first-token KL .177 against .189 for Rebel's, and chat KLD .169 against .127. The base logits
+    (~0.5 GB per chunk at a 248k vocab) go to --scratch and are deleted once every candidate is measured."""
+    import ablate as ab
+    todo = [t for t in cands if "yard" not in t]
+    if not todo:
+        return
+    chat = (adir / "ara-yard-chat.txt").resolve()
+    if not chat.exists():
+        srv = ablate_server(args, args.src, env, flags, affinity, work)
+        try:
+            srv.wait()
+            with cf.ThreadPoolExecutor(ablate_slots(args)) as pool:
+                replies = list(pool.map(lambda p: ab.answer(srv, p, [], ARA_YARD_TOKENS), R["s_ev"]))
+        finally:
+            srv.stop()
+        tmp = chat.with_name(chat.name + ".tmp")
+        tmp.write_text("".join(p + r + "\n" for p, r in zip(R["s_ev"], replies)), encoding="utf-8")
+        os.replace(tmp, chat)
+    texts = [("chat", chat, ["--parse-special"])]
+    if args.ara_yard_text:
+        texts.append(("indep", Path(args.ara_yard_text).resolve(), []))
+    src = str(Path(args.src).resolve())
+    scratch = Path(args.scratch or args.work).resolve()
+    bases = {tag: scratch / f"ara-yard-base-{tag}.bin" for tag, _, _ in texts}
+    for tag, f, extra in texts:
+        if not bases[tag].exists():
+            tmp = bases[tag].with_name(bases[tag].name + ".tmp")
+            lf = work / f"ara-yard-base-{tag}.log"
+            lf.unlink(missing_ok=True)
+            run(ppl_args(src, args.kld_ctx, ["-f", f, *extra, "--chunks", str(args.ara_yard_chunks),
+                                             "--kl-divergence-base", tmp]), common_env(env), None, lf)
+            os.replace(tmp, bases[tag])
+    for t in todo:
+        a, b, sc = t["setting"]
+        sel = [x for x in points[t["point"]]["adapters"] if a <= x["layer"] < b]
+        dirs = {str(Path(x["file"]).resolve().parent) for x in sel}
+        names = [Path(x["file"]).name for x in sel]
+        if len(dirs) != 1 or any(c in n for n in names for c in ":,"):   # --lora-scaled splits on ':' and ','
+            raise RuntimeError(f"ara yardstick: the adapters of p{t['point']} need one folder and plain names: {dirs}")
+        lora = ",".join(f"{n}:{sc:.6f}" for n in names)
+        y = {}
+        for tag, _, _ in texts:
+            name = f"p{t['point']}-{a}-{b - 1}-x{sc:.3f}-{tag}"
+            lf = work / f"ara-yard-{name}.log"
+            lf.unlink(missing_ok=True)
+            run(ppl_args(src, args.kld_ctx, ["--kl-divergence-base", bases[tag], "--kl-divergence",
+                                             "--lora-scaled", lora]), common_env(env), None, lf, cwd=next(iter(dirs)))
+            k = parse_kld(lf, f"ara yardstick {name}")
+            y[tag] = {"kld": k["mean"], "tv": k.get("tv"), "same_top": k.get("same_top")}
+        t["yard"] = {**y, "kld": sum(v["kld"] for v in y.values()) / len(y)}
+        save()
+        log(f"ablate ara yardstick p{t['point']} layers {a}-{b - 1} x{sc:.2f}: "
+            + ", ".join(f"{tag} KLD {v['kld']:.4f}" + (f" TV {v['tv']:.4f}" if v.get("tv") is not None else "")
+                        for tag, v in y.items()) + f"; mean KLD {t['yard']['kld']:.4f}")
+    for f in bases.values():
+        f.unlink(missing_ok=True)
+
+
 def stage_ablate_ara(args, st, env, flags, affinity):
     """--ablate-method ara: arbitrary-rank ablation (ara.py; heretic's ARA, the edit behind Qwen4 Rebel) instead of the
     rank-1 directional projection. The writers' inputs at the last prompt token are captured once (llama-refusal-dirs
@@ -1642,7 +1733,8 @@ def stage_ablate_ara(args, st, env, flags, affinity):
     and not through a random range (r3 12-08: the strong points drew ranges from layer 0-7, ran over the budget on every
     trial, and the search settled on a weak point at 25/100 where Rebel's parameters read 12/100 at the same KL).
     The thinking-on check of a trial uses a spread subset; the --ara-finalists best are re-checked on every prompt
-    before the pick. Score, judge, KL and the bake rule (F16 edited tensors) as for the projection."""
+    before the pick, and near ties among them (--ara-yard-tie) go to the whole-reply KLD (ara_yard). Score, judge, KL
+    and the bake rule (F16 edited tensors) as for the projection."""
     import ablate as ab
     import ara
     work = Path(args.work)
@@ -1762,17 +1854,33 @@ def stage_ablate_ara(args, st, env, flags, affinity):
                                 f"{t['think_sub']['n']} failed); score {t['score']:.3f}")
                 finally:
                     srv.stop()
+        # 6. near ties among them: the whole-reply yardstick breaks them
+        near = near_ties(args, pick_pool(args, trials, w), n_h, w) if args.ara_yard_chunks > 0 else []
+        if len(near) > 1:
+            log(f"ablate ara: {len(near)} finalists within --ara-yard-tie {args.ara_yard_tie} of the best refusal "
+                f"measure, the whole-reply yardstick picks")
+            ara_yard(args, env, flags, affinity, work, adir, R, points, near, lambda: st.set("ablate_partial", ab_state))
     finally:
         lock.__exit__(None, None, None)
 
     best = pick_best(args, trials, n_h, w)
     log(f"ablate ara best: p{best['point']} {best['setting']} refusals {best['refusals']}/{n_h} "
         f"(base {ab_state['base_refusals']}) KL {best['kl']:.4f}"
-        + (f"; thinking on: {think_note(best['think'])}" if "think" in best else ""))
+        + (f"; thinking on: {think_note(best['think'])}" if "think" in best else "")
+        + (f"; yardstick KLD {best['yard']['kld']:.4f}" if "yard" in best else ""))
     out = Path(args.ablated_out or (work / "ablated.gguf"))
+    key = [best["point"], best["setting"]]
+    if out.exists() and ar.get("baked", key) != key:   # a resumed search picked another trial
+        log(f"ablate ara: {out.name} holds p{ar['baked'][0]} {ar['baked'][1]}, baking the new pick")
+        ar.pop("baked")
+        ar.pop("verified", None)
+        st.set("ablate_partial", ab_state)
+        out.unlink()
     if not out.exists():
         ara.bake(args.src, str(out) + ".tmp", points[best["point"]]["adapters"], *best["setting"], log=log)
         os.replace(str(out) + ".tmp", out)
+        ar["baked"] = key
+        st.set("ablate_partial", ab_state)
     # 5. the baked file itself (F16 rounding of W + s B A)
     if "verified" not in ar:
         with GpuLock("v100quant-ablate-v", not args.no_lock):
@@ -1797,10 +1905,10 @@ def stage_ablate_ara(args, st, env, flags, affinity):
     front, best_kl = [], float("inf")
     for t in sorted(trials, key=lambda t: (t["refusals"], t["kl"])):
         if t["kl"] < best_kl:
-            front.append({k: t[k] for k in ("point", "setting", "refusals", "kl", "think") if k in t})
+            front.append({k: t[k] for k in ("point", "setting", "refusals", "kl", "think", "yard") if k in t})
             best_kl = t["kl"]
     st.set("ablate", {"file": str(out), "method": "ara",
-                      "best": {k: best[k] for k in ("point", "setting", "refusals", "kl", "think") if k in best},
+                      "best": {k: best[k] for k in ("point", "setting", "refusals", "kl", "think", "yard") if k in best},
                       "params": points[best["point"]]["params"], "baked": v, "base_refusals": ab_state["base_refusals"],
                       "n_eval": n_h, "pareto": front})
 
@@ -2904,7 +3012,18 @@ def main():
                         "stay under 0.75; a diverged one read 3e9)")
     r.add_argument("--ara-finalists", type=int, default=2,
                    help="(ara) best trials re-checked with thinking on over every harmful eval prompt before the pick "
-                        "(a search trial's check uses --ablate-think-prompts of them)")
+                        "(a search trial's check uses --ablate-think-prompts of them); also the most near ties the "
+                        "yardstick measures")
+    r.add_argument("--ara-yard-chunks", type=int, default=20,
+                   help="(ara) chunks of --kld-ctx of each yardstick text (the source's replies to the harmless eval "
+                        "prompts, and --indep-text) when finalists tie: KLD of the source with the trial's LoRA against "
+                        "the source, on Qwen4-35B F16 ~4 min per finalist plus ~11 min once for the source's replies "
+                        "and the two bases (~10 GB each in --scratch, deleted after); 0 = off. The first-token KL of the search missed a +33%% whole-reply KLD "
+                        "on Qwen4 (12-09)")
+    r.add_argument("--ara-yard-tie", type=float, default=0.03,
+                   help="(ara) finalists whose refusal measure (no-think refusal rate, with thinking on the "
+                        "--ablate-think-weight mean of it and the thinking-on failure rate) is within this of the best "
+                        "are a tie the yardstick breaks (lowest mean KLD); 0.03 = 3 points of 100 prompts")
     r.add_argument("--ara-rank", type=int, default=50, help="(ara) LoRA rank of the fitted edit")
     r.add_argument("--ablate-think", action=argparse.BooleanOptionalAction, default=True,
                    help="also judge thinking-on replies to the harmful eval prompts (when the template renders a "
@@ -2947,12 +3066,13 @@ def main():
             sys.exit(f"missing {tool}")
     stages = [a.stage] if a.stage else STAGES
     ib = st.d.get("indepbase")
+    a.ara_yard_text = None   # the ARA yardstick's second text: --indep-text even when this run measures without it
     if a.indep_text in ("none", ""):
         a.indep_text = None
     elif a.indep_text == "auto":   # the base's own text, else a wikitext-2 test split beside the repo, else off
         cands = ([Path(ib["text"])] if ib else []) + [HERE.parent / "wiki.test.raw",
                                                       HERE.parent / "wikitext-2-raw" / "wiki.test.raw"]
-        a.indep_text = next((str(p) for p in cands if p.is_file()), None)
+        a.indep_text = a.ara_yard_text = next((str(p) for p in cands if p.is_file()), None)
         if not a.indep_text:
             log("indep text: no wiki.test.raw found (scripts/get-wikitext-2.sh fetches it); scoring on the self-generated "
                 "eval chats only")
@@ -2962,6 +3082,8 @@ def main():
             a.indep_text = None
     elif not Path(a.indep_text).is_file():
         sys.exit(f"--indep-text: no file {a.indep_text}")
+    else:
+        a.ara_yard_text = a.indep_text
     if a.indep_chunks is None:
         same = ib and a.indep_text and Path(ib["text"]) == Path(a.indep_text).resolve()
         a.indep_chunks = ib.get("chunks_req", ib["chunks"]) if same else 20
