@@ -889,6 +889,7 @@ class Qwen3_5MoeTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 @ModelBase.example("z-lab/Qwen3.5-9B-DFlash")
 class DFlashModel(Qwen3Model):
     model_arch = gguf.MODEL_ARCH.DFLASH
+    draft_own_head = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -927,7 +928,18 @@ class DFlashModel(Qwen3Model):
         if target_cls is not type(self):
             if target_arch == "NemotronHForCausalLM":
                 setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
-            target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+            try:
+                target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+            except TypeError as e:
+                if "super(type, obj)" not in str(e):
+                    raise
+                # the target's vocab code calls super() (Qwen4Exp): run it as a target instance, so its overrides apply too
+                draft_cls = type(self)
+                self.__class__ = type(target_cls.__name__ + "Vocab", (target_cls,), {"model_arch": target_cls.model_arch})
+                try:
+                    self.set_vocab()
+                finally:
+                    self.__class__ = draft_cls
         else:
             super().set_vocab()
 
@@ -982,6 +994,10 @@ class DFlashModel(Qwen3Model):
                 embedding_scale = target_hparams["hidden_size"] ** 0.5
         if embedding_scale is not None:
             self.gguf_writer.add_embedding_scale(float(embedding_scale))
+
+        if (target_feature := dflash_config.get("target_feature_reduction")) is not None:
+            # how the draft reads a hyper-connection target: "hc_mean" (stream mean) or "hc_block_input"
+            self.gguf_writer.add_target_feature(str(target_feature))
 
         target_layer_ids = dflash_config.get("target_layer_ids", self.hparams.get("target_layer_ids", []))
         if target_layer_ids:
@@ -1038,6 +1054,8 @@ class DFlashModel(Qwen3Model):
 
         mask_path = self.dir_model / "mask_embedding.pt"
         if not mask_path.is_file():
+            if self.draft_own_head:
+                yield from self._target_head_tensors(target_tensor)
             return
 
         mask = torch.load(mask_path, map_location="cpu", weights_only=True)
@@ -1071,6 +1089,29 @@ class DFlashModel(Qwen3Model):
         embeddings[mask_id] = mask["embedding"].to(embeddings.dtype)
         self.hparams["has_embed_tokens"] = True
         yield embedding_name, embeddings
+
+    def _target_head_tensors(self, target_tensor: Callable[[str], Tensor]) -> Iterable[tuple[str, Tensor]]:
+        if self.target_model_dir is None:
+            raise ValueError("--draft-own-head requires --target-model-dir")
+        if "model.embed_tokens.weight" in self.model_tensors or "lm_head.weight" in self.model_tensors:
+            raise ValueError("--draft-own-head: the draft already has its own embeddings or output head")
+        with open(self.target_model_dir / "model.safetensors.index.json", encoding="utf-8") as f:
+            names = set(json.load(f)["weight_map"])
+        # text-only targets keep the embeddings under model., multimodal ones under model.language_model.
+        embd_name = next((n for n in ("model.embed_tokens.weight", "model.language_model.embed_tokens.weight") if n in names), None)
+        if embd_name is None:
+            raise ValueError("--draft-own-head: no token embeddings found in the target")
+        target_config = ModelBase.load_hparams(self.target_model_dir, False)
+        target_config = {**target_config, **target_config.get("text_config", {})}
+        head_name = embd_name if target_config.get("tie_word_embeddings", False) else "lm_head.weight"
+        expect = (self.hparams["vocab_size"], self.hparams["hidden_size"])
+        embd, head = target_tensor(embd_name), target_tensor(head_name)
+        for n, t in ((embd_name, embd), (head_name, head)):
+            if tuple(t.shape) != expect:
+                raise ValueError(f"--draft-own-head: target {n} has shape {tuple(t.shape)}, the draft needs {expect}")
+        self.hparams["has_embed_tokens"] = True
+        yield "model.embed_tokens.weight", embd
+        yield "model.lm_head.weight", head
 
     def _target_uses_mrope(self) -> bool:
         if self.target_model_dir is None:

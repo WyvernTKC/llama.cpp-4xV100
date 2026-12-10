@@ -1231,6 +1231,10 @@ extern "C" {
     // Set whether the context outputs the input embeddings of a specific layer
     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 
+    // Hyper-connection models: the layer input embeddings are the mixed stream that enters the layer's first block
+    //   (after the layer's per-layer embedding term) instead of the mean of the streams. Other models ignore it.
+    LLAMA_API void llama_set_embeddings_layer_inp_block(struct llama_context * ctx, bool value);
+
     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 

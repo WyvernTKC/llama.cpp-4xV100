@@ -1604,6 +1604,13 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     sched_need_reserve = true;
 }
 
+void llama_context::set_embeddings_layer_inp_block(bool enable) {
+    LLAMA_LOG_DEBUG("%s: enable = %d\n", __func__, enable);
+
+    cparams.embeddings_layer_inp_block = enable;
+    sched_need_reserve = true;
+}
+
 void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
@@ -5815,6 +5822,10 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+void llama_set_embeddings_layer_inp_block(llama_context * ctx, bool value) {
+    ctx->set_embeddings_layer_inp_block(value);
 }
 
 bool llama_set_spec_states_device(llama_context * ctx_tgt, llama_context * ctx_dft) {

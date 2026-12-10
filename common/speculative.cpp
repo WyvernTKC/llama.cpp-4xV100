@@ -1344,6 +1344,19 @@ protected:
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
 
+        // hyper-connection targets: the draft names the stream reduction it was trained on (default: the stream mean)
+        {
+            char buf[32] = {};
+            if (llama_model_meta_val_str(model_dft, "dflash.target_feature", buf, sizeof(buf)) >= 0) {
+                if (std::strcmp(buf, "hc_block_input") == 0) {
+                    llama_set_embeddings_layer_inp_block(ctx_tgt, true);
+                } else if (std::strcmp(buf, "hc_mean") != 0) {
+                    LOG_WRN("%s: unknown dflash.target_feature '%s', using the stream mean\n", __func__, buf);
+                }
+                LOG_INF("%s: - target_feature=%s\n", __func__, buf);
+            }
+        }
+
         llama_set_embeddings_nextn(ctx_dft, true, opt.nextn_masked);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
 

@@ -147,6 +147,7 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp_block(bool enable);
     void set_nextn_layer_offset(int32_t offset);
 
     // see llama_set_spec_states_device

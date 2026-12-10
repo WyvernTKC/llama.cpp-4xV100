@@ -1159,6 +1159,9 @@ class GGUFWriter:
     def add_target_hidden_size(self, value: int) -> None:
         self.add_uint32(Keys.LLM.TARGET_HIDDEN_SIZE.format(arch=self.arch), value)
 
+    def add_target_feature(self, value: str) -> None:
+        self.add_string(Keys.LLM.TARGET_FEATURE.format(arch=self.arch), value)
+
     def add_norm_before_residual(self, value: bool) -> None:
         self.add_bool(Keys.LLM.NORM_BEFORE_RESIDUAL.format(arch=self.arch), value)
 

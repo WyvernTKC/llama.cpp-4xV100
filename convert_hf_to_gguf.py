@@ -122,6 +122,10 @@ def parse_args() -> argparse.Namespace:
         help="Export only the multi-token prediction (MTP) head as a separate GGUF, suitable for use as a speculative draft. An 'mtp-' prefix will be added to the output file name.",
     )
     parser.add_argument(
+        "--draft-own-head", action="store_true",
+        help="Standalone DFlash drafts: also write the target's token embeddings and output head (from --target-model-dir), so the draft can run on its own device while the target is split (--spec-draft-device CUDA0 with -sm tensor).",
+    )
+    parser.add_argument(
         "--no-nextn", "--no-mtp", dest="no_mtp", action="store_true",
         help="Exclude NextN speculative draft tensors from the converted GGUF. Pair with --mtp or --dspark on a second run to publish target and draft as two files.",
     )
@@ -298,6 +302,12 @@ def main() -> None:
             else:
                 from conversion.deepseek import DeepseekV4DSparkModel
                 model_class = DeepseekV4DSparkModel
+
+        if args.draft_own_head:
+            if not hasattr(model_class, "draft_own_head"):
+                logger.error("--draft-own-head is only supported for DFlash draft models")
+                sys.exit(1)
+            model_class.draft_own_head = True
 
         if args.mtp or args.no_mtp:
             if not model_class.supports_mtp_export:
