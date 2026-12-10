@@ -456,12 +456,22 @@ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
     return mem_idx.get();
 }
 
-// the indexer cache must match the attention cache cell for cell and the QSA inputs are sized by its n_kv: with an
-//   indexer, no graph is built for more cells than its ubatch needs (the attention cache alone did, and qwen4exp
-//   asserted at the first graph of a few tokens)
+// the indexer cache must match the attention cache cell for cell, so both build the graphs of short ubatches for more
+//   cells than they need or neither does. Only the kept QSA pool (qwen4exp, one stream) has short graphs that follow the
+//   n_kv in place: the block rows and the ramp are roots of the reshape, and the ops on them follow. The per-cell lists
+//   of the other paths (glm5-next k-pools, qwen4exp with several streams) are sized by the exact n_kv.
 void llama_memory_hybrid_idx::set_graph_reshape(bool enable) {
     // a model whose indexer is unused keeps the graphs it had with the cache
-    llama_memory_hybrid::set_graph_reshape(enable && mem_idx == nullptr && !has_indexer);
+    const bool on = enable && (mem_idx == nullptr ? !has_indexer : qsa_pool_on());
+    llama_memory_hybrid::set_graph_reshape(on);
+    if (mem_idx) {
+        mem_idx->set_graph_reshape(on);
+    }
+}
+
+bool llama_memory_hybrid_idx::qsa_pool_short(const llama_ubatch & ubatch, uint32_t n_kv, uint32_t n_kv_used) const {
+    return qsa_pool_ratio > 0 && n_kv % qsa_pool_ratio == 0 && n_kv_used % qsa_pool_ratio == 0 &&
+        qsa_pool_n_new(ubatch, qsa_pool_ratio) > 0;
 }
 
 void llama_memory_hybrid_idx::set_input_qsa(
@@ -1213,6 +1223,15 @@ bool llama_memory_hybrid_idx_context::apply() {
         res = res & ctx_idx->apply();
     }
 
+    // a ubatch that needs the full lists of the QSA indexer: their inputs are sized by the exact n_kv
+    if (res && ctx_idx) {
+        auto * idx = static_cast<llama_kv_cache_context *>(ctx_idx.get());
+        if (idx->reshapes_graph() && !mem->qsa_pool_short(get_ubatch(), idx->get_n_kv(), idx->get_n_kv_used())) {
+            const_cast<llama_kv_cache_context *>(get_attn())->drop_graph_headroom();
+            idx->drop_graph_headroom();
+        }
+    }
+
     // Extend the pool layout with this ubatch's cells, then pick what it must re-pool.
     if (res && kpool_track()) {
         mem->kpool_layout_update();
@@ -1229,6 +1248,13 @@ bool llama_memory_hybrid_idx_context::apply() {
 bool llama_memory_hybrid_idx_context::kpool_track() const {
     // Derived from mem instead of being cached.
     return mem != nullptr && mem->get_mem_idx() != nullptr && mem->get_kpool() > 0 && !ns_ubatch.empty();
+}
+
+void llama_memory_hybrid_idx_context::take_graph_reshape(std::vector<llama_graph_reshape_group> & groups) const {
+    llama_memory_hybrid_context::take_graph_reshape(groups);
+    if (ctx_idx) {
+        get_idx()->take_graph_reshape(groups);
+    }
 }
 
 const llama_kv_cache_context * llama_memory_hybrid_idx_context::get_idx() const {
@@ -1278,7 +1304,7 @@ void llama_memory_hybrid_idx_context::set_input_qsa_pool(ggml_tensor * pool_cell
         ggml_tensor * bias_q, const llama_ubatch * ubatch, uint32_t ratio) const {
     GGML_ASSERT(mem != nullptr);
 
-    mem->set_input_qsa_pool(pool_cells, pool_pos, pool_rows, bias_q, ubatch, ratio, get_idx()->get_n_kv());
+    mem->set_input_qsa_pool(pool_cells, pool_pos, pool_rows, bias_q, ubatch, ratio, get_idx()->get_n_kv_used());
 }
 
 llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd) : ctx(ctx) {

@@ -3225,7 +3225,10 @@ int llama_context::graph_reshape(llm_graph_result * res) {
     bool same = true;
     bool fits = true; // the graph covers the n_kv as it is, attending padding cells
     for (const auto & g : res->reshape_groups) {
-        const int64_t n_kv = g.kv->get_n_kv_cur();
+        if (g.kv->get_n_kv_cur() % g.div != 0) {
+            return -1;
+        }
+        const int64_t n_kv = g.kv->get_n_kv_cur()/g.div;
         for (const auto & [t, dim] : g.tensors) {
             tensors.push_back(t);
             dims.push_back(dim);

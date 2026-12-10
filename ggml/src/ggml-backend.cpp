@@ -3316,6 +3316,7 @@ int ggml_backend_sched_reshape(ggml_backend_sched_t sched, int n, struct ggml_te
     struct layout {
         int64_t ne[GGML_MAX_DIMS];
         size_t  nb[GGML_MAX_DIMS];
+        size_t  offs; // view_offs, 0 for a tensor that is not a view
     };
     std::unordered_map<const ggml_tensor *, layout> fresh;
     std::vector<ggml_tensor *> changed; // roots and their copies first, then the nodes in graph order
@@ -3327,7 +3328,33 @@ int ggml_backend_sched_reshape(ggml_backend_sched_t sched, int n, struct ggml_te
             l.ne[k] = t->ne[k];
             l.nb[k] = t->nb[k];
         }
+        l.offs = t->view_offs;
         return l;
+    };
+    auto contiguous = [](ggml_type type, const int64_t * ne, size_t offs) {
+        layout l;
+        for (int k = 0; k < GGML_MAX_DIMS; k++) {
+            l.ne[k] = ne[k];
+        }
+        l.nb[0] = ggml_type_size(type);
+        l.nb[1] = l.nb[0]*(l.ne[0]/ggml_blck_size(type));
+        for (int k = 2; k < GGML_MAX_DIMS; k++) {
+            l.nb[k] = l.nb[k - 1]*l.ne[k - 1];
+        }
+        l.offs = offs;
+        return l;
+    };
+    // the stride of dim k when it follows dim k - 1 without a gap
+    auto next_nb = [](ggml_type type, const int64_t * ne, const size_t * nb, int k) {
+        return k == 1 ? nb[0]*(ne[0]/ggml_blck_size(type)) : nb[k - 1]*ne[k - 1];
+    };
+    // the layout a tensor has after this call
+    auto cur = [&](const ggml_tensor * t) {
+        const auto it = fresh.find(t);
+        return it != fresh.end() ? it->second : layout_of(t);
+    };
+    auto is_fresh = [&](const ggml_tensor * t) {
+        return t != nullptr && fresh.count(t) != 0;
     };
     auto add = [&](ggml_tensor * t, const layout & l) {
         if (fresh.emplace(t, l).second) {
@@ -3363,11 +3390,7 @@ int ggml_backend_sched_reshape(ggml_backend_sched_t sched, int n, struct ggml_te
             if (!ggml_is_contiguous(t)) {
                 return 0;
             }
-            l.nb[0] = ggml_type_size(t->type);
-            l.nb[1] = l.nb[0]*(l.ne[0]/ggml_blck_size(t->type));
-            for (int k = 2; k < GGML_MAX_DIMS; k++) {
-                l.nb[k] = l.nb[k - 1]*l.ne[k - 1];
-            }
+            l = contiguous(t->type, l.ne, 0);
         }
         add(t, l);
         const size_t id = ggml_hash_find(&sched->hash_set, t);
@@ -3384,6 +3407,204 @@ int ggml_backend_sched_reshape(ggml_backend_sched_t sched, int n, struct ggml_te
         return 1;
     }
 
+    auto same_ne = [](const int64_t * a, const int64_t * b) {
+        for (int k = 0; k < GGML_MAX_DIMS; k++) {
+            if (a[k] != b[k]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // an op whose output has the shape of src[0] and reads no other changed tensor than src[1] (broadcast into it)
+    auto follow_src0 = [&](const ggml_tensor * node, bool binary, layout & l) {
+        const ggml_tensor * a = node->src[0];
+        if (!is_fresh(a) || !same_ne(node->ne, a->ne)) {
+            return false;
+        }
+        for (int s = binary ? 2 : 1; s < GGML_MAX_SRC; s++) {
+            if (is_fresh(node->src[s]) && node->src[s] != node) {
+                return false;
+            }
+        }
+        const layout la = cur(a);
+        if (binary) {
+            const layout lb = cur(node->src[1]);
+            for (int k = 0; k < GGML_MAX_DIMS; k++) {
+                if (lb.ne[k] <= 0 || la.ne[k] % lb.ne[k] != 0) {
+                    return false;
+                }
+            }
+        }
+        if (node->view_src == nullptr) {
+            l = contiguous(node->type, la.ne, 0);
+            return true;
+        }
+        // in place: a view of src[0] with its layout
+        const layout old = layout_of(a);
+        if (node->view_src != (a->view_src ? a->view_src : a) || node->view_offs != old.offs) {
+            return false;
+        }
+        for (int k = 0; k < GGML_MAX_DIMS; k++) {
+            if (node->nb[k] != old.nb[k]) {
+                return false;
+            }
+        }
+        l = la;
+        return true;
+    };
+    // a reshape keeps the order of the elements: the dims of src[0] and of the result group into runs of the same size,
+    //   and a run of the result follows the one of src[0] when it is one dim or when the run of src[0] did not change
+    auto follow_reshape = [&](const ggml_tensor * node, layout & l) {
+        const ggml_tensor * a = node->src[0];
+        const layout la_old = layout_of(a);
+        const layout la     = cur(a);
+        const layout la_c   = contiguous(a->type, la.ne, 0);
+        for (int k = 0; k < GGML_MAX_DIMS; k++) {
+            if (la.ne[k] > 1 && la.nb[k] != la_c.nb[k]) {
+                return false;
+            }
+        }
+        int din[GGML_MAX_DIMS], dout[GGML_MAX_DIMS];
+        int nin = 0, nout = 0;
+        for (int k = 0; k < GGML_MAX_DIMS; k++) {
+            if (la_old.ne[k] > 1) {
+                din[nin++] = k;
+            } else if (la.ne[k] != la_old.ne[k]) {
+                return false;
+            }
+            if (node->ne[k] > 1) {
+                dout[nout++] = k;
+            }
+        }
+        int64_t ne[GGML_MAX_DIMS];
+        for (int k = 0; k < GGML_MAX_DIMS; k++) {
+            ne[k] = node->ne[k];
+        }
+        int i = 0, o = 0;
+        while (i < nin || o < nout) {
+            int64_t pi = 1, po = 1, pi_new = 1;
+            int i0 = i, o0 = o;
+            do {
+                if (pi <= po && i < nin) {
+                    pi     *= la_old.ne[din[i]];
+                    pi_new *= la.ne[din[i]];
+                    i++;
+                } else if (o < nout) {
+                    po *= node->ne[dout[o]];
+                    o++;
+                } else {
+                    return false;
+                }
+            } while (pi != po);
+            if (pi_new != pi) {
+                if (o - o0 != 1) {
+                    return false;
+                }
+                ne[dout[o0]] = pi_new;
+            }
+            GGML_UNUSED(i0);
+        }
+        l = contiguous(node->type, ne, a->view_src ? la.offs : 0);
+        return true;
+    };
+    // a view takes the dims and the offset it has in src[0] to the new layout of src[0]: a dim of the view is a dim of
+    //   src[0] with the same stride, whole or in part, or a run of contiguous dims; the offset counts elements per dim
+    auto follow_view = [&](const ggml_tensor * node, layout & l) {
+        const ggml_tensor * a = node->src[0];
+        const layout la_old = layout_of(a);
+        const layout la     = cur(a);
+        size_t rel = 0;
+        memcpy(&rel, node->op_params, sizeof(rel));
+
+        // the offset in elements along the dims of src[0], largest stride first
+        int order[GGML_MAX_DIMS];
+        int n_order = 0;
+        for (int k = 0; k < GGML_MAX_DIMS; k++) {
+            if (la_old.ne[k] > 1) {
+                order[n_order++] = k;
+            }
+        }
+        std::sort(order, order + n_order, [&](int x, int y) { return la_old.nb[x] > la_old.nb[y]; });
+        size_t rem = rel, rel_new = 0;
+        for (int q = 0; q < n_order; q++) {
+            const int    k = order[q];
+            const size_t c = rem/la_old.nb[k];
+            if ((int64_t) c >= la_old.ne[k] || (int64_t) c >= la.ne[k]) {
+                return false;
+            }
+            rem     -= c*la_old.nb[k];
+            rel_new += c*la.nb[k];
+        }
+        if (rem != 0) {
+            return false;
+        }
+
+        bool used[GGML_MAX_DIMS] = {};
+        for (int k = 0; k < GGML_MAX_DIMS; k++) {
+            if (node->ne[k] == 1) {
+                // its stride is not read: keep it as the same stride of src[0], or as following the dim before it
+                l.ne[k] = 1;
+                l.nb[k] = node->nb[k];
+                if (k > 0 && node->nb[k] == next_nb(node->type, node->ne, node->nb, k)) {
+                    l.nb[k] = next_nb(node->type, l.ne, l.nb, k);
+                    continue;
+                }
+                for (int m = 0; m < GGML_MAX_DIMS; m++) {
+                    if (la_old.nb[m] == node->nb[k]) {
+                        l.nb[k] = la.nb[m];
+                        break;
+                    }
+                }
+                continue;
+            }
+            int j = -1;
+            for (int m = 0; m < GGML_MAX_DIMS && j < 0; m++) {
+                if (!used[m] && la_old.ne[m] > 1 && la_old.nb[m] == node->nb[k]) {
+                    j = m;
+                }
+            }
+            if (j < 0) {
+                return false;
+            }
+            used[j] = true;
+            l.nb[k] = la.nb[j];
+            if (node->ne[k] == la_old.ne[j]) {
+                l.ne[k] = la.ne[j];
+            } else if (node->ne[k] < la_old.ne[j]) {
+                if (la.ne[j] != la_old.ne[j]) {
+                    return false;
+                }
+                l.ne[k] = node->ne[k];
+            } else {
+                int64_t prod = la_old.ne[j], prod_new = la.ne[j];
+                int last = j;
+                while (prod < node->ne[k]) {
+                    int m2 = -1;
+                    const size_t nb_old = last == 0 ? la_old.nb[0]*(la_old.ne[0]/ggml_blck_size(a->type)) : la_old.nb[last]*la_old.ne[last];
+                    const size_t nb_new = last == 0 ? la.nb[0]*(la.ne[0]/ggml_blck_size(a->type))         : la.nb[last]*la.ne[last];
+                    for (int m = 0; m < GGML_MAX_DIMS && m2 < 0; m++) {
+                        if (!used[m] && la_old.ne[m] > 1 && la_old.nb[m] == nb_old) {
+                            m2 = m;
+                        }
+                    }
+                    if (m2 < 0 || la.nb[m2] != nb_new) {
+                        return false;
+                    }
+                    used[m2] = true;
+                    prod     *= la_old.ne[m2];
+                    prod_new *= la.ne[m2];
+                    last = m2;
+                }
+                if (prod != node->ne[k]) {
+                    return false;
+                }
+                l.ne[k] = prod_new;
+            }
+        }
+        l.offs = (a->view_src ? la.offs : 0) + rel_new;
+        return true;
+    };
+
     // the nodes that follow the new shapes, and the ones that read them
     struct ggml_cgraph * graph = &sched->graph;
     for (int i = 0; i < graph->n_nodes; i++) {
@@ -3398,14 +3619,141 @@ int ggml_backend_sched_reshape(ggml_backend_sched_t sched, int n, struct ggml_te
         if (!reads) {
             continue;
         }
+        auto stop = [&]() {
+            GGML_LOG_DEBUG("%s: %s (%s) cannot follow the new shapes\n", __func__, node->name, ggml_op_desc(node));
+            return 0;
+        };
+        layout l;
         switch (node->op) {
+            case GGML_OP_UNARY:
+            case GGML_OP_SCALE:
+            case GGML_OP_CLAMP:
+            case GGML_OP_FILL:
+            case GGML_OP_CONT:
+            case GGML_OP_DUP: {
+                if (!follow_src0(node, false, l)) {
+                    return stop();
+                }
+                add(node, l);
+            } break;
+            case GGML_OP_CPY: {
+                // a cast writes a new tensor (src[1] is the result itself), a copy into another tensor would have to move it
+                if (node->src[1] != node || !follow_src0(node, false, l)) {
+                    return stop();
+                }
+                add(node, l);
+            } break;
+            case GGML_OP_ADD:
+            case GGML_OP_SUB:
+            case GGML_OP_MUL:
+            case GGML_OP_DIV: {
+                if (!follow_src0(node, true, l)) {
+                    return stop();
+                }
+                add(node, l);
+            } break;
+            case GGML_OP_MUL_MAT: {
+                const layout la = cur(node->src[0]);
+                const layout lb = cur(node->src[1]);
+                if (node->view_src != nullptr || la.ne[0] != lb.ne[0] || lb.ne[2] % la.ne[2] != 0 || lb.ne[3] % la.ne[3] != 0) {
+                    return stop();
+                }
+                const int64_t ne[GGML_MAX_DIMS] = { la.ne[1], lb.ne[1], lb.ne[2], lb.ne[3] };
+                add(node, contiguous(node->type, ne, 0));
+            } break;
+            case GGML_OP_REPEAT: {
+                const ggml_tensor * a = node->src[0];
+                if (!is_fresh(a) || node->view_src != nullptr) {
+                    return stop();
+                }
+                const layout la = cur(a);
+                int64_t ne[GGML_MAX_DIMS];
+                for (int k = 0; k < GGML_MAX_DIMS; k++) {
+                    if (node->ne[k] % a->ne[k] != 0) {
+                        return stop();
+                    }
+                    ne[k] = node->ne[k]/a->ne[k]*la.ne[k];
+                }
+                add(node, contiguous(node->type, ne, 0));
+            } break;
+            case GGML_OP_RESHAPE: {
+                if (!follow_reshape(node, l)) {
+                    return stop();
+                }
+                add(node, l);
+            } break;
+            case GGML_OP_VIEW: {
+                if (!follow_view(node, l)) {
+                    return stop();
+                }
+                add(node, l);
+            } break;
+            case GGML_OP_KQ_MASK: {
+                // the block bias of ggml_kq_block_bias: one column per index of src[0]
+                const ggml_tensor * a = node->src[0];
+                if (!is_fresh(a) || is_fresh(node->src[1]) || node->view_src != nullptr) {
+                    return stop();
+                }
+                const layout la = cur(a);
+                if (la.ne[1] != 1 || la.ne[2] != 1 || la.ne[3] != a->ne[3]) {
+                    return stop();
+                }
+                const int64_t ne[GGML_MAX_DIMS] = { la.ne[0], node->ne[1], node->ne[2], node->ne[3] };
+                add(node, contiguous(node->type, ne, 0));
+            } break;
+            case GGML_OP_SET_ROWS: {
+                // the result is a view of the destination
+                const ggml_tensor * dst = node->src[2];
+                if (!is_fresh(dst) || is_fresh(node->src[0]) || is_fresh(node->src[1])) {
+                    return stop();
+                }
+                const layout ld = cur(dst);
+                if (ld.ne[0] != node->src[0]->ne[0] || ld.ne[2] != node->src[0]->ne[2] || ld.ne[3] != node->src[0]->ne[3]) {
+                    return stop();
+                }
+                l = ld;
+                l.offs = dst->view_src ? ld.offs : 0;
+                add(node, l);
+            } break;
+            case GGML_OP_GET_ROWS:
+            case GGML_OP_GET_ROWS_MEAN: {
+                const ggml_tensor * a = node->src[0];
+                const ggml_tensor * b = node->src[1];
+                const layout la = cur(a);
+                const layout lb = cur(b);
+                if (la.ne[2] != lb.ne[1] || la.ne[3] != lb.ne[2]) {
+                    return stop();
+                }
+                if (!is_fresh(b)) {
+                    // more or fewer rows to pick from: the result keeps its shape
+                    if (la.ne[0] != a->ne[0]) {
+                        return stop();
+                    }
+                    readers.push_back(node);
+                    break;
+                }
+                const int64_t n_group = node->op == GGML_OP_GET_ROWS_MEAN ? ggml_get_op_params_i32(node, 0) : 1;
+                if (n_group <= 0 || lb.ne[0] % n_group != 0) {
+                    return stop();
+                }
+                const int64_t ne[GGML_MAX_DIMS] = { la.ne[0], lb.ne[0]/n_group, lb.ne[1], lb.ne[2] };
+                add(node, contiguous(node->type, ne, 0));
+            } break;
+            case GGML_OP_TOP_K: {
+                const ggml_tensor * a = node->src[0];
+                const layout la = cur(a);
+                if (la.ne[0] < node->ne[0] || la.ne[1] != a->ne[1] || la.ne[2] != a->ne[2] || la.ne[3] != a->ne[3]) {
+                    return stop();
+                }
+                readers.push_back(node);
+            } break;
             case GGML_OP_PERMUTE:
             case GGML_OP_TRANSPOSE: {
                 if (node->src[0] == nullptr || !fresh.count(node->src[0])) {
-                    return 0;
+                    return stop();
                 }
                 const layout & ls = fresh.at(node->src[0]);
-                layout l = ls;
+                l = ls;
                 if (node->op == GGML_OP_PERMUTE) {
                     const int32_t * axes = (const int32_t *) node->op_params;
                     for (int k = 0; k < GGML_MAX_DIMS; k++) {
@@ -3421,7 +3769,7 @@ int ggml_backend_sched_reshape(ggml_backend_sched_t sched, int n, struct ggml_te
             case GGML_OP_FLASH_ATTN_EXT: {
                 // the output takes its shape from q and the row length of v, not from the kv length
                 if (fresh.count(node->src[0])) {
-                    return 0;
+                    return stop();
                 }
                 auto ne_of = [&](const ggml_tensor * t, int k) {
                     const auto it = fresh.find(t);
@@ -3431,10 +3779,10 @@ int ggml_backend_sched_reshape(ggml_backend_sched_t sched, int n, struct ggml_te
                 const ggml_tensor * v = node->src[2];
                 const ggml_tensor * m = node->src[3];
                 if (v != nullptr && ne_of(v, 1) != ne_of(k, 1)) {
-                    return 0;
+                    return stop();
                 }
                 if (m != nullptr && ne_of(m, 0) < ne_of(k, 1)) {
-                    return 0;
+                    return stop();
                 }
                 readers.push_back(node);
             } break;
@@ -3442,20 +3790,36 @@ int ggml_backend_sched_reshape(ggml_backend_sched_t sched, int n, struct ggml_te
                 // refreshes the pages it is given from the k view in place: its output (the statistics cache) keeps its
                 //   shape, the pages lie inside the n_kv of the ubatch
                 if (node->src[0] == nullptr || !fresh.count(node->src[0]) || fresh.count(node->src[1])) {
-                    return 0;
+                    return stop();
                 }
                 readers.push_back(node);
             } break;
             default:
-                return 0;
+                return stop();
+        }
+        if (is_fresh(node)) {
+            // the scheduler's copies of it for other backends have its layout (ggml_dup_tensor_layout)
+            layout lc = fresh.at(node);
+            lc.offs = 0;
+            const size_t id = ggml_hash_find(&sched->hash_set, node);
+            for (int b = 0; b < sched->n_backends; b++) {
+                for (int c = 0; c < sched->n_copies; c++) {
+                    ggml_tensor * cpy = tensor_id_copy(id, b, c);
+                    if (cpy != nullptr && cpy != node) {
+                        add(cpy, lc);
+                    }
+                }
+            }
         }
     }
 
-    // a view must stay inside its source, any other tensor inside the bytes it was allocated with
+    // a view must stay inside its source as it is after this call, any other tensor inside the bytes it was allocated with
     for (ggml_tensor * t : changed) {
-        const size_t nbytes = nbytes_of(t->type, fresh.at(t));
+        const layout & l = fresh.at(t);
+        const size_t nbytes = nbytes_of(t->type, l);
         if (t->view_src != nullptr) {
-            if (t->view_offs + nbytes > ggml_nbytes(t->view_src)) {
+            const size_t src_bytes = is_fresh(t->view_src) ? nbytes_of(t->view_src->type, fresh.at(t->view_src)) : ggml_nbytes(t->view_src);
+            if (l.offs + nbytes > src_bytes) {
                 return 0;
             }
         } else {
@@ -3474,6 +3838,18 @@ int ggml_backend_sched_reshape(ggml_backend_sched_t sched, int n, struct ggml_te
         for (int k = 0; k < GGML_MAX_DIMS; k++) {
             t->ne[k] = l.ne[k];
             t->nb[k] = l.nb[k];
+        }
+        if (t->view_src != nullptr && t->view_offs != l.offs) {
+            // a view whose offset counts elements of a dim that changed: moved with it (the srcs come first in changed)
+            if (t->op == GGML_OP_VIEW) {
+                const ggml_tensor * a = t->src[0];
+                const size_t rel = l.offs - (a->view_src ? a->view_offs : 0);
+                memcpy(t->op_params, &rel, sizeof(rel));
+            }
+            t->view_offs = l.offs;
+            if (t->view_src->data != nullptr) {
+                t->data = (char *) t->view_src->data + t->view_offs;
+            }
         }
     }
     for (ggml_tensor * t : changed) {

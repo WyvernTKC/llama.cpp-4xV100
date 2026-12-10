@@ -934,6 +934,7 @@ class llama_kv_cache;
 //   growing n_kv does not build it again.
 struct llama_graph_reshape_group {
     const llama_kv_cache * kv = nullptr;
+    int64_t div = 1; // the dims are the n_kv divided by this (one row per block of div cells)
     std::vector<std::pair<ggml_tensor *, int>> tensors; // tensor, dim
 };
 

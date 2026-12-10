@@ -481,10 +481,16 @@ public:
     // false when no layer stores K/V here, e.g. the non-SWA cache of a model whose layers all use SWA
     bool has_layers() const;
 
-    // record a tensor of the graph being built whose dim is the n_kv, false if graphs are not reshaped
-    bool add_graph_root(ggml_tensor * t, int dim) const;
+    // record a tensor of the graph being built whose dim is the n_kv (divided by div), false if graphs are not reshaped
+    bool add_graph_root(ggml_tensor * t, int dim, int64_t div = 1) const;
 
     void take_graph_reshape(std::vector<llama_graph_reshape_group> & groups) const override;
+
+    // whether the graph of the current ubatch is built for more cells and then reshaped, after apply()
+    bool reshapes_graph() const { return reshape; }
+
+    // build the graph of the current ubatch for the n_kv it needs, after apply()
+    void drop_graph_headroom();
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -584,7 +590,7 @@ private:
     int32_t n_kv_used = 0;
     bool    reshape   = false;
 
-    mutable std::vector<std::pair<ggml_tensor *, int>> graph_roots;
+    mutable std::vector<llama_graph_reshape_group> graph_roots;
 
     // see llama_kv_cache::get_n_kv_rows, computed by get_n_kv_rows() after apply()
     mutable uint32_t n_kv_rows       = 0;

@@ -107,6 +107,9 @@ public:
     // pool rows a short ubatch rewrites (its blocks, the spare block, padding), fixed by the ubatch size; 0 when it must use the full lists
     uint32_t qsa_pool_n_new(const llama_ubatch & ubatch, uint32_t ratio) const;
 
+    // whether the ubatch takes the pool rows instead of the full lists, on a graph built for n_kv that runs at n_kv_used
+    bool qsa_pool_short(const llama_ubatch & ubatch, uint32_t n_kv, uint32_t n_kv_used) const;
+
     // the inputs of such a ubatch: pool_cells I32 [ratio*n_new], pool_pos I32 [4*n_new], pool_rows I64 [n_new], bias_q I32 [n_tokens]
     void set_input_qsa_pool(ggml_tensor * pool_cells, ggml_tensor * pool_pos, ggml_tensor * pool_rows, ggml_tensor * bias_q,
                             const llama_ubatch * ubatch, uint32_t ratio, int64_t n_kv);
@@ -244,6 +247,9 @@ public:
 
     bool next()  override;
     bool apply() override;
+
+    // the roots of both caches: the indexer cache adds its keys and the QSA block rows
+    void take_graph_reshape(std::vector<llama_graph_reshape_group> & groups) const override;
 
     //
     // llama_memory_hybrid_idx_context specific API

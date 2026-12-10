@@ -932,15 +932,21 @@ static bool qwen4exp_qsa_bias_on_device(const llama_ubatch & ubatch, int64_t n_s
 class llama_model_qwen4exp::llm_graph_input_qsa : public llm_graph_input_i {
 public:
     llm_graph_input_qsa(const llama_memory_hybrid_idx_context * mctx, uint32_t ratio, bool blk_bias, bool causal_attn,
-            bool pool_write, bool pool_short, uint32_t n_pool_new) :
+            bool pool_write, bool pool_short, uint32_t n_pool_new, int64_t width, bool gather) :
         mctx(mctx), ratio(ratio), blk_bias(blk_bias), causal_attn(causal_attn),
-        pool_write(pool_write), pool_short(pool_short), n_pool_new(n_pool_new) {}
+        pool_write(pool_write), pool_short(pool_short), n_pool_new(n_pool_new), width(width), gather(gather) {}
     virtual ~llm_graph_input_qsa() = default;
 
     // a ubatch can skip the full lists only on a graph built for it, see qsa_pool_n_new
+    // n_kv is the one the graph is built for, n_kv_used the one it runs at (less when the graph is reshaped)
     static uint32_t n_pool_new_for(const llama_memory_hybrid_idx_context * mctx, const llama_ubatch & ubatch, uint32_t ratio,
-            bool pool_short, int64_t n_kv, int64_t n_stream) {
-        return pool_short && n_stream == 1 && n_kv % ratio == 0 ? mctx->qsa_pool_n_new(ubatch, ratio) : 0;
+            bool pool_short, int64_t n_kv, int64_t n_kv_used, int64_t n_stream) {
+        return pool_short && n_stream == 1 && n_kv % ratio == 0 && n_kv_used % ratio == 0 ? mctx->qsa_pool_n_new(ubatch, ratio) : 0;
+    }
+
+    // the reference returns indexer_top_k + compress_ratio - 1: whole blocks plus the tail
+    static int64_t width_for(int64_t n_kv, uint32_t top_k, uint32_t ratio) {
+        return std::min<int64_t>(n_kv, (int64_t) top_k + ratio - 1);
     }
 
     void set_input(const llama_ubatch * ubatch) override {
@@ -966,9 +972,10 @@ public:
             return false;
         }
 
-        const int64_t n_kv     = idx->get_n_kv();
-        const int64_t n_stream = mctx->get_n_stream();
-        const int64_t n_blocks = (n_kv + ratio - 1)/ratio;
+        const int64_t n_kv      = idx->get_n_kv();
+        const int64_t n_kv_used = idx->get_n_kv_used();
+        const int64_t n_stream  = mctx->get_n_stream();
+        const int64_t n_blocks  = (n_kv + ratio - 1)/ratio;
 
         bool res = true;
 
@@ -978,13 +985,23 @@ public:
 
         // whether the ubatch can skip the full lists depends on the edits since the last one
         res &= (mctx->qsa_pool_on() && n_stream == 1) == pool_write;
-        res &= n_pool_new_for(mctx, params.ubatch, ratio, pool_short, n_kv, n_stream) == n_pool_new;
+        res &= n_pool_new_for(mctx, params.ubatch, ratio, pool_short, n_kv, n_kv_used, n_stream) == n_pool_new;
+
+        // the top-k width and the gathered attention are fixed when the graph is built
+        res &= width_for(n_kv_used, top_k, ratio) == width;
+        res &= qwen4exp_qsa_gather_kv(n_kv_used, params.ubatch.n_tokens/n_stream) == gather;
         if (!res) {
             return false;
         }
 
-        res &= bias->ne[0]      == (blk_bias ? n_blocks : n_kv);
         res &= bias->ne[1]      == params.ubatch.n_tokens/n_stream;
+
+        // a graph built for more cells follows the n_kv in place (the block rows are roots of the reshape)
+        if (n_kv_built > 0) {
+            return res && n_pool_new > 0 && n_kv_used <= n_kv_built;
+        }
+
+        res &= bias->ne[0]      == (blk_bias ? n_blocks : n_kv);
 
         if (n_pool_new > 0) {
             return res;
@@ -1034,6 +1051,12 @@ public:
     const bool     pool_write;
     const bool     pool_short; // a graph of this shape could take the short path (no fused scoring, a per-block causal bias)
     const uint32_t n_pool_new;
+
+    const int64_t width;  // the cells top-k picks per token
+    const bool    gather; // the attention reads a copy of the picked cells, see qwen4exp_qsa_gather_kv
+
+    uint32_t top_k      = 0;
+    int64_t  n_kv_built = 0; // the n_kv of a graph that is reshaped to the n_kv it runs at, else 0
 };
 
 ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
@@ -1048,6 +1071,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     const int64_t n_idx_h  = hparams.indexer_n_head;
     const int64_t r        = hparams.dsv4_compress_ratios[il];
     const int64_t n_kv     = mctx_idx->get_n_kv();
+
+    // less than n_kv when the graph is built for more cells and then reshaped, see llama_graph_reshape_group
+    const int64_t n_kv_used = mctx_idx->get_n_kv_used();
 
     GGML_ASSERT(r > 0);
 
@@ -1083,10 +1109,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     } else {
         const bool     pool_write = mctx_hyb->qsa_pool_on() && n_stream == 1;
         const bool     pool_short = pool_write && !fused && blk_bias && cparams.causal_attn;
-        const uint32_t n_pool_new = llm_graph_input_qsa::n_pool_new_for(mctx_hyb, ubatch, (uint32_t) r, pool_short, n_kv, n_stream);
+        const uint32_t n_pool_new = llm_graph_input_qsa::n_pool_new_for(mctx_hyb, ubatch, (uint32_t) r, pool_short, n_kv, n_kv_used,
+                n_stream);
+        const int64_t  width      = llm_graph_input_qsa::width_for(n_kv_used, hparams.indexer_top_k, (uint32_t) r);
+        const bool     gather     = qwen4exp_qsa_gather_kv(n_kv_used, n_tps);
 
         auto qsa = std::make_unique<llm_graph_input_qsa>(mctx_hyb, (uint32_t) r, blk_bias, cparams.causal_attn,
-                pool_write, pool_short, n_pool_new);
+                pool_write, pool_short, n_pool_new, width, gather);
+        qsa->top_k = hparams.indexer_top_k;
 
         qsa->k_idxs = mctx_idx->build_input_k_idxs(ctx0, ubatch);
 
@@ -1105,6 +1135,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
             ggml_tensor * ramp = mctx_hyb->get_qsa_pool_ramp(il);
             const size_t nb = ggml_row_size(ramp->type, n_blocks);
             ramp = ggml_view_4d(ctx0, ramp, n_blocks, 1, 1, 1, nb, nb, nb, 0);
+            if (mctx_idx->add_graph_root(ramp, 0, r)) {
+                qsa->n_kv_built = n_kv;
+            }
             qsa->bias = ggml_reshape_3d(ctx0, ggml_kq_block_bias(ctx0, ramp, qsa->bias_q, (int) r), n_blocks, n_tps, n_stream);
         } else {
             qsa->cell_blk  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv, n_stream);
@@ -1194,6 +1227,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         ggml_tensor * dst   = ggml_set_rows(ctx0, pool, ggml_reshape_2d(ctx0, fresh, idx_dim, inp->n_pool_new), inp->pool_rows);
 
         pooled = ggml_view_3d(ctx0, dst, idx_dim, n_blocks, 1, dst->nb[1], dst->nb[1]*n_blocks, 0);
+        const bool root = mctx_idx->add_graph_root(pooled, 1, r);
+        GGML_ASSERT(root == (inp->n_kv_built > 0));
     } else {
         pooled = build_pool(inp->blk_cells, inp->blk_pos, n_blocks);
 
@@ -1210,8 +1245,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     q = build_rope(q, inp_pos, il);
     cb(q, "indexer_q", il);
 
-    // the reference returns indexer_top_k + compress_ratio - 1: whole blocks plus the tail
-    const int64_t width = std::min<int64_t>(n_kv, (int64_t) hparams.indexer_top_k + r - 1);
+    // the cells of the n_kv the graph runs at: a reshape keeps it
+    const int64_t width = inp->width;
 
     if (fused) {
         // every cell scores against its block's pooled key: the same value the expansion below would copy
@@ -1367,7 +1402,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // the CUDA vector kernel takes a multiple of 256 cells (FATTN_KQ_STRIDE)
     const int64_t n_top_k_pad = GGML_PAD(n_top_k, 256);
 
-    const bool gather = cparams.flash_attn && qwen4exp_qsa_gather_kv(n_kv, n_tps) &&
+    // decided for the n_kv the graph runs at, which a reshape keeps on the same side, see llm_graph_input_qsa::can_reuse
+    const bool gather = cparams.flash_attn && qwen4exp_qsa_gather_kv(mctx_cur->get_n_kv_used(), n_tps) &&
         kq_mask->type == GGML_TYPE_F16 && ggml_is_contiguous(kq_mask) &&
         kq_mask->ne[0] == n_kv && kq_mask->ne[1] == n_tps && kq_mask->ne[3] == n_stream &&
         k->nb[1] == ggml_row_size(k->type, k->ne[0]) && v->nb[1] == ggml_row_size(v->type, v->ne[0]) &&

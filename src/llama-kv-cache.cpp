@@ -3948,19 +3948,31 @@ bool llama_kv_cache_context::has_layers() const {
     return !kv->get_layer_ids().empty();
 }
 
-bool llama_kv_cache_context::add_graph_root(ggml_tensor * t, int dim) const {
+bool llama_kv_cache_context::add_graph_root(ggml_tensor * t, int dim, int64_t div) const {
     if (!reshape) {
         return false;
     }
-    graph_roots.emplace_back(t, dim);
+    GGML_ASSERT(div > 0 && n_kv % div == 0 && n_kv_used % div == 0);
+    auto it = std::find_if(graph_roots.begin(), graph_roots.end(), [div](const llama_graph_reshape_group & g) { return g.div == div; });
+    if (it == graph_roots.end()) {
+        it = graph_roots.insert(graph_roots.end(), llama_graph_reshape_group{ kv, div, {} });
+    }
+    it->tensors.emplace_back(t, dim);
     return true;
 }
 
 void llama_kv_cache_context::take_graph_reshape(std::vector<llama_graph_reshape_group> & groups) const {
-    if (!graph_roots.empty()) {
-        groups.push_back({ kv, std::move(graph_roots) });
-        graph_roots.clear();
+    for (auto & g : graph_roots) {
+        if (!g.tensors.empty()) {
+            groups.push_back(std::move(g));
+        }
     }
+    graph_roots.clear();
+}
+
+void llama_kv_cache_context::drop_graph_headroom() {
+    n_kv    = n_kv_used;
+    reshape = false;
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
