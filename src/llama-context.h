@@ -358,7 +358,8 @@ private:
     void graph_reshape_check(llm_graph_result * res);
 
     struct graph_slot;
-    graph_slot * get_gf_slot(const llama_ubatch & ubatch);
+    // reusable: the graph of the returned slot can run this ubatch (checked while picking among the slot's variants)
+    graph_slot * get_gf_slot(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, llm_graph_type gtype, bool & reusable);
     void gf_slots_invalidate(bool free_slots);
 
     llm_graph_params graph_params(
@@ -560,17 +561,29 @@ private:
         ggml_backend_sched_ptr sched;
         llm_graph_result_ptr   res;
         bool                   active = false;
+        uint64_t               t_used = 0; // gf_slots_clock when a ubatch last ran it
     };
-    std::array<graph_slot, 8> gf_slots; // [n_tokens - 1]
+    // A token count keeps up to LLAMA_GRAPH_SLOT_VARIANTS (default 2) graphs, a ubatch runs the one it can reuse and
+    //   else builds again the variant used least recently. A graph that has no headroom for the n_kv (graph reshape
+    //   off, Qwen4's indexer cache) is built for the n_kv bucket of its ubatch: a request after one in another bucket
+    //   (a short chat after a long document) built every slot it used again, and the next long one did too - under -sm
+    //   tensor 60-100 ms each with the CUDA graph captures, 0.5 s per request for a drafter whose verify batches
+    //   come in all 8 sizes. A DFlash draft context also decodes its 8-token noise block and 8-row injections in turn,
+    //   one with token and one with embedding input. Each variant has its own scheduler and compute buffer.
+    static constexpr uint32_t GF_SLOT_VARIANTS_MAX = 4;
+    using graph_slot_set = std::array<graph_slot, GF_SLOT_VARIANTS_MAX>;
+    std::array<graph_slot_set, 8> gf_slots; // [n_tokens - 1]
     // the same for ubatches without an output (the small chunks of a prompt), whose graph has no LM head
-    std::array<graph_slot, 8> gf_slots_noout;
+    std::array<graph_slot_set, 8> gf_slots_noout;
     // and for those that output some of their tokens only: the server decodes the last 4 tokens of a prompt on their
     //   own for the context checkpoint before them, with one output, between the 4-token MTP verify steps of the
     //   previous reply and the next one, which output all 4 - in one slot each request rebuilt it twice (~85 ms)
-    std::array<graph_slot, 8> gf_slots_part;
+    std::array<graph_slot_set, 8> gf_slots_part;
     uint32_t gf_slots_max = 0; // the token counts up to this one take a slot
     uint32_t gf_slots_noout_max = 0;
     uint32_t gf_slots_part_max = 0;
+    uint32_t gf_slots_variants = 1; // variants per token count, <= GF_SLOT_VARIANTS_MAX
+    uint64_t gf_slots_clock = 0;
     bool     gf_slots_host_experts = false; // some expert weights are in host memory
 
     // While only slots run, the main compute buffer and the staging slots are lent to the device expert cache
