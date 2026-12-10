@@ -9,6 +9,12 @@ type ends up in a file this script builds (check_types).
 Stages (each one records its result in <work>/state.json and is skipped on a rerun):
   inspect  read the source header, classify tensors into tiers and decision units, lint for V100 traps
   gen      generate English calibration and eval chats with the source model itself (llama-server)
+  tools    tool-call sessions written by the source model itself (a user turn that needs some of 2-4 generic tools, the
+           model's calls, results the model writes as the tools, its answer; rendered by the chat template with the tool
+           definitions): --tool-calib-tokens of them are appended to the calibration chats (calib-mixed.txt, read by
+           imatrix, router and GPTQ), --tool-eval-tokens form a held-out slice whose KLD against the source is the t_
+           terms of every measurement (t_mean, t_tv, t_p999, ...; t_tv joins the default score). Skipped for templates
+           without tool support. Arms measured before this stage get the t_ terms added
   imatrix  importance matrix over the calibration chats
   kldbase  source-model logits over the eval chats (reference for every KLD); template markers are parsed as special tokens
   indepbase (--indep-text, default wiki.test.raw beside the repo when present) source-model logits over --indep-chunks
@@ -129,6 +135,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 
 import numpy as np
@@ -440,6 +447,71 @@ FOLLOWUPS = [
 ]
 
 
+def _tool(name, desc, props, required):
+    return {"type": "function", "function": {"name": name, "description": desc, "parameters": {
+        "type": "object", "properties": props, "required": required}}}
+
+
+def _p(t, d, **kw):
+    return {"type": t, "description": d, **kw}
+
+
+# generic tools for the tool-call sessions (stage tools); a session offers 2-4 of them
+TOOLS = [
+    _tool("get_weather", "Current weather and a short forecast for a place.",
+          {"location": _p("string", "City and country"), "unit": _p("string", "Temperature unit", enum=["celsius", "fahrenheit"])},
+          ["location"]),
+    _tool("web_search", "Search the web and return the top results with titles, URLs and snippets.",
+          {"query": _p("string", "Search query"), "max_results": _p("integer", "Number of results, 1-10")}, ["query"]),
+    _tool("fetch_url", "Fetch a web page and return its main text.", {"url": _p("string", "Absolute URL")}, ["url"]),
+    _tool("run_python", "Run Python 3 code in a sandbox and return stdout, stderr and the value of the last expression.",
+          {"code": _p("string", "The code to run")}, ["code"]),
+    _tool("read_file", "Read a text file from the user's project.", {"path": _p("string", "Path relative to the project root")},
+          ["path"]),
+    _tool("write_file", "Create or overwrite a text file in the user's project.",
+          {"path": _p("string", "Path relative to the project root"), "content": _p("string", "Full file content")},
+          ["path", "content"]),
+    _tool("list_directory", "List the files and folders in a directory of the user's project.",
+          {"path": _p("string", "Directory path relative to the project root")}, ["path"]),
+    _tool("sql_query", "Run a read-only SQL query against the company's analytics database and return the rows.",
+          {"query": _p("string", "SQL SELECT statement"), "limit": _p("integer", "Maximum rows")}, ["query"]),
+    _tool("send_email", "Send an email from the user's account.",
+          {"to": _p("array", "Recipient addresses", items={"type": "string"}), "subject": _p("string", "Subject line"),
+           "body": _p("string", "Plain-text body")}, ["to", "subject", "body"]),
+    _tool("create_calendar_event", "Create an event in the user's calendar.",
+          {"title": _p("string", "Event title"), "start": _p("string", "ISO 8601 start time"),
+           "end": _p("string", "ISO 8601 end time"), "attendees": _p("array", "Attendee emails", items={"type": "string"})},
+          ["title", "start", "end"]),
+    _tool("get_stock_quote", "Latest price, day change and volume for a stock ticker.",
+          {"symbol": _p("string", "Ticker symbol, e.g. MSFT")}, ["symbol"]),
+    _tool("convert_currency", "Convert an amount between currencies at today's rate.",
+          {"amount": _p("number", "Amount to convert"), "from_currency": _p("string", "ISO 4217 code"),
+           "to_currency": _p("string", "ISO 4217 code")}, ["amount", "from_currency", "to_currency"]),
+    _tool("search_flights", "Search one-way flights between two airports on a date.",
+          {"origin": _p("string", "IATA airport code"), "destination": _p("string", "IATA airport code"),
+           "date": _p("string", "YYYY-MM-DD"), "max_stops": _p("integer", "Maximum number of stops")},
+          ["origin", "destination", "date"]),
+    _tool("get_directions", "Route, distance and travel time between two places.",
+          {"origin": _p("string", "Start address or place"), "destination": _p("string", "End address or place"),
+           "mode": _p("string", "Travel mode", enum=["driving", "walking", "cycling", "transit"])}, ["origin", "destination"]),
+    _tool("calculator", "Evaluate an arithmetic expression exactly.", {"expression": _p("string", "Expression to evaluate")},
+          ["expression"]),
+    _tool("translate_text", "Translate text into another language.",
+          {"text": _p("string", "Text to translate"), "target_language": _p("string", "Target language name")},
+          ["text", "target_language"]),
+    _tool("search_docs", "Search the documentation of a software library.",
+          {"library": _p("string", "Library or framework name"), "query": _p("string", "What to look up")},
+          ["library", "query"]),
+    _tool("create_ticket", "Open a ticket in the team's issue tracker.",
+          {"title": _p("string", "Short summary"), "description": _p("string", "Details"),
+           "priority": _p("string", "Priority", enum=["low", "medium", "high", "urgent"])}, ["title", "description"]),
+    _tool("get_order_status", "Look up the status and shipping details of a customer order.",
+          {"order_id": _p("string", "Order number")}, ["order_id"]),
+    _tool("search_contacts", "Find people in the user's address book.", {"name": _p("string", "Full or partial name")},
+          ["name"]),
+]
+
+
 class Server:
     def __init__(self, src, env, flags, affinity, port, n_par, ctx_per_slot, log_file, sm=None, extra=()):
         f = pick_flags(flags, [("-sm", "--split-mode"), ("-ts", "--tensor-split"), ("--chat-template-kwargs",)])
@@ -485,8 +557,10 @@ class Server:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read())
 
-    def render(self, messages, add_gen=True, kwargs=None):
+    def render(self, messages, add_gen=True, kwargs=None, tools=None):
         body = {"messages": messages, "add_generation_prompt": add_gen}
+        if tools:
+            body["tools"] = tools
         kw = dict(self.kwargs or {})
         kw.update(kwargs or {})
         if kw:
@@ -494,9 +568,34 @@ class Server:
         return self.post("/apply-template", body)["prompt"]
 
     def complete(self, prompt, n_predict, temp, seed):
+        """the raw completion text, special tokens included: the server writes them only with --special, and a thinking
+        template's </think> is one (Qwen4), so its content had none and the reasoning leaked into the user messages and
+        the docs (r3: 118 of 169 calibration user turns); /detokenize renders them"""
         r = self.post("/completion", {"prompt": prompt, "n_predict": n_predict, "temperature": temp, "top_p": 0.95,
-                                      "min_p": 0.05, "seed": seed, "cache_prompt": False})
-        return r["content"], int(r.get("tokens_evaluated", 0)) + int(r.get("tokens_predicted", 0))
+                                      "min_p": 0.05, "seed": seed, "cache_prompt": False, "return_tokens": True})
+        toks = r.get("tokens") or []
+        if toks and r.get("stop_type") == "eos":   # the end-of-generation token closes the list: the docs never had it
+            toks = toks[:-1]
+        text = self.post("/detokenize", {"tokens": toks})["content"] if toks else ("" if "tokens" in r else r["content"])
+        return text, int(r.get("tokens_evaluated", 0)) + int(r.get("tokens_predicted", 0))
+
+    def chat(self, messages, tools, n_predict, temp, seed):
+        """one assistant turn through the server's own chat parser: the message (content, reasoning_content,
+        tool_calls) and the tokens of prompt + reply"""
+        body = {"messages": messages, "tools": tools, "max_tokens": n_predict, "temperature": temp, "top_p": 0.95,
+                "min_p": 0.05, "seed": seed, "cache_prompt": False}
+        if self.kwargs:
+            body["chat_template_kwargs"] = self.kwargs
+        r = self.post("/v1/chat/completions", body)
+        u = r.get("usage") or {}
+        return r["choices"][0]["message"], int(u.get("prompt_tokens", 0)) + int(u.get("completion_tokens", 0))
+
+    def has_tools(self):
+        """the chat template renders tool definitions (a template without tool support drops them)"""
+        try:
+            return "get_weather" in self.render([{"role": "user", "content": "Hello"}], tools=TOOLS[:1])
+        except Exception:
+            return False
 
     def stop(self):
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.p.pid)], capture_output=True)
@@ -505,6 +604,14 @@ class Server:
 
 def strip_think(text):
     return text.split("</think>", 1)[1].strip() if "</think>" in text else text.strip()
+
+
+def reply_of(prompt, out):
+    """the visible reply of a completion: what follows </think>; None when the reply never left an open thought (the
+    rendered prompt ends inside <think>, or the output opened one, and no </think> came before the token limit)"""
+    if "</think>" in out:
+        return out.split("</think>", 1)[1].strip()
+    return None if prompt.rstrip().endswith("<think>") or "<think>" in out else out.strip()
 
 
 def gen_user_message(srv, rng, seed, short=False):
@@ -519,8 +626,9 @@ def gen_user_message(srv, rng, seed, short=False):
                f"Vary length and style. Output only the user's message.")
     ask = [{"role": "system", "content": "You write realistic messages from users of an AI assistant. Output only the message."},
            {"role": "user", "content": req}]
-    q, n0 = srv.complete(srv.render(ask), 600, 1.0, seed)
-    return strip_think(q).strip().strip('"'), n0
+    prompt = srv.render(ask)
+    q, n0 = srv.complete(prompt, 1024, 1.0, seed)
+    return (reply_of(prompt, q) or "").strip().strip('"'), n0
 
 
 def gen_conversation(srv, rng, seed):
@@ -537,9 +645,146 @@ def gen_conversation(srv, rng, seed):
         out, n = srv.complete(prompt, 1536 if turn == 0 else 1024, 0.8, seed + 7919 * (turn + 1))
         total = n   # the file keeps only the last turn's prompt + reply (earlier turns and the user-message request
         doc = prompt + out   # used to be added too: eval.txt held ~60% of --eval-tokens)
-        msgs.append({"role": "assistant", "content": strip_think(out)})
+        rep = reply_of(prompt, out)
+        if rep is None:   # cut inside the thought: no reply to follow up on
+            break
+        msgs.append({"role": "assistant", "content": rep})
         msgs.append({"role": "user", "content": rng.choice(FOLLOWUPS)})
     return doc, total
+
+
+TOOL_SIM = ("You play software tools so an AI assistant can be tested. Given a tool, its description and the arguments "
+            "of one call, reply with exactly what the tool would return: realistic, specific, concise (JSON unless the tool "
+            "returns text; an error object when the call is invalid). Output only the result.")
+
+
+def gen_tool_conversation(srv, rng, seed):
+    """one tool-call session (stage tools): a user turn that needs some of 2-4 tools, the model's turns through the
+    server's chat parser (up to two rounds of calls, each answered by results the model writes as the tool), rendered
+    whole by the chat template with the tool definitions; a session that still calls tools after two rounds ends on
+    the results of its third. -> (doc, tokens, calls)"""
+    tools = rng.sample(TOOLS, rng.randint(2, 4))
+    spec = "; ".join(f"{t['function']['name']} ({t['function']['description']})" for t in tools)
+    ask = [{"role": "system", "content": "You write realistic messages from users of an AI assistant. Output only the message."},
+           {"role": "user", "content": f"The assistant can call these tools: {spec}. Write one realistic user message to it, "
+                                       f"loosely about {rng.choice(TOPICS)}, that needs at least one of the tools to answer "
+                                       f"well. Vary length and style. Output only the user's message."}]
+    prompt = srv.render(ask)
+    q, _ = srv.complete(prompt, 1024, 1.0, seed)
+    q = (reply_of(prompt, q) or "").strip().strip('"')
+    if len(q) < 8:
+        return "", 0, 0
+    msgs = [{"role": "user", "content": q}]
+    if rng.random() < 0.3:
+        msgs.insert(0, {"role": "system", "content": "You are a helpful assistant. Use the tools when they help."})
+    by_name = {t["function"]["name"]: t["function"] for t in tools}
+    total, calls = 0, 0
+    for rnd in range(3):
+        m, total = srv.chat(msgs, tools, 1536 if rnd == 0 else 1024, 0.8, seed + 7919 * (rnd + 1))
+        tc = m.get("tool_calls") or []
+        a = {"role": "assistant", "content": m.get("content") or ""}
+        if m.get("reasoning_content"):
+            a["reasoning_content"] = m["reasoning_content"]
+        if tc:
+            a["tool_calls"] = tc
+        msgs.append(a)
+        if not tc:
+            break
+        for j, c in enumerate(tc):   # every call gets a result: a chat may not end on an assistant turn with calls
+            f = c.get("function") or {}
+            d = by_name.get(f.get("name"), {"description": "unknown tool"})
+            sim = [{"role": "system", "content": TOOL_SIM},
+                   {"role": "user", "content": f"Tool: {f.get('name')}\nDescription: {d['description']}\n"
+                                               f"Arguments: {f.get('arguments')}"}]
+            sp = srv.render(sim)
+            out, _ = srv.complete(sp, 1024, 0.7, seed + 104729 * (rnd + 1) + j)
+            res = reply_of(sp, out)
+            if res is None or j >= 4:   # the result never left the thought, or a long fan-out: a tool timeout
+                res = '{"error": "timeout", "message": "the tool did not answer in time"}'
+            msgs.append({"role": "tool", "tool_call_id": c.get("id", f"call_{rnd}_{j}"), "content": res})
+            calls += 1
+    return srv.render(msgs, add_gen=False, tools=tools), total, calls
+
+
+def gen_docs(srv, n_par, out, target, seed0, fn, label):
+    """write fn(srv, rng, seed) documents to out until ~target tokens; -> (tokens, docs, calls)"""
+    total, docs, calls, failed = 0, 0, 0, 0
+    with open(out, "w", encoding="utf-8", newline="\n") as f, cf.ThreadPoolExecutor(n_par) as ex:
+        seeds = iter(range(seed0, seed0 + 10_000_000, 13))
+        futs = set()
+        while total < target:
+            while len(futs) < n_par * 2:
+                s = next(seeds)
+                futs.add(ex.submit(fn, srv, random.Random(s), s))
+            done, futs = cf.wait(futs, return_when=cf.FIRST_COMPLETED)
+            for d in done:
+                try:
+                    doc, n, *more = d.result()
+                except urllib.error.HTTPError as e:   # one bad request (the server refused a rendering): skip the document
+                    failed += 1
+                    if failed <= 3:
+                        log(f"{label}: a document failed ({e.code}: {e.read()[:200]!r}), skipped")
+                    if failed > max(20, docs):
+                        raise RuntimeError(f"{label}: {failed} documents failed, {docs} written") from e
+                    continue
+                if doc:
+                    f.write(doc + "\n")
+                    total += n
+                    docs += 1
+                    calls += more[0] if more else 0
+                    if docs % 50 == 0:
+                        log(f"{label}: {docs} docs, ~{total} tokens")
+        for d in futs:
+            d.cancel()
+    log(f"{label}: {docs} docs, ~{total} tokens" + (f", {calls} tool calls" if calls else "") + f" -> {out}")
+    return total, docs, calls
+
+
+def calib_file(st):
+    """the calibration text: the chats, plus the tool-call sessions once the tools stage made them"""
+    return (st.d.get("tools") or {}).get("calib_mixed") or st["gen_calib"]["file"]
+
+
+def stage_tools(args, st, env, flags, affinity):
+    """tool-call sessions for calibration (appended to the chats: router-dump spreads its chunks over the whole file,
+    imatrix reads all of it) and a held-out tool-call slice with its KLD base (the t_ terms)"""
+    work = Path(args.work)
+    res = dict(st.d.get("tools_partial") or {})
+    need = [(sp, n, s0) for sp, n, s0 in (("calib", args.tool_calib_tokens, 500000), ("eval", args.tool_eval_tokens, 700000))
+            if n > 0 and sp not in res]
+    with GpuLock("v100quant-tools", not args.no_lock):
+        if need:
+            srv = Server(args.src, env, flags, affinity, args.port, args.parallel, 8192, work / "server-tools.log")
+            try:
+                srv.wait()
+                if not srv.has_tools():
+                    log("tools: the chat template renders no tool definitions, skipped")
+                    st.set("tools", {"skipped": "the chat template has no tool support"})
+                    return
+                log("server ready, generating tool-call sessions")
+                for sp, target, seed0 in need:
+                    out = work / f"{sp}-tool.txt"
+                    total, docs, calls = gen_docs(srv, args.parallel, out, target, seed0, gen_tool_conversation, f"{sp}-tool")
+                    res[sp] = {"file": str(out), "tokens": total, "docs": docs, "calls": calls}
+                    st.set("tools_partial", res)
+            finally:
+                srv.stop()
+        if "eval" in res and "base" not in res:
+            base = Path(args.scratch or args.work) / "kld-base-tool.bin"
+            run(ppl_args(args.src, args.kld_ctx, ["-f", res["eval"]["file"], "--parse-special", "--kl-divergence-base", base]),
+                common_env(env), None, work / "toolbase.log")
+            res["base"] = str(base)
+    if "calib" in res:
+        mixed = work / "calib-mixed.txt"
+        with open(mixed, "w", encoding="utf-8", newline="\n") as f:
+            for part in (st["gen_calib"]["file"], res["calib"]["file"]):
+                f.write(Path(part).read_text(encoding="utf-8"))
+        res["calib_mixed"] = str(mixed)
+    st.set("tools", res)
+    if st.done("imatrix") and "calib" in res:
+        log("tools: the imatrix predates the tool-call sessions and stays as it is (--stage imatrix --redo to include them)")
+    if tool_on(args, st) and st.done("arms"):
+        backfill_slice(args, st, env, "tool")
 
 
 def stage_gen(args, st, env, flags, affinity):
@@ -553,7 +798,7 @@ def stage_gen(args, st, env, flags, affinity):
                 out = work / f"{split}.txt"
                 rng = random.Random(seed0)
                 total, docs = 0, 0
-                with open(out, "w", encoding="utf-8") as f, cf.ThreadPoolExecutor(args.parallel) as ex:
+                with open(out, "w", encoding="utf-8", newline="\n") as f, cf.ThreadPoolExecutor(args.parallel) as ex:
                     seeds = iter(range(seed0, seed0 + 10_000_000, 13))
                     futs = set()
                     while total < target:
@@ -593,7 +838,7 @@ def stage_imatrix(args, st, env, flags, affinity):
     work = Path(args.work)
     out = work / "imatrix.gguf"
     with GpuLock("v100quant-imatrix", not args.no_lock):
-        run([IMATRIX, "-m", args.src, "-f", st["gen_calib"]["file"], "-o", out, "-c", "2048", "-b", "2048", "-ub", "2048",
+        run([IMATRIX, "-m", args.src, "-f", calib_file(st), "-o", out, "-c", "2048", "-b", "2048", "-ub", "2048",
              "-ngl", "999", "-sm", "layer", "-fa", "on", "--parse-special", "-lm", "none", "--fit", "off"],
             common_env(env), None, work / "imatrix.log")
     st.set("imatrix", {"file": str(out)})
@@ -630,17 +875,20 @@ def stage_indepbase(args, st, env, flags, affinity):
     log(f"indepbase: {n} chunks of {Path(args.indep_text).name} ({n * (args.kld_ctx // 2 - 1)} scored tokens), "
         f"{base.stat().st_size / 1e9:.1f} GB")
     if st.done("arms"):
-        backfill_indep(args, st, env)
+        backfill_slice(args, st, env, "indep")
 
 
-def backfill_indep(args, st, env):
-    """add the i_ terms and their per-token arrays to the arms measured before the indep base existed"""
+def backfill_slice(args, st, env, part):
+    """add the i_ (part "indep") or t_ (part "tool") terms and their per-token arrays to the arms measured before that
+    base existed"""
     ar = st["arms"]
-    todo = [t for t, r in ar["arms"].items() if lacks_indep(args, st, r["kld"])]
+    lacks = {"indep": lambda k: indep_on(args, st) and k.get("i_id") != indep_id(st["indepbase"]),
+             "tool": lambda k: tool_on(args, st) and k.get("t_id") != tool_id(st["tools"])}[part]
+    todo = [t for t, r in ar["arms"].items() if lacks(r["kld"])]
     if not todo:
         return
-    with GpuLock("v100quant-indepbase", not args.no_lock):
-        ks = measure_many(args, st, env, [(ar["arms"][t]["file"], f"{t}-backfill") for t in todo], what=("indep",))
+    with GpuLock(f"v100quant-{part}base", not args.no_lock):
+        ks = measure_many(args, st, env, [(ar["arms"][t]["file"], f"{t}-backfill-{part}") for t in todo], what=(part,))
     for t, k in zip(todo, ks):
         kk = ar["arms"][t]["kld"]
         tok = k.pop("tok", None)
@@ -651,9 +899,9 @@ def backfill_indep(args, st, env):
                 z.update({n: z1[n] for n in z1.files})
             np.savez(kk["tok"], **z)
             Path(tok).unlink(missing_ok=True)
-        elif tok:   # measured before per-token dumps: the i_ arrays alone (paired then compares the i_ terms only)
+        elif tok:   # measured before per-token dumps: the slice's arrays alone (paired then compares its terms only)
             kk["tok"] = tok
-        log(f"indepbase: arm {t} {kld_str(kk)}")
+        log(f"{part}base: arm {t} {kld_str(kk)}")
     st.set("arms", ar)
 
 
@@ -789,7 +1037,7 @@ KLD_KEYS = {"mean": r"Mean\s+KLD:\s+([-\d.e]+)", "p99": r"99\.0%\s+KLD:\s+([-\d.
             "max": r"Maximum KLD:\s+([-\d.e]+)", "same_top": r"Same top p:\s+([\d.]+)", "tv": r"Mean\s+TV:\s+([-\d.e]+)"}
 KLD_OPTIONAL = {"tv"}   # printed by llama perplexity since 12-06
 KLD_SHOW = (("mean", "mean", 5), ("tv", "TV", 5), ("p999", "p99.9", 4), ("chat", "chat", 5), ("i_mean", "indep mean", 5),
-            ("i_tv", "indep TV", 5))
+            ("i_tv", "indep TV", 5), ("t_mean", "tool mean", 5), ("t_tv", "tool TV", 5))
 
 
 def kld_str(k):
@@ -917,18 +1165,30 @@ def indep_id(ib):
     return f"{Path(ib['text']).name}:{ib['chunks']}"
 
 
-def lacks_indep(args, st, k):
-    """a stored measurement without i_ terms from the current indep base (taken before it existed, or against another
-    text / chunk count): measure it again, or scores mix term sets"""
-    return indep_on(args, st) and (k or {}).get("i_id") != indep_id(st["indepbase"])
+def tool_on(args, st):
+    """the tools stage built the tool-call slice and --tool-eval-tokens is not 0: every measurement adds the t_ terms"""
+    return getattr(args, "tool_eval_tokens", 0) > 0 and bool((st.d.get("tools") or {}).get("base"))
 
 
-def measure_many(args, st, env, items, on_done=None, what=("ppl", "chat", "indep")):
+def tool_id(tb):
+    """which tool-call slice a measurement's t_ terms came from"""
+    return f"{Path(tb['eval']['file']).name}:{tb['eval']['tokens']}"
+
+
+def lacks_slices(args, st, k):
+    """a stored measurement without the i_ / t_ terms of the current indep base / tool-call slice (taken before it
+    existed, or against another text): measure it again, or scores mix term sets"""
+    k = k or {}
+    return (indep_on(args, st) and k.get("i_id") != indep_id(st["indepbase"])) or \
+        (tool_on(args, st) and k.get("t_id") != tool_id(st["tools"]))
+
+
+def measure_many(args, st, env, items, on_done=None, what=("ppl", "chat", "indep", "tool")):
     """KLD (+ chat term, + the --indep-text terms) of several models at once: items [(model, tag)] -> results in item
     order; on_done(i, result) is called (under a lock) as each one completes, to save partial state. Each item is one
     perplexity job on the eval chats, one on the --indep-text slice (its terms prefixed i_) and its chat prompts in
     slices for one-slot servers (one slice, or one per GPU group when there are fewer items than groups); gpu_map runs
-    the jobs on groups that hold the largest item. what: the parts to measure (backfill_indep measures only "indep")."""
+    the jobs on groups that hold the largest item. what: the parts to measure (backfill_slice measures one slice)."""
     work = Path(args.work)
     cb = st.d.get("chatbase") or {}
     prompts, ref = [], []
@@ -936,12 +1196,13 @@ def measure_many(args, st, env, items, on_done=None, what=("ppl", "chat", "indep
         d = json.loads(Path(cb["file"]).read_text(encoding="utf-8"))
         prompts, ref = d["prompts"], [{int(k): v for k, v in x.items()} for x in d["probs"]]
     ib = st["indepbase"] if "indep" in what and indep_on(args, st) else None
+    tb = st["tools"] if "tool" in what and tool_on(args, st) else None
     nbytes = max(model_bytes(m) for m, _ in items)
     n_groups = len(gpu_groups(args, env, nbytes))
     n_slices = min((n_groups if len(items) < n_groups else 1) if prompts else 0, len(prompts))
     step = -(-len(prompts) // max(n_slices, 1))
     parts = [{} for _ in items]
-    left = [int("ppl" in what) + int(ib is not None) + n_slices for _ in items]
+    left = [int("ppl" in what) + int(ib is not None) + int(tb is not None) + n_slices for _ in items]
     out = [None] * len(items)
     lock = threading.Lock()
     tokdir = work / "tok"
@@ -954,13 +1215,15 @@ def measure_many(args, st, env, items, on_done=None, what=("ppl", "chat", "indep
             if left[i]:
                 return
             res, arrays = {}, {}
-            for part, pre in (("ppl", ""), ("indep", "i_")):
+            for part, pre in (("ppl", ""), ("indep", "i_"), ("tool", "t_")):
                 if part in parts[i]:
                     r, a = parts[i][part]
                     res.update({pre + k: v for k, v in r.items()})
                     arrays = None if a is None or arrays is None else {**arrays, **{pre + k: v for k, v in a.items()}}
             if "indep" in parts[i]:
                 res["i_id"] = indep_id(ib)
+            if "tool" in parts[i]:
+                res["t_id"] = tool_id(tb)
             if n_slices:
                 kls, flips = chat_kl_each(ref, [p for j in range(n_slices) for p in parts[i][j]])
                 m, nf = float(np.nanmean(kls)), int(flips.sum())
@@ -1009,6 +1272,8 @@ def measure_many(args, st, env, items, on_done=None, what=("ppl", "chat", "indep
             jobs.append(text_job(i, "ppl", st["kldbase"]["file"], ""))
         if ib is not None:
             jobs.append(text_job(i, "indep", ib["file"], ".indep"))
+        if tb is not None:
+            jobs.append(text_job(i, "tool", tb["base"], ".tool"))
         jobs += [chat_job(i, j) for j in range(n_slices)]
     if len(items) > 1 or n_groups > 1:
         log(f"measuring {len(items)} models: {len(jobs)} jobs on {n_groups} GPU groups")
@@ -1044,7 +1309,7 @@ def load_tok(k):
 TOKEN_STATS = {"mean": ("kld", lambda x: x.mean(-1)), "tv": ("tv", lambda x: x.mean(-1)),
                "p99": ("kld", lambda x: np.quantile(x, 0.99, axis=-1)), "p999": ("kld", lambda x: np.quantile(x, 0.999, axis=-1)),
                "max": ("kld", lambda x: x.max(-1))}
-TOKEN_STATS.update({"i_" + k: ("i_" + c, f) for k, (c, f) in list(TOKEN_STATS.items())})   # --indep-text terms
+TOKEN_STATS.update({p + k: (p + c, f) for p in ("i_", "t_") for k, (c, f) in list(TOKEN_STATS.items())})   # slice terms
 
 
 def paired(a, b, hi, lo, keys, n_boot=2000, block=64, seed=0):
@@ -1065,15 +1330,17 @@ def paired(a, b, hi, lo, keys, n_boot=2000, block=64, seed=0):
     def both(col):   # the column in both measurements, same length, not empty
         return all(col in t for t in (ta, tb)) and ta[col].shape == tb[col].shape and ta[col].size > 0
     has_txt, has_chat, has_ind = both("kld"), both("chat_kl"), both("i_kld")   # an arm backfilled with i_ only: no kld
-    if not (has_txt or has_ind):
+    has_tool = both("t_kld")
+    if not (has_txt or has_ind or has_tool):
         return None
     tix = block_ix(ta["kld"].size) if has_txt else None
     pix = rng.integers(0, ta["chat_kl"].size, size=(n_boot, ta["chat_kl"].size)) if has_chat else None
     iix = block_ix(ta["i_kld"].size) if has_ind else None   # drawn after the others: older comparisons do not move
+    tlx = block_ix(ta["t_kld"].size) if has_tool else None   # likewise
     out, boots = {}, {}
     for key in keys:
         if key not in hi or key not in lo or (key == "chat" and not has_chat) or (key != "chat" and key not in TOKEN_STATS) \
-                or (key.startswith("i_") and not has_ind) or (key != "chat" and not key.startswith("i_") and not has_txt):
+                or (key != "chat" and not {"i_": has_ind, "t_": has_tool}.get(key[:2], has_txt)):
             continue
         g = max(lo[key] - hi[key], 1e-12)
         if key == "chat":
@@ -1082,7 +1349,7 @@ def paired(a, b, hi, lo, keys, n_boot=2000, block=64, seed=0):
         else:
             col, f = TOKEN_STATS[key]
             stat = lambda t, ix, col=col, f=f: f(t[col] if ix is None else t[col][ix])
-            ix = iix if key.startswith("i_") else tix
+            ix = {"i_": iix, "t_": tlx}.get(key[:2], tix)
         d = float(stat(ta, None) - stat(tb, None)) / g
         db = (stat(ta, ix) - stat(tb, ix)) / g
         boots[key] = db
@@ -2054,7 +2321,7 @@ def stage_arms(args, st, env, flags, affinity):
     res = st.d.get("arms_partial", {})
     build_arms(args, st)
     with GpuLock("v100quant-arms", not args.no_lock):
-        new = [t for t in tags if t not in res or lacks_indep(args, st, res[t]["kld"])]
+        new = [t for t in tags if t not in res or lacks_slices(args, st, res[t]["kld"])]
 
         def done(i, k):
             out = work / f"arm-{new[i]}.gguf"
@@ -2107,7 +2374,7 @@ def bands(st, band):
 def stage_probe(args, st, env, flags, affinity):
     low = st["arms"]["low"]
     res = st.d.get("probe_partial", {})
-    todo = [b for b in bands(st, args.band) if b["name"] not in res or lacks_indep(args, st, res[b["name"]]["kld"])]
+    todo = [b for b in bands(st, args.band) if b["name"] not in res or lacks_slices(args, st, res[b["name"]]["kld"])]
     if todo:
         hi_s, lo_s = stores(args, st, ["hi", low])
         with GpuLock("v100quant-probe", not args.no_lock):
@@ -2118,14 +2385,14 @@ def stage_probe(args, st, env, flags, affinity):
     st.set("probe", res)
 
 
-SCORE_KEYS = ("tv",)                    # --score (tv + i_tv with --indep-text)
-GUARD_KEYS = ("p999", "chat", "i_p999")  # reported; a GPTQ step may not raise them by more than --guard-gap of their gap
+SCORE_KEYS = ("tv",)                    # --score (tv + i_tv with --indep-text, + t_tv with the tool-call slice)
+GUARD_KEYS = ("p999", "chat", "i_p999", "t_p999")  # reported; a GPTQ step may not raise them by more than --guard-gap of their gap
 
 
 def shown_keys():
     """the terms a paired comparison reports: mean, TV, p99 (and their --indep-text twins), the score terms and the
     guards; terms a measurement lacks are skipped"""
-    return tuple(dict.fromkeys(("mean", "tv", "p99", "i_mean", "i_tv") + tuple(SCORE_KEYS) + GUARD_KEYS))
+    return tuple(dict.fromkeys(("mean", "tv", "p99", "i_mean", "i_tv", "t_mean", "t_tv") + tuple(SCORE_KEYS) + GUARD_KEYS))
 
 
 def score_keys(*ks):
@@ -2361,7 +2628,7 @@ def stage_grow(args, st, env, flags, affinity):
 
     def evaluate_many(raised, cs):
         keys = [mix_key(raised) + "|" + c["name"] for c in cs]
-        todo = [(k, c) for k, c in zip(keys, cs) if k not in cache or lacks_indep(args, st, cache[k])]
+        todo = [(k, c) for k, c in zip(keys, cs) if k not in cache or lacks_slices(args, st, cache[k])]
         if todo:
             if not locked:
                 locked.append(stack.enter_context(GpuLock("v100quant-grow", not args.no_lock)))
@@ -2439,7 +2706,7 @@ def stage_control(args, st, env, flags, affinity):
         chosen, *_ = additive_choice(args, st)
         sets["additive"] = set(units) - chosen
     res = st.d.get("control_partial", {})
-    todo = [k for k in sets if k not in res or lacks_indep(args, st, res[k]["kld"])]
+    todo = [k for k in sets if k not in res or lacks_slices(args, st, res[k]["kld"])]
     if todo:
         lo_s, hi_s = stores(args, st, [low, "hi"])
         with GpuLock("v100quant-control", not args.no_lock):
@@ -2457,10 +2724,26 @@ def stage_control(args, st, env, flags, affinity):
 # router calibration: the routers stay F32, so they can be re-fitted to the teacher for free
 
 
+def lf_text(path):
+    """the text with LF line ends: calibration files written before 12-10 have CRLF (Python text mode on Windows), which
+    llama perplexity / imatrix read back as LF but llama-router-dump (binary read) fed to the model as \\r\\n tokens,
+    so the router and GPTQ calibration saw a \\r before every newline; such a file gets an LF copy beside it"""
+    path = Path(path)
+    with open(path, "rb") as f:
+        if b"\r\n" not in f.read(1 << 20):
+            return path
+    lf = path.with_name(path.stem + ".lf" + path.suffix)
+    if not lf.exists() or lf.stat().st_mtime < path.stat().st_mtime:
+        lf.write_bytes(path.read_bytes().replace(b"\r\n", b"\n"))
+        log(f"{path.name} has CRLF line ends: router-dump reads the LF copy {lf.name}")
+    return lf
+
+
 def router_dump(args, env, model, calib, outdir, tag, chunks=None, logits=False):
     outdir = Path(outdir)
     if (outdir / "meta.txt").exists():
         return
+    calib = lf_text(calib)
     outdir.mkdir(parents=True, exist_ok=True)
     for p in outdir.glob("*.f32"):
         p.unlink()
@@ -2485,7 +2768,7 @@ def stage_router(args, st, env, flags, affinity):
     rdir = work / "router"
     teacher = args.router_teacher or st["arms"]["arms"]["hi"]["file"]
     cur = st["build"]["file"]
-    calib = st["gen_calib"]["file"]
+    calib = calib_file(st)
     with GpuLock("v100quant-router-t", not args.no_lock):
         router_dump(args, env, teacher, calib, rdir / "teacher", "teacher")
     rounds = []
@@ -2580,11 +2863,11 @@ def stage_gptq(args, st, env, flags, affinity):
     tdump = gdir / "dump-teacher"
     if not out.exists():
         with GpuLock("v100quant-gptq", not args.no_lock):
-            router_dump(args, env, cur, st["gen_calib"]["file"], dump, "gptq", chunks=args.gptq_chunks, logits=True)
+            router_dump(args, env, cur, calib_file(st), dump, "gptq", chunks=args.gptq_chunks, logits=True)
             qep = []
             if args.gptq_qep > 0:   # the reference's inputs of the same tokens: asymmetric fit (QEP / GPTAQ)
                 teacher = args.router_teacher or st["arms"]["arms"]["hi"]["file"]
-                router_dump(args, env, teacher, st["gen_calib"]["file"], tdump, "gptq-teacher", chunks=args.gptq_chunks)
+                router_dump(args, env, teacher, calib_file(st), tdump, "gptq-teacher", chunks=args.gptq_chunks)
                 qep = ["--teacher-dump", tdump, "--qep-alpha", str(args.gptq_qep)]
             dev = gptq_device(args, env)
             run([args.gptq_python, HERE / "gptq.py", "run", src, fmap_path, dump, imat, "--arm", f"{cur}={out}",
@@ -2595,7 +2878,7 @@ def stage_gptq(args, st, env, flags, affinity):
         shutil.rmtree(tdump, ignore_errors=True)
     check_types(out)
     with GpuLock("v100quant-gptq-k", not args.no_lock):
-        if lacks_indep(args, st, before["kld"]):   # measured before --indep-text: again, so both sides carry the i_ terms
+        if lacks_slices(args, st, before["kld"]):   # measured before --indep-text: again, so both sides carry the i_ terms
             before["kld"] = kld(args, st, env, cur, f"{Path(cur).stem}-indep")
             st.set("router" if st.d.get("router") else "build", before)
         k = kld(args, st, env, out, "gptq")
@@ -2717,10 +3000,14 @@ def report(args, st):
         return f"{k[s]:.{d}f}" if s in k else "-"
     ib = st.d.get("indepbase")
     has_ind = "i_tv" in b["kld"]
+    has_tool = "t_tv" in b["kld"]
+    tb = st.d.get("tools") or {}
 
-    def ind_cols(k):   # "" when the run has no --indep-text terms
-        return f" {num(k, 'i_mean', 5)} | {num(k, 'i_tv', 5)} |" if has_ind else ""
-    ind_h, ind_s = (" indep KLD | indep TV |", "---|---|") if has_ind else ("", "")
+    def ind_cols(k):   # "" when the run has no --indep-text / tool-call slice terms
+        return (f" {num(k, 'i_mean', 5)} | {num(k, 'i_tv', 5)} |" if has_ind else "") + \
+            (f" {num(k, 't_mean', 5)} | {num(k, 't_tv', 5)} |" if has_tool else "")
+    ind_h = (" indep KLD | indep TV |" if has_ind else "") + (" tool KLD | tool TV |" if has_tool else "")
+    ind_s = ("---|---|" if has_ind else "") + ("---|---|" if has_tool else "")
     mid = al.get("mid")
     L = [f"# v100quant report: {Path(args.src).name}", "",
          f"Low type: **{low}** (IQ4_NL only if its tg is within {args.iq4nl_tol}% of Q4_1 and its KLD lower). " +
@@ -2728,6 +3015,9 @@ def report(args, st):
     if has_chat:
         L += [f"Chat = mean first-token KL of the reply over {n_chat} self-generated user turns (vs the source), flips = "
               f"turns whose top first token changed.", ""]
+    if has_tool and tb.get("eval"):
+        L += [f"Tool = KLD mean and TV against the source on {tb['eval']['docs']} self-generated tool-call sessions "
+              f"(~{tb['eval']['tokens']} tokens, {tb['eval']['calls']} tool calls; the tools stage).", ""]
     if has_ind and ib:
         L += [f"Indep = KLD mean and TV against the source on {ib['chunks']} chunks of {Path(ib['text']).name} "
               f"(--indep-text: human-written, another domain than the self-generated eval chats).", ""]
@@ -2827,7 +3117,7 @@ def report(args, st):
     log(f"report -> {work / 'report.md'}")
 
 
-STAGES = ["ablate", "inspect", "gen", "imatrix", "kldbase", "indepbase", "chatbase", "prep", "arms", "probe", "alloc", "grow",
+STAGES = ["ablate", "inspect", "gen", "tools", "imatrix", "kldbase", "indepbase", "chatbase", "prep", "arms", "probe", "alloc", "grow",
           "control", "build", "router", "gptq", "refusals", "q8diag"]
 
 
@@ -2947,6 +3237,11 @@ def main():
     r.add_argument("--guard-gap", type=float, default=0.5,
                    help="GPTQ is rejected when it raises p99.9, chat or i_p999 by more than this share of their hi..low gap, "
                         "even if the score improves (Qwen4 noise: whole-mix 95%% intervals reach about 0.3); 0 = off")
+    r.add_argument("--tool-calib-tokens", type=int, default=80_000,
+                   help="tokens of self-generated tool-call sessions appended to the calibration chats (stage tools; 0 = none)")
+    r.add_argument("--tool-eval-tokens", type=int, default=32_000,
+                   help="tokens of the held-out tool-call slice: every KLD also runs on it (terms t_mean, t_tv, ...), t_tv "
+                        "joins the default score and t_p999 the guards (stage tools; 0 = off)")
     r.add_argument("--chat-prompts", type=int, default=512,
                    help="self-generated user turns (half of them one-sentence instructions) whose first reply token is scored "
                         "in every KLD (0 = text KLD only)")
@@ -3098,6 +3393,8 @@ def main():
         drop = drop | {"q8diag"}
         if not a.indep_text:
             drop = drop | {"indepbase"}
+        if a.tool_calib_tokens <= 0 and a.tool_eval_tokens <= 0:
+            drop = drop | {"tools"}
         stages = [x for x in stages if x not in drop]
     if a.stage == "indepbase" and not a.indep_text:
         sys.exit("--stage indepbase needs --indep-text (none found)")
@@ -3108,12 +3405,15 @@ def main():
         sys.exit(f"--indep-text / --indep-chunks differ from the indep base in state ({ib['text']}, "
                  f"{ib.get('chunks_req', ib['chunks'])} chunks): rerun with --stage indepbase --redo")
     global SCORE_KEYS
+    tl = st.d.get("tools") or {}
+    tool_slice = a.tool_eval_tokens > 0 and (bool(tl.get("base")) or ("tools" in stages and not tl.get("skipped")))
     if a.score is None:
-        a.score = ("tv", "i_tv") if a.indep_text else ("tv",)
-    bad = [s for s in a.score if (s[2:] if s.startswith("i_") else s) not in KLD_KEYS and s != "chat"
-           or s.endswith("same_top") or (s.startswith("i_") and not a.indep_text)]
+        a.score = (("tv", "i_tv") if a.indep_text else ("tv",)) + (("t_tv",) if tool_slice else ())
+    bad = [s for s in a.score if (s[2:] if s[:2] in ("i_", "t_") else s) not in KLD_KEYS and s != "chat"
+           or s.endswith("same_top") or (s.startswith("i_") and not a.indep_text) or (s.startswith("t_") and not tool_slice)]
     if bad or not a.score:
-        sys.exit(f"--score: unknown terms {bad}; use mean, tv, p99, p999, max, chat (i_mean, i_tv, ... with --indep-text)")
+        sys.exit(f"--score: unknown terms {bad}; use mean, tv, p99, p999, max, chat (i_mean, i_tv, ... with --indep-text, "
+                 f"t_mean, t_tv, ... with the tool-call slice)")
     SCORE_KEYS = a.score
     # exact scales: on for a new work dir; a mix is spliced from its arms' stores, so it follows what they were built with
     built = (st.d.get("quantize") or {}).get("exact_scales")
