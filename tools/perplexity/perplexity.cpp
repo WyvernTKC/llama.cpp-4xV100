@@ -20,6 +20,8 @@
 #include <thread>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
 #endif
@@ -1687,7 +1689,8 @@ static void multiple_choice_score(llama_context * ctx, const common_params & par
     LOG_INF("\n");
 }
 
-static void kl_divergence(llama_context * ctx, const common_params & params) {
+// dump_file: where to write the per-token values (empty: none)
+static void kl_divergence(llama_context * ctx, const common_params & params, const std::string & dump_file) {
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
@@ -1909,9 +1912,10 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
 
     LOG("\n");
 
-    // LLAMA_KLD_DUMP=<file>: the per-token values in eval order, for paired comparisons of two runs over the same base:
+    // the per-token values in eval order, for paired comparisons of two runs over the same base:
     // "_kldtok_", int32 n, float32 kld[n], float32 tv[n], uint8 same_top[n]
-    if (const char * dump = getenv("LLAMA_KLD_DUMP")) {
+    if (!dump_file.empty()) {
+        const char * dump = dump_file.c_str();
         const int32_t n = (int32_t) kld.count;
         std::ofstream out(dump, std::ios::binary);
         out.write("_kldtok_", 8);
@@ -2024,6 +2028,163 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
     LOG("Same top p: %6.3lf ± %5.3lf %%\n", 100.0*same_top_p, 100.0*sqrt(same_top_p*(1.0 - same_top_p)/(kld.count - 1)));
 }
 
+// first-token log-probabilities of rendered prompts (a JSON array of strings in in_file): for each prompt the n_probs
+// most likely tokens after its last token, as [[id, logprob], ...] from the raw logits (llama-server's n_probs).
+// One prompt at a time on a cleared memory, so a prompt's values do not depend on the other prompts. A prompt is
+// decoded in the pieces a one-slot llama-server completion with context checkpoints uses: the last 4 tokens and the
+// n_ubatch tokens before them in their own batches, so the values match the server's.
+static bool first_token_probs(llama_context * ctx, const std::string & in_file, const std::string & out_file, int n_probs) {
+    const llama_model * model = llama_get_model(ctx);
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+    const int n_ctx   = llama_n_ctx(ctx);
+    const int n_batch = llama_n_batch(ctx);
+    const int n_ubatch = llama_n_ubatch(ctx);
+
+    std::vector<std::string> prompts;
+    try {
+        std::ifstream in(in_file);
+        if (!in) {
+            LOG_ERR("%s: failed to open %s\n", __func__, in_file.c_str());
+            return false;
+        }
+        prompts = nlohmann::json::parse(in).get<std::vector<std::string>>();
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s is not a JSON array of strings: %s\n", __func__, in_file.c_str(), e.what());
+        return false;
+    }
+
+    std::ofstream out(out_file, std::ios::binary);
+    if (!out) {
+        LOG_ERR("%s: failed to open %s for writing\n", __func__, out_file.c_str());
+        return false;
+    }
+
+    LOG_INF("%s: %zu prompts, top %d tokens each\n", __func__, prompts.size(), n_probs);
+
+    const auto t_start = std::chrono::high_resolution_clock::now();
+    common_batch batch(ctx);
+    std::vector<int> ids(n_vocab);
+    size_t n_tokens = 0;
+    char buf[64];
+
+    out << "[";
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        const auto tokens = common_tokenize(ctx, prompts[i], true, true);
+        const int n = (int) tokens.size();
+        if (n == 0 || n > n_ctx) {
+            LOG_ERR("%s: prompt %zu has %d tokens (context %d)\n", __func__, i, n, n_ctx);
+            return false;
+        }
+        n_tokens += n;
+
+        llama_memory_clear(llama_get_memory(ctx), true);
+        std::vector<int> ends;
+        for (int back : { std::min(n_batch, 4 + n_ubatch), std::min(n_batch, 4) }) {
+            if (n > back) {
+                ends.push_back(n - back);
+            }
+        }
+        ends.push_back(n);
+        for (int k0 = 0, e = 0; k0 < n; ) {
+            const int k1 = std::min(ends[e], k0 + n_batch);
+            batch.clear();
+            for (int k = k0; k < k1; ++k) {
+                batch.add(tokens[k], k, 0, k == n - 1);
+            }
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                LOG_ERR("%s: failed to decode prompt %zu\n", __func__, i);
+                return false;
+            }
+            k0 = k1;
+            e += k1 == ends[e];
+        }
+
+        const float * logits = llama_get_logits_ith(ctx, -1);
+        double max_l = logits[0];
+        for (int j = 1; j < n_vocab; ++j) {
+            max_l = std::max(max_l, (double) logits[j]);
+        }
+        double sum = 0.0;
+        for (int j = 0; j < n_vocab; ++j) {
+            sum += std::exp(logits[j] - max_l);
+        }
+        const double lse = max_l + std::log(sum);
+
+        const int n_top = std::min(n_probs, n_vocab);
+        for (int j = 0; j < n_vocab; ++j) {
+            ids[j] = j;
+        }
+        std::partial_sort(ids.begin(), ids.begin() + n_top, ids.end(), [logits](int a, int b) {
+            return logits[a] > logits[b] || (logits[a] == logits[b] && a < b);
+        });
+
+        out << (i ? ",\n[" : "\n[");
+        for (int j = 0; j < n_top; ++j) {
+            snprintf(buf, sizeof(buf), "%s[%d,%.9g]", j ? "," : "", ids[j], logits[ids[j]] - lse);
+            out << buf;
+        }
+        out << "]";
+    }
+    out << "\n]\n";
+    out.close();
+    if (out.fail()) {
+        LOG_ERR("%s: failed writing %s\n", __func__, out_file.c_str());
+        return false;
+    }
+
+    const double t = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t_start).count();
+    LOG_INF("%s: %zu prompts, %zu tokens in %.2f s (%.1f tokens/s) -> %s\n", __func__, prompts.size(), n_tokens, t,
+            n_tokens / std::max(t, 1e-9), out_file.c_str());
+    return true;
+}
+
+// LLAMA_PPL_JOBS=<file>: several measurements after one model load, one job per line, fields split by tabs:
+//   kld  <base logits file> <per-token dump file, or ->   (as --kl-divergence with --kl-divergence-base)
+//   chat <prompts JSON> <output JSON> [n_probs]           (first_token_probs, 64 tokens by default)
+// the log of job i sits between the lines "ppl_job i begin" and "ppl_job i end"
+static bool run_jobs(llama_context * ctx, const common_params & params, const char * jobs_file) {
+    std::ifstream in(jobs_file);
+    if (!in) {
+        LOG_ERR("%s: failed to open %s\n", __func__, jobs_file);
+        return false;
+    }
+    std::vector<std::vector<std::string>> jobs;
+    for (std::string line; std::getline(in, line);) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty()) {
+            continue;
+        }
+        std::vector<std::string> f;
+        std::stringstream ss(line);
+        for (std::string x; std::getline(ss, x, '\t');) {
+            f.push_back(x);
+        }
+        const bool ok = (f[0] == "kld" && f.size() == 3) || (f[0] == "chat" && (f.size() == 3 || f.size() == 4));
+        if (!ok) {
+            LOG_ERR("%s: bad job line in %s: '%s'\n", __func__, jobs_file, line.c_str());
+            return false;
+        }
+        jobs.push_back(std::move(f));
+    }
+
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        const auto & f = jobs[i];
+        LOG("\nppl_job %zu begin: %s %s\n", i, f[0].c_str(), f[1].c_str());
+        if (f[0] == "kld") {
+            common_params p = params;
+            p.logits_file = f[1];
+            kl_divergence(ctx, p, f[2] == "-" ? std::string() : f[2]);
+        } else if (!first_token_probs(ctx, f[1], f[2], f.size() > 3 ? std::stoi(f[3]) : 64)) {
+            return false;
+        }
+        LOG("\nppl_job %zu end\n", i);
+    }
+    return true;
+}
+
 // satisfies -Wmissing-declarations
 int llama_perplexity(int argc, char ** argv);
 
@@ -2095,14 +2256,18 @@ int llama_perplexity(int argc, char ** argv) {
     }
 
     struct results_perplexity results;
-    if (params.hellaswag) {
+    int ret = 0;
+    if (const char * jobs = getenv("LLAMA_PPL_JOBS")) {
+        ret = run_jobs(ctx, params, jobs) ? 0 : 1;
+    } else if (params.hellaswag) {
         hellaswag_score(ctx, params);
     } else if (params.winogrande) {
         winogrande_score(ctx, params);
     } else if (params.multiple_choice) {
         multiple_choice_score(ctx, params);
     } else if (params.kl_divergence) {
-        kl_divergence(ctx, params);
+        const char * dump = getenv("LLAMA_KLD_DUMP");
+        kl_divergence(ctx, params, dump ? dump : "");
     } else {
         results = perplexity(ctx, params, n_ctx);
     }
@@ -2113,5 +2278,5 @@ int llama_perplexity(int argc, char ** argv) {
 
     llama_backend_free();
 
-    return 0;
+    return ret;
 }
