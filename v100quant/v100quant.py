@@ -25,8 +25,9 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
            wiki). Arms measured before this stage get the i_ terms added
   chatbase first-token distributions of the source on --chat-prompts self-generated user turns (half short instructions,
            no-think, rendered with the launcher's template kwargs): every KLD then also reports the mean first-token KL of
-           the reply ("chat") and the top-token flips (measured from a one-slot server: batching with other slots moves
-           the numbers by ~10% of the Q8_0..Q4_1 gap). Chat is a guard, not a score term (see Score below)
+           the reply ("chat") and the top-token flips (one prompt at a time, in the pieces a one-slot llama-server
+           decodes it in; since 12-11 from llama perplexity, KL 1e-6 from the server's values; batching with other
+           slots moves the numbers by ~10% of the Q8_0..Q4_1 gap). Chat is a guard, not a score term (see Score below)
   prep     kept float types: tensors llama-quantize copies unchanged keep F16 / F32; BF16 ones become F16 when every op
            that reads them is a matmul / row-gather weight operand (the compute graph's "uses"; lossless), F32 otherwise.
            F32 ones of that kind (MoE routers) become F16 only with --f16-floats: on Ornith that cost KLD +5%, p99.9
@@ -105,9 +106,10 @@ Every measurement also keeps its per-token values (LLAMA_KLD_DUMP of llama perpl
 chat values in <work>/tok/<tag>.npz; paired() compares two measurements over the same tokens and prompts with a 64-token
 block bootstrap (GPTQ accept log, report). A guard counts as broken only when its paired interval is above zero too.
 
-Measuring (arms, probe, grow, control, build): every KLD is a perplexity job (two with --indep-text) plus the chat
-prompts cut into slices for one-slot servers, and the jobs run at once on groups of GPUs that each hold the model (--gpu-groups, auto: as many as
-fit). One stream under -sm layer works one GPU at a time, so a group of one or two GPUs measures as fast as all four, and
+Measuring (arms, probe, grow, control, build): each model is one llama perplexity process (LLAMA_PPL_JOBS) that loads it
+once and runs every KLD text and the chat prompts (models with fewer than one per GPU group get several processes,
+the work split by cost; chat references from before 12-11 keep one-slot servers), and the processes run at once on
+groups of GPUs that each hold the model (--gpu-groups, auto: as many as fit). One stream under -sm layer works one GPU at a time, so a group of one or two GPUs measures as fast as all four, and
 the per-prompt numbers do not depend on the group or the slicing. Mixes are not copied: each arm is cut once into one
 GGUF split per decision unit (<scratch>/store/<arm>), and a mix loads as one arm's split set with --shard splits of the
 other. Grow measures as many stale candidates per round as there are groups. Arms quantize at once; prep (CPU) runs
@@ -131,6 +133,7 @@ import random
 import re
 import shutil
 import shlex
+import struct
 import subprocess
 import sys
 import threading
@@ -952,7 +955,8 @@ def stage_chatbase(args, st, env, flags, affinity):
         if f.exists():
             prompts = json.loads(f.read_text(encoding="utf-8"))["prompts"]
         else:
-            srv = Server(args.src, env, flags, affinity, args.port, args.parallel, 4096, work / "server.log", sm="layer")
+            # the launcher's split mode (as gen): only the reference below needs -sm layer
+            srv = Server(args.src, env, flags, affinity, args.port, args.parallel, 4096, work / "server.log")
             try:
                 srv.wait()
                 def one(seed):
@@ -974,11 +978,11 @@ def stage_chatbase(args, st, env, flags, affinity):
             finally:
                 srv.stop()
                 time.sleep(3)
-        probs = chat_probs_sliced(args, env, args.src, prompts)
+        probs = chat_probs_ppl(args, env, args.src, prompts)
     f.write_text(json.dumps({"prompts": prompts, "probs": [{str(k): v for k, v in d.items()} for d in probs]}),
                  encoding="utf-8")
     log(f"chatbase: {len(prompts)} user turns -> {f}")
-    st.set("chatbase", {"file": str(f), "n": len(prompts)})
+    st.set("chatbase", {"file": str(f), "n": len(prompts), "via": "ppl"})
 
 
 class GpuOOM(RuntimeError):
@@ -999,7 +1003,8 @@ def oom_in(log_file, start=0):
 
 
 def chat_probs(args, model, prompts, log_file, devs=None, port=None):
-    """first-token distributions of model on prompts from a one-slot server, one request at a time. With several slots
+    """first-token distributions of model on prompts from a one-slot server, one request at a time (chat references
+    from before 12-11; newer ones come from llama perplexity, chat_probs_ppl). With several slots
     a prompt's logits depend on what it is batched with: two 8-slot passes over one Q4_1 file gave chat KL 0.00369 and
     0.00389 (~10% of the Q8_0..Q4_1 gap, enough to reorder growth candidates); one slot is bit-identical run to run.
     devs: CUDA_VISIBLE_DEVICES of the server (default the launcher's); model: a path or a split set (model_cli)."""
@@ -1022,15 +1027,98 @@ def chat_probs(args, model, prompts, log_file, devs=None, port=None):
         time.sleep(3)
 
 
-def chat_probs_sliced(args, env, model, prompts):
-    """chat_probs with the prompts cut into one slice per GPU group that holds the model"""
+PPL_JOB_RE = re.compile(r"^ppl_job (\d+) begin: .*?^ppl_job \1 end$", re.M | re.S)
+
+
+def ppl_jobs(args, env, model, tasks, devs, log_file, tag):
+    """one llama perplexity process on devs that loads model once and runs tasks in order (LLAMA_PPL_JOBS):
+    ("kld", base, dump) -> the log of that KLD run, ("chat", prompts) -> first-token distributions [{id: logprob}]
+    of the prompts, one prompt at a time (so a prompt's values do not depend on the others or on the slicing)"""
+    work = Path(args.work)
+    jf = work / f"{tag}.jobs.txt"
+    lines, files = [], []
+    for i, t in enumerate(tasks):
+        if t[0] == "kld":
+            lines.append(f"kld\t{t[1]}\t{t[2]}")
+            files.append(None)
+        else:
+            pf, of = work / f"{tag}.chat{i}.json", work / f"{tag}.chat{i}.out.json"
+            pf.write_text(json.dumps(t[1]), encoding="utf-8")
+            of.unlink(missing_ok=True)
+            lines.append(f"chat\t{pf}\t{of}\t64")
+            files.append((pf, of))
+    jf.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path, menv = model_cli(model)
+    log_file = Path(log_file)
+    log_file.unlink(missing_ok=True)
+    try:
+        out = run(ppl_args(path, args.kld_ctx, []),
+                  {**common_env(env), **menv, "CUDA_VISIBLE_DEVICES": devs, "LLAMA_PPL_JOBS": str(jf)}, None, log_file)
+    except RuntimeError:
+        if oom_in(log_file):
+            raise GpuOOM(f"perplexity jobs {tag} on {devs}")
+        raise
+    secs = {int(m.group(1)): m.group(0) for m in PPL_JOB_RE.finditer(out)}
+    res = []
+    for i, t in enumerate(tasks):
+        if i not in secs:
+            raise RuntimeError(f"perplexity jobs {tag}: no output for job {i} ({t[0]}) in {log_file}")
+        if t[0] == "kld":
+            res.append(secs[i])
+        else:
+            pf, of = files[i]
+            res.append([{int(k): float(v) for k, v in x} for x in json.loads(of.read_text(encoding="utf-8"))])
+            pf.unlink(missing_ok=True)
+            of.unlink(missing_ok=True)
+    jf.unlink(missing_ok=True)
+    return res
+
+
+def chat_probs_ppl(args, env, model, prompts):
+    """first-token distributions of model on prompts from llama perplexity, one slice per GPU group that holds it"""
     nb = model_bytes(model)
     n = len(gpu_groups(args, env, nb))
     step = -(-len(prompts) // n)
     work = Path(args.work)
-    jobs = [lambda devs, slot, j=j: chat_probs(args, model, prompts[j * step:(j + 1) * step], work / f"chat-server-{slot}.log",
-                                               devs, args.port + slot) for j in range(n)]
+    jobs = [lambda devs, slot, j=j: ppl_jobs(args, env, model, [("chat", prompts[j * step:(j + 1) * step])], devs,
+                                             work / f"chat-ppl-{slot}.log", f"chat-ppl-{j}")[0]
+            for j in range(n) if prompts[j * step:(j + 1) * step]]
     return [p for part in gpu_map(args, env, jobs, nb) for p in part]
+
+
+def base_chunks(base):
+    """chunks in a llama perplexity KLD base ("_logits_", u32 n_ctx, i32 n_vocab, i32 n_chunk, ...)"""
+    with open(base, "rb") as f:
+        magic, _, _, n_chunk = struct.unpack("<8sIii", f.read(20))
+    return n_chunk if magic == b"_logits_" else 0
+
+
+KLD_CHUNK_S = 1.75      # Qwen4-35B-A3B on 2 V100s: one 2048-token KLD chunk
+CHAT_CHAR_S = 1.2e-4    # and one prompt character (89 s for the 741k characters of 512 chat prompts)
+
+
+def split_tasks(texts, prompts, n):
+    """the KLD texts [(part, base, suffix)] and the chat prompts cut into at most n lists of about equal cost, one per
+    process: whole texts by chunk count (largest first, to the cheapest list), then the prompts in contiguous slices
+    that fill each list up to the mean. Entries ("kld", part, base, suffix) and ("chat", lo, hi)."""
+    cost, plan = [0.0] * n, [[] for _ in range(n)]
+    for part, base, suffix in sorted(texts, key=lambda t: -base_chunks(t[1])):
+        k = min(range(n), key=cost.__getitem__)
+        plan[k].append(("kld", part, base, suffix))
+        cost[k] += base_chunks(base) * KLD_CHUNK_S
+    pc = [len(x) * CHAT_CHAR_S for x in prompts]
+    target = (sum(cost) + sum(pc)) / n
+    order = sorted(range(n), key=cost.__getitem__)
+    lo = 0
+    for r, k in enumerate(order):
+        hi = len(prompts) if r == n - 1 else lo   # the costliest list takes the rest
+        while hi < len(prompts) and cost[k] + pc[hi] / 2 <= target:
+            cost[k] += pc[hi]
+            hi += 1
+        if hi > lo:
+            plan[k].append(("chat", lo, hi))
+        lo = hi
+    return [x for x in plan if x]
 
 
 KLD_KEYS = {"mean": r"Mean\s+KLD:\s+([-\d.e]+)", "p99": r"99\.0%\s+KLD:\s+([-\d.e]+)", "p999": r"99\.9%\s+KLD:\s+([-\d.e]+)",
@@ -1184,25 +1272,35 @@ def lacks_slices(args, st, k):
 
 
 def measure_many(args, st, env, items, on_done=None, what=("ppl", "chat", "indep", "tool")):
-    """KLD (+ chat term, + the --indep-text terms) of several models at once: items [(model, tag)] -> results in item
-    order; on_done(i, result) is called (under a lock) as each one completes, to save partial state. Each item is one
-    perplexity job on the eval chats, one on the --indep-text slice (its terms prefixed i_) and its chat prompts in
-    slices for one-slot servers (one slice, or one per GPU group when there are fewer items than groups); gpu_map runs
-    the jobs on groups that hold the largest item. what: the parts to measure (backfill_slice measures one slice)."""
+    """KLD (+ chat term, + the --indep-text and tool-call terms) of several models at once: items [(model, tag)] ->
+    results in item order; on_done(i, result) is called (under a lock) as each one completes, to save partial state.
+    Each model is measured by one llama perplexity process that loads it once and runs its KLD texts (the eval chats,
+    the --indep-text slice as i_ terms, the tool-call slice as t_ terms) and, when the chat reference came from llama
+    perplexity too, its chat prompts; with fewer models than GPU groups each model gets the groups' share of
+    processes, the work split by cost. A chat reference from llama-server (older runs) keeps one-slot servers for the
+    chat term. gpu_map runs the processes on groups that hold the largest item. what: the parts to measure
+    (backfill_slice measures one slice)."""
     work = Path(args.work)
     cb = st.d.get("chatbase") or {}
     prompts, ref = [], []
     if cb.get("n") and "chat" in what:
         d = json.loads(Path(cb["file"]).read_text(encoding="utf-8"))
         prompts, ref = d["prompts"], [{int(k): v for k, v in x.items()} for x in d["probs"]]
+    chat_ppl = cb.get("via") == "ppl"
     ib = st["indepbase"] if "indep" in what and indep_on(args, st) else None
     tb = st["tools"] if "tool" in what and tool_on(args, st) else None
+    texts = [(part, base, suffix) for part, base, suffix in
+             (("ppl", st["kldbase"]["file"] if "ppl" in what else None, ""), ("indep", ib and ib["file"], ".indep"),
+              ("tool", tb and tb["base"], ".tool")) if base]
     nbytes = max(model_bytes(m) for m, _ in items)
     n_groups = len(gpu_groups(args, env, nbytes))
-    n_slices = min((n_groups if len(items) < n_groups else 1) if prompts else 0, len(prompts))
-    step = -(-len(prompts) // max(n_slices, 1))
+    n_proc = max(1, n_groups // len(items))
+    plan = split_tasks(texts, prompts if chat_ppl else [], n_proc)
+    n_srv = 0 if chat_ppl else min((n_groups if len(items) < n_groups else 1) if prompts else 0, len(prompts))
+    step = -(-len(prompts) // max(n_srv, 1))
     parts = [{} for _ in items]
-    left = [int("ppl" in what) + int(ib is not None) + int(tb is not None) + n_slices for _ in items]
+    n_chat = sum(e[0] == "chat" for x in plan for e in x) if chat_ppl else n_srv
+    left = [len(texts) + n_chat for _ in items]
     out = [None] * len(items)
     lock = threading.Lock()
     tokdir = work / "tok"
@@ -1224,8 +1322,9 @@ def measure_many(args, st, env, items, on_done=None, what=("ppl", "chat", "indep
                 res["i_id"] = indep_id(ib)
             if "tool" in parts[i]:
                 res["t_id"] = tool_id(tb)
-            if n_slices:
-                kls, flips = chat_kl_each(ref, [p for j in range(n_slices) for p in parts[i][j]])
+            if n_chat:
+                chat = [p for k in sorted(k for k in parts[i] if isinstance(k, tuple)) for p in parts[i][k]]
+                kls, flips = chat_kl_each(ref, chat)
                 m, nf = float(np.nanmean(kls)), int(flips.sum())
                 log(f"chat {items[i][1]}: first-token KL {m:.5f}, top token changed on {nf}/{len(ref)}")
                 res.update({"chat": m, "chat_flips": nf})
@@ -1239,42 +1338,40 @@ def measure_many(args, st, env, items, on_done=None, what=("ppl", "chat", "indep
             if on_done:
                 on_done(i, res)
 
-    def text_job(i, part, base, suffix):
+    def proc_job(i, entries, pn):
         model, tag = items[i]
 
         def job(devs, slot):
-            path, menv = model_cli(model)
-            lf = work / f"kld-{tag}{suffix}.log"
-            lf.unlink(missing_ok=True)
-            dump = tokdir / f"{tag}{suffix}.kldtok"
-            dump.unlink(missing_ok=True)
-            try:
-                run(ppl_args(path, args.kld_ctx, ["--kl-divergence-base", base, "--kl-divergence"]),
-                    {**common_env(env), **menv, "CUDA_VISIBLE_DEVICES": devs, "LLAMA_KLD_DUMP": str(dump)}, None, lf)
-            except RuntimeError:
-                if oom_in(lf):
-                    raise GpuOOM(f"KLD {tag}{suffix}")
-                raise
-            arrays = read_kldtok(dump)
-            dump.unlink(missing_ok=True)
-            finish(i, part, (parse_kld(lf, tag + suffix), arrays))
+            tasks = []
+            for e in entries:
+                if e[0] == "kld":
+                    dump = tokdir / f"{tag}{e[3]}.kldtok"
+                    dump.unlink(missing_ok=True)
+                    tasks.append(("kld", e[2], dump))
+                else:
+                    tasks.append(("chat", prompts[e[1]:e[2]]))
+            res = ppl_jobs(args, env, model, tasks, devs, work / f"kld-{tag}.p{pn}.log", f"{tag}.p{pn}")
+            for e, t, r in zip(entries, tasks, res):
+                if e[0] == "kld":
+                    lf = work / f"kld-{tag}{e[3]}.log"
+                    lf.write_text(r, encoding="utf-8")
+                    arrays = read_kldtok(t[2])
+                    t[2].unlink(missing_ok=True)
+                    finish(i, e[1], (parse_kld(lf, tag + e[3]), arrays))
+                else:
+                    finish(i, ("chat", e[1]), r)
         return job
 
-    def chat_job(i, j):
+    def srv_job(i, j):
         def job(devs, slot):
-            finish(i, j, chat_probs(args, items[i][0], prompts[j * step:(j + 1) * step], work / f"chat-server-{slot}.log",
-                                    devs, args.port + slot))
+            finish(i, ("chat", j * step), chat_probs(args, items[i][0], prompts[j * step:(j + 1) * step],
+                                                    work / f"chat-server-{slot}.log", devs, args.port + slot))
         return job
 
     jobs = []
     for i in range(len(items)):
-        if "ppl" in what:
-            jobs.append(text_job(i, "ppl", st["kldbase"]["file"], ""))
-        if ib is not None:
-            jobs.append(text_job(i, "indep", ib["file"], ".indep"))
-        if tb is not None:
-            jobs.append(text_job(i, "tool", tb["base"], ".tool"))
-        jobs += [chat_job(i, j) for j in range(n_slices)]
+        jobs += [proc_job(i, x, pn) for pn, x in enumerate(plan)]
+        jobs += [srv_job(i, j) for j in range(n_srv)]
     if len(items) > 1 or n_groups > 1:
         log(f"measuring {len(items)} models: {len(jobs)} jobs on {n_groups} GPU groups")
     gpu_map(args, env, jobs, nbytes)
