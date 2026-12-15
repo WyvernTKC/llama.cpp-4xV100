@@ -75,6 +75,8 @@ struct mtmd_split_group {
     int64_t     n_head;
     int64_t     blck_o   = 1;
     int64_t     blck_ffn = 1;
+    // blocks ("<prefix><il>.") whose attention stays mirrored (grouped-query attention), their FFN is still split
+    std::vector<std::string> mirrored_attn;
 };
 
 // split granularity of the heads (in elements: whole heads, whole attn_out blocks) and of the FFN (8 F16 values = 16 bytes,
@@ -99,6 +101,8 @@ struct mtmd_split_userdata {
     int n_devices;
     std::vector<mtmd_split_group> groups;
     std::vector<mtmd_split_mlp>   mlps;
+    std::string                   state_input; // the zero start state of the gated delta net layers, split by head (axis 2)
+    std::string                   batch_input; // [n, rows, sequences]: independent sequences, one share per device (axis 2)
 };
 
 // even split of ne in multiples of gran, segment repeated nr times (the q, k and v parts of a fused qkv)
@@ -154,6 +158,12 @@ static ggml_backend_meta_split_state mtmd_split_state(const ggml_tensor * tensor
             break;
         }
     }
+    if (!ud->state_input.empty() && name == ud->state_input) {
+        return mtmd_split_even(GGML_BACKEND_SPLIT_AXIS_2, tensor->ne[2], 1, ud->n_devices, 1);
+    }
+    if (!ud->batch_input.empty() && name == ud->batch_input) {
+        return tensor->ne[2] % ud->n_devices == 0 ? mtmd_split_even(GGML_BACKEND_SPLIT_AXIS_2, tensor->ne[2], 1, ud->n_devices, 1) : mirrored;
+    }
     if (group == nullptr) {
         return mirrored;
     }
@@ -161,6 +171,34 @@ static ggml_backend_meta_split_state mtmd_split_state(const ggml_tensor * tensor
     const int64_t ffn_gran = mtmd_split_ffn_gran(*group);
     if (head_kv_slot) {
         return mtmd_split_even(GGML_BACKEND_SPLIT_AXIS_0, tensor->ne[0], 1, n_dev, mtmd_split_head_gran(*group, tensor->ne[0]));
+    }
+    const bool ffn = ends_with(".ffn_up.weight") || ends_with(".ffn_gate.weight") || ends_with(".ffn_up.bias") ||
+                     ends_with(".ffn_gate.bias") || ends_with(".ffn_down.weight");
+    for (const auto & b : group->mirrored_attn) {
+        if (!ffn && name.rfind(b, 0) == 0) {
+            return mirrored;
+        }
+    }
+    // gated delta net layers, split by head: the q, k and v parts of the fused projection and of the conv, the gate
+    //   projections and per-head parameters, the matching rows of the output projection; the per-head norm is mirrored
+    //   (the head dim is the width of the q part over the head count)
+    if (ends_with(".ssm_qkv.weight")) {
+        const int64_t n = tensor->ne[1] / 3;
+        return mtmd_split_even(GGML_BACKEND_SPLIT_AXIS_1, n, 3, n_dev, n / group->n_head);
+    }
+    if (ends_with(".ssm_conv.weight")) {
+        const int64_t n = tensor->ne[0] / 3;
+        return mtmd_split_even(GGML_BACKEND_SPLIT_AXIS_0, n, 3, n_dev, n / group->n_head);
+    }
+    if (ends_with(".ssm_z.weight") || ends_with(".ssm_a.weight") || ends_with(".ssm_b.weight")) {
+        return mtmd_split_even(GGML_BACKEND_SPLIT_AXIS_1, tensor->ne[1], 1, n_dev, tensor->ne[1] / group->n_head);
+    }
+    if (ends_with(".ssm_dt.bias") || ends_with(".ssm_decay") || ends_with(".ssm_out.weight")) {
+        return mtmd_split_even(GGML_BACKEND_SPLIT_AXIS_0, tensor->ne[0], 1, n_dev, tensor->ne[0] / group->n_head);
+    }
+    // learned keys and values per head that the gated delta net query attends to, [dim, n_kv, n_head]
+    if (ends_with(".ref_k") || ends_with(".ref_v")) {
+        return mtmd_split_even(GGML_BACKEND_SPLIT_AXIS_2, tensor->ne[2], 1, n_dev, 1);
     }
     if (ends_with(".attn_qkv.weight")) {
         const int64_t n = tensor->ne[1] / 3;
@@ -219,6 +257,8 @@ ggml_backend_dev_t mtmd_split_device(const char * fname, const ggml_backend_dev_
     const char * why  = nullptr;
     std::vector<mtmd_split_group> groups;
     std::vector<mtmd_split_mlp>   mlps;
+    std::string                   state_input;
+    std::string                   batch_input;
     // sum the partial results in F32 also where the backend would use 16 bits for large tensors
     bool reduce_f32 = false;
     const projector_type proj_v = projector_type_from_string(proj);
@@ -264,8 +304,23 @@ ggml_backend_dev_t mtmd_split_device(const char * fname, const ggml_backend_dev_
         }
         groups.push_back({ "a.gen.code.blk.", get_u32(mtmd_format(KEY_N_HEAD, "gen.audio")) });
         groups.push_back({ "a.gen.flow.blk.", n_rows("a.gen.flow.blk.0.attn_q.weight") / mtmd_graph_music3_gen::dit_d_head });
+    } else if (proj_gen == PROJECTOR_TYPE_ACE_MUSIC_GEN) {
+        // the caption, lyric and DiT towers: gated delta net layers by head, FFNs, grouped-query attention mirrored
+        //   (6 of the 24 blocks of each tower); the latent decoder runs one chunk per device (its weights mirrored)
+        what = "the ACE-Music condition towers and DiT, and the decoder by chunk";
+        if (get_bool(KEY_HAS_VISION_ENC) || get_bool(KEY_HAS_AUDIO_ENC)) {
+            why = "the mmproj has another encoder";
+        }
+        for (const char * t : { "a.gen.ace.cap.blk.", "a.gen.ace.lyr.blk.", "a.gen.ace.dit.blk." }) {
+            const ggml_tensor * dt = ggml_get_tensor(meta, (std::string(t) + "0.ssm_dt.bias").c_str());
+            groups.push_back({ t, dt ? dt->ne[0] : 0 });
+        }
+        state_input = "inp_s0";
+        batch_input = "inp_latent";
+        // BF16 sums tripled the difference of the latents to one device (1.8e-3 against 5.5e-4), at no measurable speed
+        reduce_f32 = true;
     } else {
-        why = "only the qwen3vl_merger, gemma4v and inkling2v vision encoders, LongCat-Next and the minimax_music3 generator have split rules";
+        why = "only the qwen3vl_merger, gemma4v and inkling2v vision encoders, LongCat-Next, the minimax_music3 and the ace_music generators have split rules";
     }
     // attn_out and ffn_down are split along their rows: a quantized one needs the device boundaries in whole blocks
     auto ends_with = [](const std::string & s, const char * suffix) {
@@ -282,6 +337,9 @@ ggml_backend_dev_t mtmd_split_device(const char * fname, const ggml_backend_dev_
             // gemma4v clamps: one on the output of a row-split attn_out or ffn_down would see partial sums
             if (ends_with(name, ".output_max") || ends_with(name, ".output_min")) {
                 why = "the blocks clamp their projection outputs";
+            } else if (!state_input.empty() && ends_with(name, ".attn_q.weight")) {
+                // a gated delta net model: its attention blocks use grouped-query attention, which stays mirrored
+                g.mirrored_attn.push_back(name.substr(0, name.size() - strlen("attn_q.weight")));
             } else if (ends_with(name, ".attn_out.weight")) {
                 g.blck_o = std::lcm(g.blck_o, blck);
             } else if (ends_with(name, ".ffn_down.weight")) {
@@ -315,6 +373,11 @@ ggml_backend_dev_t mtmd_split_device(const char * fname, const ggml_backend_dev_
         const int64_t n_ff   = n_rows(blk0 + "ffn_up.weight");
         if (n_devs > GGML_BACKEND_META_MAX_DEVICES || g.n_head < (int64_t) n_devs) {
             why = "too many devices for the number of heads";
+        } else if (!state_input.empty()) {
+            // gated delta net blocks: whole heads of q, k and v, and whole 8-row groups of the FFN
+            if (n_rows(blk0 + "ssm_qkv.weight") % (3 * g.n_head) != 0 || n_ff / mtmd_split_ffn_gran(g) < (int64_t) n_devs) {
+                why = "the gated delta net heads or the FFN do not split evenly";
+            }
         } else if (n_q != 0 && (n_rows(blk0 + "attn_k.weight") != n_q || n_rows(blk0 + "attn_v.weight") != n_q)) {
             why = "the blocks use grouped-query attention";
         } else if (n_embd / mtmd_split_head_gran(g, n_embd) < (int64_t) n_devs || n_ff / mtmd_split_ffn_gran(g) < (int64_t) n_devs) {
@@ -335,7 +398,7 @@ ggml_backend_dev_t mtmd_split_device(const char * fname, const ggml_backend_dev_
         }
     }
     // never freed: the meta device is cached for the process and keeps this pointer
-    auto * ud = new mtmd_split_userdata { (int) n_devs, std::move(groups), std::move(mlps) };
+    auto * ud = new mtmd_split_userdata { (int) n_devs, std::move(groups), std::move(mlps), std::move(state_input), std::move(batch_input) };
     std::vector<ggml_backend_dev_t> dev_list(devs, devs + n_devs);
     ggml_backend_dev_t dev = ggml_backend_meta_device(dev_list.data(), dev_list.size(), mtmd_split_state, ud);
     if (reduce_f32) {
@@ -859,6 +922,43 @@ void mtmd_subcontext::warmup_steps() {
                 reserve_rows(MTMD_SUBCTX_GEN_PROCESS_LATENT_IN,  g::n_latent, g::n_proj_rows_max);
                 reserve_rows(MTMD_SUBCTX_GEN_PROCESS_LATENT_OUT, model.yue2.out_w->ne[0], g::n_proj_rows_max);
                 reserve_rows(MTMD_SUBCTX_GEN_PROCESS_GEN_WAV,    g::n_latent, g::n_vae_rows_max);
+            } break;
+        case PROJECTOR_TYPE_ACE_MUSIC_GEN:
+            {
+                using g = mtmd_graph_ace_music_gen;
+                const auto & batch = batch1;
+                const size_t n_dit = (size_t) model.ace.dit.n_embd();
+                // the longest lyrics text, then a window with the longest condition, then a decoder chunk
+                {
+                    const std::vector<int32_t> ids(g::n_lyr_max, 0);
+                    mtmd_subctx_encode_params p;
+                    p.imgs        = &batch;
+                    p.gen_process = MTMD_SUBCTX_GEN_PROCESS_FLOW_COND;
+                    p.codes       = &ids;
+                    p.code0       = 1;
+                    reserve_step(batch, p);
+                }
+                {
+                    const std::vector<float> lat((size_t) g::win_frames * g::n_latent);
+                    const std::vector<float> cond((size_t) (g::n_cap_max + g::n_lyr_max) * n_dit);
+                    std::vector<int32_t> codes(g::win_frames + 1, 0);
+                    mtmd_subctx_encode_params p;
+                    p.imgs         = &batch;
+                    p.gen_process  = MTMD_SUBCTX_GEN_PROCESS_FLOW_STEP;
+                    p.feats        = &lat;
+                    p.feats_static = &cond;
+                    p.codes        = &codes;
+                    reserve_step(batch, p);
+                }
+                {
+                    // a split mmproj decodes one chunk per device side by side
+                    const std::vector<float> lat((size_t) g::dec_chunk * backends.n_split * g::n_latent);
+                    mtmd_subctx_encode_params p;
+                    p.imgs        = &batch;
+                    p.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+                    p.feats       = &lat;
+                    reserve_step(batch, p);
+                }
             } break;
         case PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN:
             {
@@ -2514,6 +2614,95 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                         }
                         set_input_f32("inp_static", *params->feats_static);
                     }
+                }
+            } break;
+        case PROJECTOR_TYPE_ACE_MUSIC_GEN:
+            {
+                using g = mtmd_graph_ace_music_gen;
+                auto iota = [](int64_t n) {
+                    std::vector<int32_t> v(n);
+                    for (int64_t i = 0; i < n; i++) {
+                        v[i] = (int32_t) i;
+                    }
+                    return v;
+                };
+                // every GDN scan of the DiT starts from a zero state
+                if (params->gen_process != MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
+                    ggml_tensor * s0 = get_inp_tensor("inp_s0");
+                    ggml_backend_tensor_memset(s0, 0, 0, ggml_nbytes(s0));
+                }
+                if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_FLOW_COND) {
+                    std::vector<int32_t> ids = *params->codes;
+                    const int64_t n = (int64_t) ids.size();
+                    const int64_t n_vocab = (params->code0 == 0 ? model.ace.cap : model.ace.lyr).embd->ne[1];
+                    for (int32_t id : ids) {
+                        if (id < 0 || id >= n_vocab) {
+                            LOG_ERR("%s: text token %d out of range (vocab %lld)\n", __func__, id, (long long) n_vocab);
+                            return false;
+                        }
+                    }
+                    set_input_i32("inp_ids", ids);
+                    std::vector<int32_t> pos = iota(n);
+                    set_input_i32("inp_pos", pos);
+                    // causal: query i reads key j <= i
+                    std::vector<ggml_fp16_t> causal((size_t) n * n);
+                    const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+                    const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
+                    for (int64_t i = 0; i < n; i++) {
+                        for (int64_t j = 0; j < n; j++) {
+                            causal[(size_t) i * n + j] = j <= i ? zero : ninf;
+                        }
+                    }
+                    ggml_tensor * mask = get_inp_tensor("inp_causal");
+                    ggml_backend_tensor_set(mask, causal.data(), 0, ggml_nbytes(mask));
+                } else if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_FLOW_STEP) {
+                    const int64_t n_aud = (int64_t) params->feats->size() / g::n_latent;
+                    const int64_t n_cond = (int64_t) params->feats_static->size() / model.ace.dit.n_embd();
+                    const int64_t total = n_cond + 2 + n_aud;
+                    // codes: one music token per frame, then the number of frames that have one (the rest are padding)
+                    if (params->codes == nullptr || (int64_t) params->codes->size() != n_aud + 1) {
+                        LOG_ERR("%s: the flow step needs one music token per frame\n", __func__);
+                        return false;
+                    }
+                    const int64_t n_frames = params->codes->back();
+                    const int64_t n_silence = model.ace.silence->ne[1];
+                    const int64_t n_marks = model.ace.time_embd->ne[1];
+                    std::vector<int32_t> codes(params->codes->begin(), params->codes->end() - 1);
+                    std::vector<int32_t> src(n_aud), fmask(n_aud), marks(n_aud);
+                    for (int64_t i = 0; i < n_aud; i++) {
+                        if (codes[i] < 0 || codes[i] >= model.ace.music_embd->ne[1]) {
+                            LOG_ERR("%s: music token %d out of range\n", __func__, codes[i]);
+                            return false;
+                        }
+                        src[i]   = (int32_t) (i % n_silence);
+                        fmask[i] = i < n_frames ? 1 : 0;
+                        // time ids mark every fifth frame
+                        marks[i] = i % 5 == 0 ? (int32_t) std::min<int64_t>(i / 5 + 1, n_marks - 1) : 0;
+                    }
+                    set_input_f32("inp_feats", *params->feats);
+                    set_input_f32("inp_cond", *params->feats_static);
+                    set_input_i32("inp_codes", codes);
+                    set_input_i32("inp_src", src);
+                    set_input_i32("inp_fmask", fmask);
+                    set_input_i32("inp_marks", marks);
+                    // the sinusoid of the ODE time: cosines, then sines, of t * exp(-ln(10000) * i / half)
+                    const int half = g::n_time / 2;
+                    std::vector<float> wave(g::n_time);
+                    for (int i = 0; i < half; i++) {
+                        const float freq = expf(-logf(10000.0f) * (float) i / (float) half);
+                        wave[i]        = cosf(params->flow_t * freq);
+                        wave[half + i] = sinf(params->flow_t * freq);
+                    }
+                    set_input_f32("inp_t", wave);
+                    std::vector<int32_t> pos = iota(total);
+                    std::vector<int32_t> rev(total);
+                    for (int64_t i = 0; i < total; i++) {
+                        rev[i] = (int32_t) (total - 1 - i);
+                    }
+                    set_input_i32("inp_pos", pos);
+                    set_input_i32("inp_rev", rev);
+                } else {
+                    set_input_f32("inp_latent", *params->feats);
                 }
             } break;
         case PROJECTOR_TYPE_GEMMA4V:

@@ -29,8 +29,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <complex>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -954,11 +957,13 @@ struct mtmd_context {
         }
 
         ggml_backend_dev_t device = mtmd_select_device(ctx_params.use_gpu, ctx_params.device);
+        int n_split = 1;
         // no_alloc only measures memory: stay on one device, a split would set up the comms of all of them
         if (!no_alloc && ctx_params.use_gpu && ctx_params.n_devices > 1) {
             ggml_backend_dev_t split = mtmd_split_device(mmproj_fname, ctx_params.devices, ctx_params.n_devices);
             if (split != nullptr) {
-                device = split;
+                device  = split;
+                n_split = (int) ctx_params.n_devices;
             }
         }
 
@@ -989,6 +994,7 @@ struct mtmd_context {
         // no_alloc only measures memory, nothing is computed
         backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
                                                    ctx_params.cb_eval, ctx_params.cb_eval_user_data);
+        backends->n_split = n_split;
 
         warmup_on_unpark = ctx_params.warmup;
 
@@ -3136,6 +3142,11 @@ mtmd_gen_audio_info mtmd_gen_audio_get_info(const mtmd_context * ctx) {
             info.sample_rate = 44100;
             info.n_channels  = mtmd_graph_music3_gen::n_channels;
             break;
+        case PROJECTOR_TYPE_ACE_MUSIC_GEN:
+            info.type = MTMD_GEN_AUDIO_TYPE_ACE_MUSIC;
+            info.sample_rate = mtmd_graph_ace_music_gen::sample_rate;
+            info.n_channels  = mtmd_graph_ace_music_gen::n_channels;
+            break;
         case PROJECTOR_TYPE_FISH_S2_GEN:
             info.type = MTMD_GEN_AUDIO_TYPE_FISH_S2;
             info.sample_rate = 44100;
@@ -3660,6 +3671,10 @@ mtmd_gen_inp mtmd_gen_inp_default(const mtmd_context * ctx) {
             inp.top_p = 1.0f;
             inp.temp  = 1.0f;
             break;
+        case PROJECTOR_TYPE_ACE_MUSIC_GEN:
+            // midpoint solver: two velocity passes per interval
+            inp.n_steps = mtmd_graph_ace_music_gen::flow_intervals;
+            break;
         case PROJECTOR_TYPE_DRAMA3_GEN:
             // codebook heads, same as the reference (sglang-omni fishaudio_drama3)
             inp.top_k = 30;
@@ -3690,9 +3705,177 @@ mtmd_gen_inp mtmd_gen_inp_default(const mtmd_context * ctx) {
     return inp;
 }
 
+// ace_music: the host side of a song, see mtmd_gen_cond_ace() and mtmd_gen_wav_ace()
+// reference: src/cpp/src/dit-generate.h (noise, solver), audio-decoder.h, istft.h and acemusic/timeline.py of ACE-Music-V1-Flash
+
+// PyTorch's float32 erfinv (aten/src/ATen/native/Math.h, calc_erfinv): a rational approximation and two Newton steps
+static float ace_erfinv(float y) {
+    static const float a[4] = { 0.886226899f, -1.645349621f, 0.914624893f, -0.140543331f };
+    static const float b[4] = { -2.118377725f, 1.442710462f, -0.329097515f, 0.012229801f };
+    static const float c[4] = { -1.970840454f, -1.624906493f, 3.429567803f, 1.641345311f };
+    static const float d[2] = { 3.543889200f, 1.637067800f };
+    const float size = std::fabs(y);
+    float x;
+    if (size <= 0.7f) {
+        const float z   = y * y;
+        const float num = (((a[3] * z + a[2]) * z + a[1]) * z + a[0]);
+        const float dem = ((((b[3] * z + b[2]) * z + b[1]) * z + b[0]) * z + 1.0f);
+        x = y * num / dem;
+    } else {
+        const float z   = std::sqrt(-std::log((1.0f - size) / 2.0f));
+        const float num = ((c[3] * z + c[2]) * z + c[1]) * z + c[0];
+        const float dem = (d[1] * z + d[0]) * z + 1.0f;
+        x = std::copysign(num, y) / dem;
+    }
+    const float slope = 2.0f / (float) std::sqrt(std::acos(-1.0));
+    x = x - (std::erf(x) - y) / (slope * std::exp(-x * x));
+    x = x - (std::erf(x) - y) / (slope * std::exp(-x * x));
+    return x;
+}
+
+// MLX's float32 normal noise of a seed: Threefry2x32-20 on a split counter, then the uniform-to-normal transform
+// returns [frames, 128]; the reference draws it for a whole window and every window of a song uses the same seed
+static std::vector<float> ace_seeded_noise(int frames, uint64_t seed) {
+    const uint32_t half   = (uint32_t) frames * 128 / 2;
+    const uint32_t key_hi = (uint32_t) (seed >> 32);
+    const uint32_t key_lo = (uint32_t) seed;
+    const uint32_t keys[3] = { key_hi, key_lo, key_hi ^ key_lo ^ 0x1bd11bdaU };
+    static const int rotations[2][4] = { { 13, 15, 26, 6 }, { 17, 29, 16, 24 } };
+    const float upper    = std::nextafter(1.0f, 0.0f);
+    const float root_two = (float) std::sqrt(2.0);
+    std::vector<float> noise((size_t) half * 2);
+    for (uint32_t i = 0; i < half; i++) {
+        uint32_t pair[2] = { i + key_hi, half + i + key_lo };
+        for (int block = 0; block < 5; block++) {
+            for (int shift : rotations[block % 2]) {
+                pair[0] += pair[1];
+                pair[1] = pair[0] ^ ((pair[1] << shift) | (pair[1] >> (32 - shift)));
+            }
+            pair[0] += keys[(block + 1) % 3];
+            pair[1] += keys[(block + 2) % 3] + (uint32_t) block + 1;
+        }
+        for (int side = 0; side < 2; side++) {
+            float u = (float) pair[side] * 0x1p-32f;
+            u = std::fmin(u, upper);
+            u = u * 2.0f - upper;
+            noise[(size_t) side * half + i] = ace_erfinv(u) * root_two;
+        }
+    }
+    return noise;
+}
+
+// torch.linspace(1, 0, steps + 1) in float32, then the time shift
+static std::vector<double> ace_flow_times(int steps, float shift) {
+    std::vector<double> times(steps + 1);
+    const float step = (0.0f - 1.0f) / (float) steps;
+    for (int i = 0; i <= steps; i++) {
+        const float u = i < (steps + 1) / 2 ? 1.0f + step * (float) i : 0.0f - step * (float) (steps - i);
+        times[i] = (double) (shift * u / (1.0f + (shift - 1.0f) * u));
+    }
+    return times;
+}
+
+// inverse STFT of the decoder spectrum: torch.istft(center=True) with a periodic Hann window, no Nyquist bin
+struct mtmd_ace_istft {
+    int fft_size = 0;
+    int hop      = 0;
+    std::vector<double> window;
+    std::vector<std::complex<double>> twiddle; // exp(+2 pi i k / fft_size), k < fft_size / 2
+    std::vector<int> reversed;
+
+    mtmd_ace_istft(int fft_size, int hop) : fft_size(fft_size), hop(hop) {
+        const double pi = std::acos(-1.0);
+        window.resize(fft_size);
+        twiddle.resize(fft_size / 2);
+        reversed.resize(fft_size);
+        for (int n = 0; n < fft_size; n++) {
+            window[n] = 0.5 - 0.5 * std::cos(2.0 * pi * n / fft_size);
+        }
+        for (int k = 0; k < fft_size / 2; k++) {
+            twiddle[k] = std::polar(1.0, 2.0 * pi * k / fft_size);
+        }
+        int bits = 0;
+        while ((1 << bits) < fft_size) {
+            bits++;
+        }
+        for (int n = 0; n < fft_size; n++) {
+            int r = 0;
+            for (int b = 0; b < bits; b++) {
+                r |= ((n >> b) & 1) << (bits - 1 - b);
+            }
+            reversed[n] = r;
+        }
+    }
+
+    // in place, without the 1 / fft_size factor (radix 2, decimation in time)
+    void inverse_fft(std::vector<std::complex<double>> & x) const {
+        const int n = fft_size;
+        for (int i = 0; i < n; i++) {
+            if (i < reversed[i]) {
+                std::swap(x[i], x[reversed[i]]);
+            }
+        }
+        for (int half = 1; half < n; half *= 2) {
+            const int step = n / (2 * half);
+            for (int start = 0; start < n; start += 2 * half) {
+                for (int k = 0; k < half; k++) {
+                    const std::complex<double> odd = x[start + k + half] * twiddle[k * step];
+                    x[start + k + half] = x[start + k] - odd;
+                    x[start + k]        = x[start + k] + odd;
+                }
+            }
+        }
+    }
+
+    // spectrum [bins, frames, 2] (real, imaginary), bins = fft_size / 2; writes samples values to out[i * stride]
+    void run(const float * spectrum, int frames, int samples, float * out, int stride) const {
+        const int n    = fft_size;
+        const int bins = n / 2;
+        const float * real = spectrum;
+        const float * imag = spectrum + (size_t) bins * frames;
+        std::vector<double> sum((size_t) n + (size_t) hop * (frames - 1), 0.0);
+        std::vector<double> envelope(sum.size(), 0.0);
+        std::vector<std::complex<double>> frame(n);
+        for (int t = 0; t < frames; t++) {
+            const float * re = real + (size_t) t * bins;
+            const float * im = imag + (size_t) t * bins;
+            frame[0]    = std::complex<double>(re[0], 0.0);
+            frame[bins] = 0.0;
+            for (int k = 1; k < bins; k++) {
+                frame[k]     = std::complex<double>(re[k], im[k]);
+                frame[n - k] = std::conj(frame[k]);
+            }
+            inverse_fft(frame);
+            double * target   = sum.data() + (size_t) t * hop;
+            double * weighted = envelope.data() + (size_t) t * hop;
+            for (int i = 0; i < n; i++) {
+                target[i]   += frame[i].real() / n * window[i];
+                weighted[i] += window[i] * window[i];
+            }
+        }
+        const double * centred = sum.data() + n / 2;
+        const double * weight  = envelope.data() + n / 2;
+        for (int i = 0; i < samples; i++) {
+            out[(size_t) i * stride] = (float) (centred[i] / weight[i]);
+        }
+    }
+};
+
+// ace_music: one song, see mtmd_gen_wav_ace()
+struct mtmd_ace_song {
+    std::vector<float>   cond;    // caption rows then lyrics rows, projected to the backbone width
+    std::vector<int32_t> tokens;  // music tokens so far, one per latent frame
+    std::vector<float>   latent;  // latent frames of the windows rendered so far
+    std::vector<float>   noise;   // seeded noise of a window, the same for every window of the song
+    std::vector<float>   pending; // interleaved stereo after the published samples, faded into the next window
+    int64_t committed = 0;        // stereo samples published
+    bool    closed    = false;
+};
+
 struct mtmd_gen_state {
     mtmd_subcontext * sctx = nullptr;
     mtmd_subctx_gen_state * gen_state = nullptr;
+    uint64_t seed = 0; // the seed of the state, drawn from the RNG for a random one
 
     std::vector<int32_t> out_codes; // this frame's 16 sampled codes (GEN_CODE)
     std::vector<float>   out_feats; // this frame's continuous features, if any (GEN_CODE)
@@ -3717,6 +3900,9 @@ struct mtmd_gen_state {
     // minimax_music3: tail of the previous window, the next one starts from it, see mtmd_gen_wav_music3()
     std::vector<float> flow_prev_latent;
     std::vector<float> flow_prev_cond;
+    // ace_music: the song of the state and the inverse STFT of its decoder
+    mtmd_ace_song ace;
+    std::unique_ptr<mtmd_ace_istft> ace_istft;
 
     ~mtmd_gen_state() {
         delete gen_state;
@@ -3740,6 +3926,7 @@ mtmd_gen_state * mtmd_gen_state_init(mtmd_context * ctx, mtmd_gen_state_params p
     if (!st->gen_state) {
         return nullptr;
     }
+    st->seed = params.seed != UINT32_MAX ? params.seed : st->gen_state->rng();
     if (ctx->ctx_gen_a->model.proj_type == PROJECTOR_TYPE_LFM3A_GEN) {
         const auto * hparams = &ctx->ctx_gen_a->model.hparams;
         st->istft = std::make_unique<mtmd_audio_streaming_istft>(hparams->audio_n_fft, hparams->audio_hop_len);
@@ -3786,6 +3973,7 @@ void mtmd_gen_state_reset(mtmd_gen_state * state) {
     }
     state->flow_prev_latent.clear();
     state->flow_prev_cond.clear();
+    state->ace = {};
 }
 
 // zonos3 GEN_WAV: n_codes == 0 flushes and resets the state
@@ -4689,6 +4877,307 @@ static int32_t mtmd_gen_wav_music3(mtmd_context * ctx, mtmd_gen_state * state, c
     return 0;
 }
 
+static bool ace_encode(mtmd_context * ctx, mtmd_gen_state * state, mtmd_subctx_encode_params & params, const std::vector<float> * feats) {
+    mtmd_image_f32 dummy;
+    dummy.set_size({1, 1}, false, true);
+    dummy.cpy_buf(std::vector<float>(1, 0.0f));
+    mtmd_image_f32_batch batch;
+    batch.is_audio = true;
+    batch.entries.push_back(std::move(dummy));
+
+    params.imgs      = &batch;
+    params.n_threads = ctx->n_threads;
+    params.feats     = feats;
+    params.gen_state = state->gen_state;
+    return ctx->ctx_gen_a->encode(&params);
+}
+
+// ace_music GEN_CODE: the condition of a new song, codes = caption tokens then lyrics tokens, code0 = caption tokens
+static int32_t mtmd_gen_cond_ace(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
+    using g = mtmd_graph_ace_music_gen;
+    const auto & m = ctx->ctx_gen_a->model.ace;
+    if (!inp->codes || inp->code0 <= 0 || (size_t) inp->code0 >= inp->n_codes) {
+        LOG_ERR("%s: ace_music needs the caption tokens, then the lyrics tokens (code0 = caption tokens)\n", __func__);
+        return 1;
+    }
+    const size_t n_cap = (size_t) inp->code0;
+    const size_t n_lyr = inp->n_codes - n_cap;
+    if (n_cap > (size_t) g::n_cap_max || n_lyr > (size_t) g::n_lyr_max) {
+        LOG_ERR("%s: condition too long (caption %zu tokens, max %d, lyrics %zu, max %d)\n", __func__, n_cap, g::n_cap_max, n_lyr, g::n_lyr_max);
+        return 1;
+    }
+    auto & s = state->ace;
+    s = {};
+    for (int tower = 0; tower < 2; tower++) {
+        const std::vector<int32_t> ids = tower == 0 ? std::vector<int32_t>(inp->codes, inp->codes + n_cap)
+                                                    : std::vector<int32_t>(inp->codes + n_cap, inp->codes + inp->n_codes);
+        std::vector<float> rows;
+        mtmd_subctx_encode_params params;
+        params.gen_process = MTMD_SUBCTX_GEN_PROCESS_FLOW_COND;
+        params.codes       = &ids;
+        params.code0       = tower;
+        params.out_feats   = &rows;
+        if (!ace_encode(ctx, state, params, nullptr) || rows.size() != ids.size() * (size_t) m.dit.n_embd()) {
+            LOG_ERR("%s: encode failed (%s tower)\n", __func__, tower == 0 ? "caption" : "lyrics");
+            return 1;
+        }
+        for (float v : rows) {
+            if (!std::isfinite(v)) {
+                LOG_ERR("%s: non-finite %s encoding\n", __func__, tower == 0 ? "caption" : "lyrics");
+                return 1;
+            }
+        }
+        s.cond.insert(s.cond.end(), rows.begin(), rows.end());
+    }
+    s.noise = ace_seeded_noise(g::win_frames, state->seed);
+    *out = {};
+    return 0;
+}
+
+// the decoder of the frames [0, total) of a window from start_sample on, as consecutive pieces: chunks overlap by
+// dec_overlap frames, a chunk owns its samples up to the middle of the overlap with the next one, and the last chunk
+// is aligned to the end of the window; pcm is interleaved stereo. A split mmproj decodes one chunk per device at a time
+// (the last group padded with copies of its last chunk)
+static bool ace_decode(mtmd_context * ctx, mtmd_gen_state * state, const float * latent, int total, int64_t start_sample, std::vector<float> & pcm) {
+    using g = mtmd_graph_ace_music_gen;
+    const int64_t spl  = g::n_frame_samples;
+    const int     last = total > g::dec_chunk ? total - g::dec_chunk : 0;
+    const int     step = g::dec_chunk - g::dec_overlap;
+    pcm.clear();
+    if (start_sample >= total * spl) {
+        return true;
+    }
+    if (!state->ace_istft) {
+        state->ace_istft = std::make_unique<mtmd_ace_istft>(g::fft_size, g::fft_hop);
+    }
+    // the chunks with samples from start_sample on
+    std::vector<int> starts;
+    for (int start = 0;; start += step) {
+        start = std::min(start, last);
+        const int end        = std::min(start + g::dec_chunk, total);
+        const int stable_end = start == last ? end : end - g::dec_overlap / 2;
+        if (stable_end * spl > start_sample) {
+            starts.push_back(start);
+        }
+        if (start == last) {
+            break;
+        }
+    }
+    // chunks side by side need the full chunk length, which every chunk has when total >= dec_chunk
+    const int n_group = total >= g::dec_chunk ? std::max(1, ctx->backends->n_split) : 1;
+    int64_t position = start_sample;
+    std::vector<float> rows;
+    std::vector<float> spec;
+    std::vector<std::vector<float>> pieces(n_group);
+    for (size_t i0 = 0; i0 < starts.size(); i0 += n_group) {
+        rows.clear();
+        for (int j = 0; j < n_group; j++) {
+            const int start = starts[std::min(i0 + j, starts.size() - 1)];
+            const int end   = std::min(start + g::dec_chunk, total);
+            rows.insert(rows.end(), latent + (size_t) start * g::n_latent, latent + (size_t) end * g::n_latent);
+        }
+        mtmd_subctx_encode_params params;
+        params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+        params.out_feats   = &spec;
+        const int    n_rows = (int) (rows.size() / g::n_latent) / n_group;
+        const size_t n_side = (size_t) (g::fft_size / 2) * (4 * n_rows) * 2;
+        if (!ace_encode(ctx, state, params, &rows) || spec.size() != (size_t) n_group * g::n_channels * n_side) {
+            LOG_ERR("%s: encode failed (decoder chunks from %d)\n", __func__, starts[i0]);
+            return false;
+        }
+        // the inverse STFT of every chunk and side of the group at once
+        const size_t i1 = std::min(i0 + n_group, starts.size());
+        {
+            std::vector<std::thread> workers;
+            for (size_t i = i0; i < i1; i++) {
+                const int n = std::min(starts[i] + g::dec_chunk, total) - starts[i];
+                auto & piece = pieces[i - i0];
+                piece.resize((size_t) n * spl * g::n_channels);
+                for (int side = 0; side < g::n_channels; side++) {
+                    const float * src = spec.data() + ((i - i0) * g::n_channels + side) * n_side;
+                    workers.emplace_back([&, src, n, side]() {
+                        state->ace_istft->run(src, 4 * n, (int) (n * spl), piece.data() + side, g::n_channels);
+                    });
+                }
+            }
+            for (auto & w : workers) {
+                w.join();
+            }
+        }
+        for (size_t i = i0; i < i1; i++) {
+            const int start      = starts[i];
+            const int end        = std::min(start + g::dec_chunk, total);
+            const int stable_end = start == last ? end : end - g::dec_overlap / 2;
+            const auto & piece   = pieces[i - i0];
+            pcm.insert(pcm.end(), piece.begin() + (position - start * spl) * g::n_channels, piece.begin() + (stable_end - start) * spl * g::n_channels);
+            position = stable_end * spl;
+        }
+    }
+    return true;
+}
+
+// one streaming window: denoise its frames, decode them and blend the PCM into the song; appends the samples that
+// became stable to out_audio
+static bool ace_render_window(mtmd_context * ctx, mtmd_gen_state * state, int n_intervals, int64_t start, int64_t end,
+                              int64_t overlap, bool final) {
+    using g = mtmd_graph_ace_music_gen;
+    auto & s = state->ace;
+    const int64_t n   = end - start;
+    const int64_t spl = g::n_frame_samples;
+    const int64_t redo   = std::min<int64_t>(overlap, g::win_redo);
+    const int64_t locked = overlap - redo;
+    const size_t  nv     = (size_t) n * g::n_latent;
+    const float * ref    = s.latent.data() + (size_t) start * g::n_latent; // the previous latents of the overlap
+    const float * noise  = s.noise.data();
+
+    // music tokens of the window, then the number of frames that have one (the full-song mode pads, a window does not)
+    std::vector<int32_t> codes(s.tokens.begin() + start, s.tokens.begin() + end);
+    codes.push_back((int32_t) n);
+
+    // the solver keeps the pair (x0, eps) whose model input is (1 - t) * x0 + t * eps; the locked frames of the
+    // overlap follow the noised previous latents exactly
+    std::vector<float> x0(nv, 0.0f), eps(noise, noise + nv), value(nv), vel, a(nv), b(nv), state_v(nv);
+    auto predict = [&](const std::vector<float> & px0, const std::vector<float> & peps, double t, std::vector<float> & v_out) {
+        const float keep = (float) (1 - t);
+        const float mix  = (float) t;
+        for (size_t i = 0; i < nv; i++) {
+            const bool held = i < (size_t) locked * g::n_latent;
+            value[i] = keep * (held ? ref[i] : px0[i]) + mix * (held ? noise[i] : peps[i]);
+        }
+        mtmd_subctx_encode_params params;
+        params.gen_process  = MTMD_SUBCTX_GEN_PROCESS_FLOW_STEP;
+        params.flow_t       = (float) t;
+        params.feats_static = &s.cond;
+        params.codes        = &codes;
+        params.out_feats    = &v_out;
+        return ace_encode(ctx, state, params, &value) && v_out.size() == nv;
+    };
+    const int64_t t_dit = ggml_time_us();
+    const std::vector<double> times = ace_flow_times(n_intervals, 1.0f);
+    std::vector<float> incr;
+    for (size_t k = 0; k + 1 < times.size(); k++) {
+        const double t    = times[k];
+        const double step = t - times[k + 1];
+        const float  keep = (float) (1 - t);
+        const float  mix  = (float) t;
+        for (size_t i = 0; i < nv; i++) {
+            state_v[i] = keep * x0[i] + mix * eps[i];
+        }
+        if (!predict(x0, eps, t, vel)) {
+            LOG_ERR("%s: encode failed (flow step %zu)\n", __func__, 2 * k);
+            return false;
+        }
+        // midpoint: the pair of state - (step / 2) * velocity
+        for (size_t i = 0; i < nv; i++) {
+            a[i] = state_v[i] - mix * vel[i];
+            b[i] = state_v[i] + keep * vel[i];
+        }
+        if (!predict(a, b, t - step / 2, incr)) {
+            LOG_ERR("%s: encode failed (flow step %zu)\n", __func__, 2 * k + 1);
+            return false;
+        }
+        for (size_t i = 0; i < nv; i++) {
+            x0[i]  = state_v[i] - mix * incr[i];
+            eps[i] = state_v[i] + keep * incr[i];
+        }
+    }
+    std::vector<float> & lat = x0;
+    std::copy(ref, ref + (size_t) locked * g::n_latent, lat.begin());
+    // the redone frames fade from the previous latents into the new ones
+    for (int64_t row = 0; row < redo; row++) {
+        const float blend = redo > 1 ? (float) row / (float) (redo - 1) : 0.0f;
+        for (int i = 0; i < g::n_latent; i++) {
+            const size_t at = (size_t) (locked + row) * g::n_latent + i;
+            lat[at] = ref[at] + blend * (lat[at] - ref[at]);
+        }
+    }
+    for (float v : lat) {
+        if (!std::isfinite(v)) {
+            LOG_ERR("%s: non-finite latent in window %lld-%lld\n", __func__, (long long) start, (long long) end);
+            return false;
+        }
+    }
+
+    const int64_t t_dec = ggml_time_us();
+    // decode from the first sample not published yet, then blend the previous window's tail over the start of it
+    const int64_t pcm_start = s.committed - start * spl;
+    std::vector<float> pcm;
+    if (pcm_start < 0 || !ace_decode(ctx, state, lat.data(), (int) n, pcm_start, pcm)) {
+        return false;
+    }
+    LOG_INF("%s: frames %lld-%lld: DiT %.2f s (%d passes), decoder %.2f s\n", __func__, (long long) start, (long long) end,
+            (t_dec - t_dit) / 1e6, 2 * n_intervals, (ggml_time_us() - t_dec) / 1e6);
+    const size_t fade = std::min(s.pending.size(), pcm.size()) / g::n_channels;
+    for (size_t i = 0; i < fade; i++) {
+        const float w = fade > 1 ? (float) ((double) i / (double) (fade - 1)) : 0.0f;
+        for (int c = 0; c < g::n_channels; c++) {
+            const size_t at = i * g::n_channels + c;
+            pcm[at] = (1 - w) * s.pending[at] + w * pcm[at];
+        }
+    }
+    // a window keeps its last win_context frames editable for the next one, unless it ends the song
+    const int64_t stable_end = (final ? end : std::max<int64_t>(0, end - g::win_context)) * spl;
+    const int64_t count = std::min<int64_t>((int64_t) pcm.size() / g::n_channels, std::max<int64_t>(0, stable_end - s.committed));
+    state->out_audio.insert(state->out_audio.end(), pcm.begin(), pcm.begin() + count * g::n_channels);
+    s.committed += count;
+    s.pending.assign(pcm.begin() + count * g::n_channels, pcm.end());
+    s.latent.resize((size_t) start * g::n_latent);
+    s.latent.insert(s.latent.end(), lat.begin(), lat.end());
+    return true;
+}
+
+// ace_music GEN_WAV: codes = new music tokens of the song (n_codes == 0 ends it), renders every window that is ready
+// and returns the samples that became stable
+static int32_t mtmd_gen_wav_ace(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
+    using g = mtmd_graph_ace_music_gen;
+    auto & s = state->ace;
+    if (s.cond.empty()) {
+        LOG_ERR("%s: set the condition of the song first (GEN_CODE)\n", __func__);
+        return 1;
+    }
+    if (s.closed) {
+        LOG_ERR("%s: the song has ended, set a new condition\n", __func__);
+        return 1;
+    }
+    if (inp->n_codes == 0) {
+        s.closed = true;
+    } else {
+        const int64_t n_music = ctx->ctx_gen_a->model.ace.music_embd->ne[1];
+        for (size_t i = 0; i < inp->n_codes; i++) {
+            if (inp->codes[i] < 0 || inp->codes[i] >= n_music) {
+                LOG_ERR("%s: music token %d out of range\n", __func__, inp->codes[i]);
+                return 1;
+            }
+        }
+        s.tokens.insert(s.tokens.end(), inp->codes, inp->codes + inp->n_codes);
+    }
+    const int n_intervals = inp->n_steps > 0 ? inp->n_steps : g::flow_intervals;
+
+    state->out_audio.clear();
+    for (;;) {
+        // the first window is win_context frames, every later one win_hop new frames after win_context of the previous
+        const int64_t prev      = (int64_t) (s.latent.size() / g::n_latent);
+        const int64_t available = (int64_t) s.tokens.size();
+        const int64_t overlap   = std::min<int64_t>(prev, g::win_context);
+        const int64_t target    = prev ? prev + g::win_hop : g::win_context;
+        if (available <= prev || (!s.closed && available < target)) {
+            if (s.closed) {
+                state->out_audio.insert(state->out_audio.end(), s.pending.begin(), s.pending.end());
+                s.committed += (int64_t) s.pending.size() / g::n_channels;
+                s.pending.clear();
+            }
+            break;
+        }
+        const int64_t end = std::min(available, target);
+        if (!ace_render_window(ctx, state, n_intervals, prev - overlap, end, overlap, s.closed && end == available)) {
+            return 1;
+        }
+    }
+    out->audio     = state->out_audio.data();
+    out->n_samples = state->out_audio.size();
+    return 0;
+}
+
 int32_t mtmd_gen_state_set_ref(mtmd_context * ctx, mtmd_gen_state * state) {
     if (!state || state->sctx != ctx->ctx_gen_a.get()) {
         LOG_ERR("%s: invalid gen state\n", __func__);
@@ -4730,6 +5219,10 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
     if (sctx->model.proj_type == PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN) {
         return inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE ? mtmd_gen_code_music3(ctx, state, inp, out)
                                                            : mtmd_gen_wav_music3(ctx, state, inp, out);
+    }
+    if (sctx->model.proj_type == PROJECTOR_TYPE_ACE_MUSIC_GEN) {
+        return inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE ? mtmd_gen_cond_ace(ctx, state, inp, out)
+                                                           : mtmd_gen_wav_ace(ctx, state, inp, out);
     }
 
     if (sctx->model.proj_type == PROJECTOR_TYPE_VOXCPM2_GEN) {

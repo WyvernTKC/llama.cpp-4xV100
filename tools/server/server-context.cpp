@@ -7752,6 +7752,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
     task.tts_inp.data.out_type  = response_format == "pcm" || pcm16
         ? MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM
         : MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV;
+    task.tts_inp.data.n_frames_max = std::max(0, task.params.n_predict);
     // note: -1 is clamped to 0 by the sampler, it will disable the penalty
     task.params.sampling.penalty_last_n = task.params.n_predict > 0 ? task.params.n_predict : 512;
     task.params.sampling.seed = task.tts_inp.data.seed; // same seed for the codec/vocoder RNG

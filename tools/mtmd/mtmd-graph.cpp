@@ -1145,6 +1145,34 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
                 const float temp      = params ? params->temp : 1.0f;
                 builder = std::make_unique<mtmd_graph_music3_gen>(ctx, img, gen_process, n_rows, n_out, cfg_scale, temp);
             } break;
+        case PROJECTOR_TYPE_ACE_MUSIC_GEN:
+            {
+                using g = mtmd_graph_ace_music_gen;
+                // FLOW_COND: codes are the token ids, code0 the tower; FLOW_STEP: feats the latents, feats_static the
+                // caption and lyrics rows; GEN_WAV: feats the latents. The reserve pass builds FLOW_COND with one token
+                const auto gen_process = params ? params->gen_process : MTMD_SUBCTX_GEN_PROCESS_FLOW_COND;
+                int n_rows = 1;
+                int n_cond = 0;
+                int tower  = 0;
+                if (gen_process == MTMD_SUBCTX_GEN_PROCESS_FLOW_COND) {
+                    if (params && params->codes) {
+                        GGML_ASSERT(!params->codes->empty());
+                        n_rows = (int) params->codes->size();
+                    }
+                    tower = params ? params->code0 : 0;
+                } else {
+                    if (params && params->feats) {
+                        GGML_ASSERT(!params->feats->empty() && params->feats->size() % g::n_latent == 0);
+                        n_rows = (int) (params->feats->size() / g::n_latent);
+                    }
+                    if (gen_process == MTMD_SUBCTX_GEN_PROCESS_FLOW_STEP) {
+                        const size_t n_dit = (size_t) ctx->model.ace.dit.n_embd();
+                        GGML_ASSERT(params && params->feats_static && params->feats_static->size() % n_dit == 0);
+                        n_cond = (int) (params->feats_static->size() / n_dit);
+                    }
+                }
+                builder = std::make_unique<mtmd_graph_ace_music_gen>(ctx, img, gen_process, n_rows, n_cond, tower);
+            } break;
         case PROJECTOR_TYPE_DRAMA3_GEN:
         case PROJECTOR_TYPE_FISH_S2_GEN:
             {

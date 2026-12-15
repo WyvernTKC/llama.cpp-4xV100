@@ -54,6 +54,7 @@ struct mtmd_backends {
 
     // what the device backend and the scheduler are made from, see release()
     ggml_backend_dev_t               device            = nullptr;
+    int                              n_split           = 1; // devices of a split (multi-device) device
     int                              max_nodes         = 0;
     ggml_backend_sched_eval_callback cb_eval           = nullptr;
     void *                           cb_eval_user_data = nullptr;

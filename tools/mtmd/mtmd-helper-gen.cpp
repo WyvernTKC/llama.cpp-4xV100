@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <random>
 #include <string>
@@ -5057,6 +5058,901 @@ private:
     bool   wav_header_sent = false;
 };
 
+// ACE-Music V1 Flash: the backbone writes a plan, an optional ABC score, then music tokens (25 per second); the DiT
+// and decoder in mtmd turn the music tokens into 48 kHz stereo window by window, see acemusic/lm/stages.py,
+// acemusic/lm/contract.py and acemusic/lm/conditions.py of the reference
+// the prompt is "[Tags]\n<caption>\n[Lyrics]\n<lyrics>" (as MCP music sends it) or a caption alone (an instrumental)
+// step_prompt() runs the text stages, step_gen() makes one music token, so a frame is 1/25 s of the song
+class ace_gen_audio_pipeline : public mtmd_gen_audio_pipeline {
+public:
+    ace_gen_audio_pipeline(llama_context * lctx, mtmd_context * mctx) : mtmd_gen_audio_pipeline(lctx, mctx) {
+        tok_music0 = single_token("<|00000|>");
+        tok_music1 = single_token("<|32767|>");
+        tok_think  = single_token("</think>");
+        tok_im_end = single_token("<|im_end|>");
+        tok_eot    = single_token("<|endoftext|>");
+    }
+
+    bool supports_flow_steps() const override { return true; }
+    // the pipeline samples every stage with its own rule
+    bool uses_sampled() const override { return false; }
+    // step_gen() stops at the length of the plan or the caller's limit
+    int32_t max_frames() const override { return 0; }
+
+    bool check_context() const override {
+        if (tok_music0 == LLAMA_TOKEN_NULL || tok_music1 - tok_music0 + 1 != n_music_vocab || tok_think == LLAMA_TOKEN_NULL ||
+            tok_im_end == LLAMA_TOKEN_NULL || tok_eot == LLAMA_TOKEN_NULL || tok_eot >= tok_music0) {
+            LOG_ERR("mtmd_helper_gen_audio: the vocab of the backbone has no ace_music tokens\n");
+            return false;
+        }
+        return true;
+    }
+
+    void reset() override {
+        seq_id = 0;
+        seed = 0;
+        caption.clear();
+        lyrics.clear();
+        chat.clear();
+        user.clear();
+        max_seconds = max_song_seconds;
+        music_temp = -1.0f;
+        music_top_k = 0;
+        music_top_p = 0.0f;
+        flow_steps = 0;
+        decoded.clear();
+        pending.clear();
+        n_prefilled = 0;
+        stage = STAGE_PLAN;
+        stage_ids.clear();
+        stage_text.clear();
+        attempt = 0;
+        next_tok = LLAMA_TOKEN_NULL;
+        plan.clear();
+        music_limit = 0;
+        n_music = 0;
+        music_done = false;
+        closed = false;
+        failed = false;
+        t_stage = 0;
+        audio_pcm.clear();
+        out_buf.clear();
+        stream = false;
+        pcm_sent = 0;
+        wav_header_sent = false;
+        gen_state.reset();
+    }
+
+    int32_t set_input(const mtmd_helper_gen_audio_inp * inp) override {
+        reset();
+        seq_id     = inp->seq_id;
+        out_type   = inp->out_type;
+        stream     = inp->stream;
+        music_temp = inp->temp;
+        music_top_k = inp->top_k;
+        music_top_p = inp->top_p;
+        flow_steps = inp->flow_steps;
+        // one seed for every stage and the DiT noise, so a fixed seed always gives the same song
+        seed = inp->seed == UINT32_MAX ? std::random_device{}() & 0x7fffffff : inp->seed;
+        if (!init_gen_state((uint32_t) seed)) {
+            return 1;
+        }
+        if (inp->n_frames_max > 0) {
+            max_seconds = std::min(max_seconds, inp->n_frames_max / (double) frame_rate);
+        }
+
+        split_prompt(std::string(inp->prompt, inp->prompt_len), caption, lyrics);
+        if (caption.empty()) {
+            LOG_ERR("mtmd_helper_gen_audio: ace_music needs a caption (\"[Tags]\\n<caption>\\n[Lyrics]\\n<lyrics>\")\n");
+            return 1;
+        }
+        user = user_prompt(caption, lyrics);
+        chat = chat_prompt(user, true);
+
+        llama_memory_t mem = llama_get_memory(lctx);
+        if (!llama_memory_seq_rm(mem, seq_id, 0, -1)) {
+            LOG_ERR("mtmd_helper_gen_audio: cannot reset the sequence\n");
+            return 1;
+        }
+        begin_stage(STAGE_PLAN, chat);
+        if ((int64_t) pending.size() + plan_limit > (int64_t) llama_n_ctx_seq(lctx)) {
+            LOG_ERR("mtmd_helper_gen_audio: the prompt does not fit in the context\n");
+            return 1;
+        }
+        return 0;
+    }
+
+    // the plan and the score: a token per call once the stage prompt is in
+    int32_t step_prompt(int32_t n_batch) override {
+        GGML_ASSERT(n_batch > 0);
+        if (failed) {
+            return -1;
+        }
+        if (n_prefilled < pending.size()) {
+            const int32_t n = (int32_t) std::min((size_t) n_batch, pending.size() - n_prefilled);
+            const bool last = n_prefilled + n == pending.size();
+            if (!decode_tokens(pending.data() + n_prefilled, n, last, last && stage == STAGE_MUSIC)) {
+                return -1;
+            }
+            n_prefilled += n;
+            if (!last) {
+                return 1;
+            }
+            next_tok = sample_token(llama_get_logits_ith(lctx, -1));
+            // the music tokens are the frames of step_gen()
+            return stage == STAGE_MUSIC ? 0 : 1;
+        }
+        if (!step_text()) {
+            failed = true;
+            return -1;
+        }
+        return 1;
+    }
+
+    int32_t step_gen(llama_token sampled, const float * h_state_in, const float ** h_state_out, bool * out_stop) override {
+        GGML_UNUSED(sampled);
+        GGML_UNUSED(h_state_in);
+        *h_state_out = nullptr;
+        *out_stop    = false;
+        if (music_done) {
+            *out_stop = true;
+            return 0;
+        }
+        const llama_token tok = next_tok;
+        if (tok < tok_music0 || tok > tok_music1) {
+            // an end token
+            music_done = true;
+            log_stage("music", "end token");
+            *out_stop = true;
+            return n_music > 0 ? 0 : 1;
+        }
+        stage_ids.push_back(tok);
+        n_music++;
+        if (!feed_music(tok - tok_music0)) {
+            return 1;
+        }
+        *h_state_out = h_dummy();
+        if (n_music >= music_limit || decoded.size() + 2 > (size_t) llama_n_ctx_seq(lctx)) {
+            music_done = true;
+            log_stage("music", n_music >= music_limit ? "length" : "context full");
+            *out_stop = true;
+            return 0;
+        }
+        if (!decode_tokens(&tok, 1, true)) {
+            return 1;
+        }
+        next_tok = sample_token(llama_get_logits_ith(lctx, -1));
+        return 0;
+    }
+
+    int32_t get_output(int32_t * out_sample_rate, const char ** out_data, size_t * out_data_len, int64_t * out_n_samples) override {
+        *out_sample_rate = info.sample_rate;
+        const uint16_t n_ch = (uint16_t) info.n_channels;
+
+        if (!stream) {
+            if (flush() != 0) {
+                return 1;
+            }
+            if (out_n_samples) {
+                *out_n_samples = (int64_t) (audio_pcm.size() / n_ch);
+            }
+            if (out_type == MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM) {
+                *out_data     = (const char *) audio_pcm.data();
+                *out_data_len = audio_pcm.size() * sizeof(float);
+                return 0;
+            }
+            out_buf.clear();
+            if (!write_wav16(out_buf, audio_pcm, info.sample_rate, n_ch)) {
+                LOG_ERR("mtmd_helper_gen_audio: output too large for WAV\n");
+                return 1;
+            }
+            *out_data     = out_buf.data();
+            *out_data_len = out_buf.size();
+            return 0;
+        }
+
+        const size_t n_new = audio_pcm.size() - pcm_sent;
+        if (out_n_samples) {
+            *out_n_samples = (int64_t) (n_new / n_ch);
+        }
+        if (out_type == MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM) {
+            *out_data     = (const char *) (audio_pcm.data() + pcm_sent);
+            *out_data_len = n_new * sizeof(float);
+            pcm_sent = audio_pcm.size();
+            return 0;
+        }
+        out_buf.clear();
+        if (!wav_header_sent) {
+            write_wav16_header(out_buf, UINT32_MAX, info.sample_rate, n_ch);
+            wav_header_sent = true;
+        }
+        append_wav16_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
+        pcm_sent = audio_pcm.size();
+        *out_data     = out_buf.data();
+        *out_data_len = out_buf.size();
+        return 0;
+    }
+
+    // the song ends here: the last windows and the rest of the crossfade
+    int32_t flush() override {
+        if (closed) {
+            return 0;
+        }
+        if (n_music == 0) {
+            LOG_ERR("mtmd_helper_gen_audio: ace_music stopped before the first music token\n");
+            return 1;
+        }
+        closed = true;
+        return feed_music(-1) ? 0 : 1;
+    }
+
+private:
+    enum stage_type { STAGE_PLAN, STAGE_ABC, STAGE_MUSIC };
+
+    // sampling of each stage, see SAMPLING_DEFAULTS in acemusic/options.py of the reference
+    struct stage_recipe {
+        double temp;
+        int    top_k;
+        double top_p;
+        double penalty; // a logit among the last `window` tokens of the stage is divided (> 0) or multiplied (< 0) by it per occurrence
+        int    window;
+    };
+    static constexpr stage_recipe recipes[3] = {
+        { 1.0, 30,  0.9,  1.0,   0   },
+        { 0.7, 30,  0.9,  1.005, 100 },
+        { 1.0, 100, 0.95, 1.2,   50  },
+    };
+
+    static constexpr int32_t n_music_vocab    = 32768;
+    static constexpr int32_t frame_rate       = 25;
+    static constexpr int32_t plan_limit       = 1024;
+    static constexpr int32_t abc_limit        = 8192;
+    static constexpr double  max_song_seconds = 600.0;
+    static constexpr double  min_plan_seconds = 30.0; // the floor of a length the model plans itself
+    static constexpr int32_t max_attempts     = 5;    // plans that do not parse are written again with the next seed
+    static constexpr uint64_t retry_stride    = 1000003;
+    static constexpr int32_t n_cap_max        = 512;  // DiT condition tokens, see format_condition()
+    static constexpr int32_t n_lyr_max        = 2048;
+
+    llama_token single_token(const char * text) const {
+        llama_token buf[4];
+        const int32_t n = llama_tokenize(vocab, text, (int32_t) strlen(text), buf, 4, false, true);
+        return n == 1 ? buf[0] : LLAMA_TOKEN_NULL;
+    }
+
+    std::vector<llama_token> tokenize(const std::string & text) const {
+        std::vector<llama_token> out(text.size() + 16);
+        int32_t n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), out.data(), (int32_t) out.size(), false, true);
+        if (n < 0) {
+            out.resize((size_t) -n);
+            n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), out.data(), (int32_t) out.size(), false, true);
+        }
+        out.resize((size_t) std::max(n, 0));
+        return out;
+    }
+
+    std::string piece(llama_token tok) const {
+        char buf[256];
+        const int32_t n = llama_token_to_piece(vocab, tok, buf, sizeof(buf), 0, true);
+        return n > 0 ? std::string(buf, (size_t) n) : std::string();
+    }
+
+    const float * h_dummy() {
+        h_zero.resize((size_t) n_embd, 0.0f);
+        return h_zero.data();
+    }
+
+    static std::string trim(const std::string & s) {
+        size_t b = 0, e = s.size();
+        while (b < e && isspace((unsigned char) s[b])) {
+            b++;
+        }
+        while (e > b && isspace((unsigned char) s[e - 1])) {
+            e--;
+        }
+        return s.substr(b, e - b);
+    }
+
+    static std::string lower(std::string s) {
+        for (auto & c : s) {
+            c = (char) tolower((unsigned char) c);
+        }
+        return s;
+    }
+
+    // the first n code points
+    static std::string utf8_prefix(const std::string & s, size_t n) {
+        size_t i = 0, count = 0;
+        while (i < s.size() && count < n) {
+            const unsigned char c = (unsigned char) s[i];
+            i += c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+            count++;
+        }
+        return s.substr(0, std::min(i, s.size()));
+    }
+
+    static void split_prompt(const std::string & text, std::string & cap, std::string & lyr) {
+        const size_t t = text.find("[Tags]");
+        const size_t l = text.find("[Lyrics]");
+        if (t == std::string::npos || l == std::string::npos || l < t) {
+            cap = trim(text);
+            lyr.clear();
+            return;
+        }
+        cap = trim(text.substr(t + 6, l - t - 6));
+        lyr = trim(text.substr(l + 8));
+    }
+
+    // a line of section tags only, such as "[verse]" or "[00:12][chorus]"
+    static bool is_tag_line(const std::string & line) {
+        size_t i = 0;
+        bool any = false;
+        while (i < line.size()) {
+            if (isspace((unsigned char) line[i])) {
+                i++;
+                continue;
+            }
+            if (line[i] != '[') {
+                return false;
+            }
+            const size_t e = line.find(']', i + 1);
+            if (e == std::string::npos || e == i + 1) {
+                return false;
+            }
+            any = true;
+            i = e + 1;
+        }
+        return any;
+    }
+
+    // see prepare_user_prompt() and is_instrumental_lyric() of the reference
+    static std::string user_prompt(const std::string & cap, const std::string & lyr) {
+        std::string norm;
+        bool instrumental = true;
+        size_t start = 0;
+        while (start <= lyr.size()) {
+            size_t end = lyr.find('\n', start);
+            if (end == std::string::npos) {
+                end = lyr.size();
+            }
+            const std::string line = trim(lyr.substr(start, end - start));
+            if (!norm.empty() || start > 0) {
+                norm += "\n";
+            }
+            norm += line;
+            if (!line.empty() && !is_tag_line(line)) {
+                instrumental = false;
+            }
+            start = end + 1;
+        }
+        if (instrumental) {
+            norm = "[Instrumental]";
+        }
+        return utf8_prefix("# Caption\n" + cap + "\n\n# Lyric\n" + norm + "\n", 4096);
+    }
+
+    static std::string chat_prompt(const std::string & usr, bool use_abc) {
+        return "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n"
+               "<|im_start|>user\n" + usr + "\n\n# Reference\nnone\nuse_abc: " + (use_abc ? "true" : "false") + "<|im_end|>\n"
+               "<|im_start|>assistant\n";
+    }
+
+    // the prompt of a stage: what extends the decoded tokens is decoded, anything else starts the sequence over
+    // (the recurrent layers cannot roll back)
+    void begin_stage(stage_type s, const std::string & prefix) {
+        std::vector<llama_token> full = tokenize(prefix);
+        const bool extends = full.size() > decoded.size() && std::equal(decoded.begin(), decoded.end(), full.begin());
+        if (!extends) {
+            llama_memory_seq_rm(llama_get_memory(lctx), seq_id, 0, -1);
+            decoded.clear();
+        }
+        pending.assign(full.begin() + (ptrdiff_t) decoded.size(), full.end());
+        n_prefilled = 0;
+        stage = s;
+        stage_ids.clear();
+        stage_text.clear();
+        next_tok = LLAMA_TOKEN_NULL;
+        const uint64_t stage_seed = s == STAGE_PLAN ? seed + (uint64_t) attempt * retry_stride : seed + (s == STAGE_MUSIC ? 1 : 0);
+        rng.seed(stage_seed);
+        t_stage = ggml_time_us();
+    }
+
+    // the server turns the embeddings on for a TTS slot, which makes every token of a batch an output row:
+    // a prompt chunk decodes without them, single tokens keep them (a switch costs a graph reserve);
+    // embd: the server reads the embeddings of the last token after the last prompt step
+    bool decode_tokens(const llama_token * toks, int32_t n, bool logits, bool embd = false) {
+        if (embd && n > 1) {
+            return decode_tokens(toks, n - 1, false) && decode_tokens(toks + n - 1, 1, logits);
+        }
+        const bool embd_off = n > 1 || !logits;
+        llama_batch_ext_ptr batch(llama_batch_ext_init(lctx));
+        if (!batch_set_tokens(batch.get(), toks, n, (llama_pos) decoded.size(), seq_id)) {
+            return false;
+        }
+        if (logits) {
+            llama_batch_ext_set_output_logits(batch.get(), n - 1, true);
+        }
+        if (embd_off) {
+            llama_set_embeddings(lctx, false);
+        }
+        const bool ok = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+        if (embd_off) {
+            llama_set_embeddings(lctx, true);
+        }
+        if (!ok) {
+            LOG_ERR("mtmd_helper_gen_audio: decode failed\n");
+            return false;
+        }
+        decoded.insert(decoded.end(), toks, toks + n);
+        return true;
+    }
+
+    // the stage's distribution and one draw, see distribution() in acemusic-lm.cpp of the reference:
+    // its vocabulary (the music stage: the music tokens and the end tokens; the plan: all but the music tokens;
+    // the score: text only), the window penalty, then temperature, top-k and top-p
+    llama_token sample_token(const float * logits) {
+        stage_recipe r = recipes[stage];
+        // the request's temperature, top-k and top-p apply to the music tokens
+        if (stage == STAGE_MUSIC) {
+            r.temp  = music_temp >= 0.0f ? music_temp : r.temp;
+            r.top_k = music_top_k > 0 ? music_top_k : r.top_k;
+            r.top_p = music_top_p > 0.0f ? music_top_p : r.top_p;
+        }
+        std::vector<std::pair<llama_token, float>> penalized;
+        if (r.window > 0 && r.penalty != 1.0) {
+            const size_t from = stage_ids.size() > (size_t) r.window ? stage_ids.size() - r.window : 0;
+            for (size_t i = from; i < stage_ids.size(); i++) {
+                const llama_token id = stage_ids[i];
+                if (std::find_if(penalized.begin(), penalized.end(), [&](const auto & e) { return e.first == id; }) != penalized.end()) {
+                    continue;
+                }
+                const double factor = std::pow(r.penalty, (double) std::count(stage_ids.begin() + (ptrdiff_t) from, stage_ids.end(), id));
+                penalized.emplace_back(id, (float) (logits[id] < 0 ? logits[id] * factor : logits[id] / factor));
+            }
+        }
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        const size_t  top_k   = (size_t) (r.top_k > 0 ? r.top_k : n_vocab);
+        std::vector<std::pair<float, llama_token>> heap;
+        heap.reserve(top_k + 1);
+        auto offer = [&](llama_token id) {
+            float value = logits[id];
+            if (heap.size() == top_k && value <= heap.front().first) {
+                return;
+            }
+            for (const auto & e : penalized) {
+                if (e.first == id) {
+                    value = e.second;
+                }
+            }
+            if (heap.size() < top_k) {
+                heap.emplace_back(value, id);
+                std::push_heap(heap.begin(), heap.end(), std::greater<>());
+            } else if (value > heap.front().first) {
+                std::pop_heap(heap.begin(), heap.end(), std::greater<>());
+                heap.back() = { value, id };
+                std::push_heap(heap.begin(), heap.end(), std::greater<>());
+            }
+        };
+        if (stage == STAGE_MUSIC) {
+            for (llama_token id = tok_music0; id <= tok_music1; id++) {
+                offer(id);
+            }
+            offer(tok_eot);
+            offer(tok_im_end);
+        } else {
+            const llama_token blocked = stage == STAGE_PLAN ? tok_music0 : tok_eot;
+            for (llama_token id = 0; id < blocked; id++) {
+                offer(id);
+            }
+            for (llama_token id = tok_music1 + 1; id < n_vocab; id++) {
+                offer(id);
+            }
+        }
+        std::sort(heap.begin(), heap.end(), std::greater<>());
+        if (r.temp <= 0.0) {
+            return heap[0].second;
+        }
+        std::vector<double> p(heap.size());
+        double total = 0.0;
+        for (size_t i = 0; i < heap.size(); i++) {
+            p[i] = std::exp(((double) heap[i].first - heap[0].first) / r.temp);
+            total += p[i];
+        }
+        // top-p: the smallest set of most likely tokens whose probability reaches top_p
+        double kept = 0.0;
+        size_t size = 0;
+        while (size < p.size() && kept < r.top_p * total) {
+            kept += p[size++];
+        }
+        double point = std::uniform_real_distribution<double>(0.0, 1.0)(rng) * kept;
+        for (size_t i = 0; i < size; i++) {
+            point -= p[i];
+            if (point < 0) {
+                return heap[i].second;
+            }
+        }
+        return heap[size - 1].second;
+    }
+
+    void log_stage(const char * name, const char * reason) const {
+        const double s = (ggml_time_us() - t_stage) / 1e6;
+        LOG_INF("mtmd_helper_gen_audio: ace_music %s stage ended (%s): %zu tokens in %.2f s\n", name, reason, stage_ids.size(), s);
+    }
+
+    // one token of a text stage
+    bool step_text() {
+        const llama_token tok = next_tok;
+        const bool stop = tok == tok_eot || tok == tok_im_end || (stage == STAGE_PLAN && tok == tok_think);
+        if (stage == STAGE_PLAN && tok == tok_think) {
+            stage_ids.push_back(tok);
+            stage_text += piece(tok);
+        }
+        if (stop) {
+            return end_stage(false);
+        }
+        stage_ids.push_back(tok);
+        stage_text += piece(tok);
+        if (stage == STAGE_ABC && stage_text.find("</abc>") != std::string::npos) {
+            stage_text.resize(stage_text.find("</abc>") + 6);
+            return end_stage(true);
+        }
+        const int32_t limit = stage == STAGE_PLAN ? plan_limit : abc_limit;
+        if ((int32_t) stage_ids.size() >= limit || decoded.size() + 2 > (size_t) llama_n_ctx_seq(lctx)) {
+            return end_stage(false);
+        }
+        if (!decode_tokens(&tok, 1, true)) {
+            return false;
+        }
+        next_tok = sample_token(llama_get_logits_ith(lctx, -1));
+        return true;
+    }
+
+    bool end_stage(bool marker) {
+        if (stage == STAGE_PLAN) {
+            log_stage("plan", next_tok == tok_think ? "</think>" : "no </think>");
+            return end_plan();
+        }
+        // the score: complete bars are kept when it was not closed, see run_stages() of the reference
+        log_stage("abc", marker ? "</abc>" : "not closed");
+        std::string score = stage_text;
+        if (!marker) {
+            const std::string complete = completed_abc_prefix(score);
+            if (complete.empty()) {
+                LOG_WRN("mtmd_helper_gen_audio: ace_music score has no complete bar, the music follows the plan alone\n");
+                begin_stage(STAGE_MUSIC, chat_prompt(user, false) + plan + "\n\n");
+                return true;
+            }
+            LOG_WRN("mtmd_helper_gen_audio: ace_music score was not closed, its complete bars are kept\n");
+            score = complete + "\n</abc>";
+        }
+        begin_stage(STAGE_MUSIC, chat + plan + "\n<abc>\n" + score + "\n\n");
+        return true;
+    }
+
+    // a plan that does not parse is written again with the next seed
+    bool retry_plan(const char * why) {
+        if (++attempt >= max_attempts) {
+            LOG_ERR("mtmd_helper_gen_audio: ace_music plan failed %d times (%s)\n", attempt, why);
+            return false;
+        }
+        LOG_WRN("mtmd_helper_gen_audio: ace_music plan %s, writing it again (attempt %d)\n", why, attempt + 1);
+        begin_stage(STAGE_PLAN, chat);
+        return true;
+    }
+
+    bool end_plan() {
+        const size_t close = stage_text.find("</think>");
+        if (close == std::string::npos) {
+            return retry_plan("was not closed");
+        }
+        plan = stage_text.substr(0, close + 8);
+        std::map<std::string, std::string> meta;
+        if (!parse_plan(plan, meta)) {
+            return retry_plan("is not a mapping");
+        }
+        double planned = 0.0;
+        if (!meta.count("duration") || !parse_number(meta["duration"], planned)) {
+            return retry_plan("has no duration");
+        }
+        // the context also holds the plan, the score and the music tokens
+        const int64_t room = (int64_t) llama_n_ctx_seq(lctx) - (int64_t) decoded.size() - 64 - abc_limit;
+        const double maximum = std::min(max_seconds, (double) room / frame_rate);
+        if (maximum * frame_rate < 2) {
+            LOG_ERR("mtmd_helper_gen_audio: the context has no room for the music tokens\n");
+            return false;
+        }
+        double duration = std::max(min_plan_seconds, std::min(planned, max_song_seconds));
+        duration = std::min(duration, maximum);
+        if (duration != planned) {
+            // a plan longer than the song may be is shortened to the maximum
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%.15g", duration);
+            replace_plan_field(plan, "duration", buf);
+        }
+        music_limit = (int64_t) std::floor(maximum * frame_rate);
+        LOG_INF("mtmd_helper_gen_audio: ace_music plan:\n%s\n", plan.c_str());
+
+        // the DiT condition, see format_condition() of the reference
+        const auto get = [&](const char * key) { return meta.count(key) ? meta[key] : std::string(); };
+        std::string cap = get("caption");
+        if (cap.empty() || lower(cap) == "n/a" || lower(cap) == "none" || lower(cap) == "null") {
+            cap = caption;
+        }
+        std::string ts = meta_text(get("timesignature"));
+        if (ts != "N/A") {
+            const size_t p = ts.find("time signature");
+            if (p != std::string::npos) {
+                ts.erase(p, 14);
+            }
+            ts = trim(ts);
+            if (ts.empty()) {
+                ts = "N/A";
+            }
+        }
+        const std::string cap_text = "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\n" + cap +
+            "\n\n# Metas\n- bpm: " + meta_text(get("bpm")) + "\n- timesignature: " + ts + "\n- keyscale: " + meta_text(get("keyscale")) +
+            "\n- duration: " + std::to_string((int64_t) std::ceil(duration)) + " seconds\n<|endoftext|>\n";
+        const std::string lyr_text = "# Languages\n" + dit_language(get("language")) + "\n\n# Lyric\n" + lyrics + "<|endoftext|>\n";
+        std::vector<llama_token> cap_ids = tokenize(cap_text);
+        std::vector<llama_token> lyr_ids = tokenize(lyr_text);
+        cap_ids.resize(std::min(cap_ids.size(), (size_t) n_cap_max));
+        lyr_ids.resize(std::min(lyr_ids.size(), (size_t) n_lyr_max));
+        std::vector<int32_t> codes(cap_ids.begin(), cap_ids.end());
+        codes.insert(codes.end(), lyr_ids.begin(), lyr_ids.end());
+        mtmd_gen_inp inp = mtmd_gen_inp_default(mctx);
+        inp.type    = MTMD_GEN_PROCESS_TYPE_GEN_CODE;
+        inp.codes   = codes.data();
+        inp.n_codes = codes.size();
+        inp.code0   = (int32_t) cap_ids.size();
+        mtmd_gen_out out{};
+        if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0) {
+            LOG_ERR("mtmd_helper_gen_audio: ace_music condition failed\n");
+            return false;
+        }
+
+        begin_stage(STAGE_ABC, chat + plan + "\n<abc>\n");
+        return true;
+    }
+
+    // the plan is a YAML mapping of plain scalars, a long caption folded over indented lines
+    static bool parse_plan(const std::string & text, std::map<std::string, std::string> & meta) {
+        const size_t b = text.find("<think>");
+        const size_t e = text.find("</think>");
+        const std::string body = text.substr(b == std::string::npos ? 0 : b + 7, e - (b == std::string::npos ? 0 : b + 7));
+        std::string key;
+        size_t start = 0;
+        while (start < body.size()) {
+            size_t end = body.find('\n', start);
+            if (end == std::string::npos) {
+                end = body.size();
+            }
+            const std::string line = body.substr(start, end - start);
+            start = end + 1;
+            if (trim(line).empty()) {
+                continue;
+            }
+            if (!isspace((unsigned char) line[0])) {
+                const size_t colon = line.find(':');
+                if (colon == std::string::npos || colon == 0) {
+                    return false;
+                }
+                key = line.substr(0, colon);
+                for (char c : key) {
+                    if (!isalnum((unsigned char) c) && c != '_') {
+                        return false;
+                    }
+                }
+                meta[key] = trim(line.substr(colon + 1));
+            } else if (!key.empty()) {
+                meta[key] += (meta[key].empty() ? "" : " ") + trim(line);
+            } else {
+                return false;
+            }
+        }
+        for (auto & kv : meta) {
+            std::string & v = kv.second;
+            if (v.size() >= 2 && (v.front() == '"' || v.front() == '\'') && v.back() == v.front()) {
+                v = v.substr(1, v.size() - 2);
+            }
+            if (v == "~" || v == "null" || v == "N/A") {
+                v.clear();
+            }
+        }
+        return !meta.empty();
+    }
+
+    static bool parse_number(const std::string & s, double & out) {
+        if (s.empty()) {
+            return false;
+        }
+        char * end = nullptr;
+        out = strtod(s.c_str(), &end);
+        return end && *end == '\0' && std::isfinite(out);
+    }
+
+    // changes only the value of one top-level field of the plan
+    static void replace_plan_field(std::string & text, const std::string & key, const std::string & value) {
+        const std::string tag = "\n" + key + ":";
+        const size_t p = text.find(tag);
+        if (p == std::string::npos) {
+            const size_t e = text.find("</think>");
+            text.insert(e, key + ": " + value + "\n");
+            return;
+        }
+        size_t v = p + tag.size();
+        while (v < text.size() && text[v] == ' ') {
+            v++;
+        }
+        const size_t eol = text.find('\n', v);
+        text.replace(v, eol - v, value);
+    }
+
+    static std::string meta_text(const std::string & v) {
+        const std::string t = trim(v);
+        return t.empty() || t == "-1" || t == "None" || t == "none" || t == "null" || t == "N/A" ? "N/A" : t;
+    }
+
+    // always one language code: "zxx" for an instrumental, else the plan's first one
+    // (the reference identifies the lyrics' language when the plan has none; this takes "en")
+    std::string dit_language(const std::string & planned) const {
+        std::string words;
+        int depth = 0;
+        for (char c : lyrics) {
+            if (c == '[') {
+                depth++;
+            } else if (c == ']' && depth > 0) {
+                depth--;
+            } else if (depth == 0) {
+                words += c;
+            }
+        }
+        if (trim(words).empty()) {
+            return "zxx";
+        }
+        std::string first = trim(planned.substr(0, planned.find(',')));
+        if (!first.empty() && first != "unknown" && first != "und" && first != "zxx" && first != "None" && first != "none" &&
+            first != "null" && first != "N/A") {
+            return first;
+        }
+        LOG_WRN("mtmd_helper_gen_audio: ace_music plan names no vocal language, the DiT gets \"en\"\n");
+        return "en";
+    }
+
+    // the score through its last bar line, see completed_abc_prefix() of the reference
+    static std::string completed_abc_prefix(const std::string & text) {
+        size_t header_end = std::string::npos;
+        for (size_t p = 0; p < text.size();) {
+            const size_t eol = text.find('\n', p);
+            if (eol == std::string::npos) {
+                break;
+            }
+            if (text.compare(p, 2, "K:") == 0) {
+                header_end = eol + 1;
+                break;
+            }
+            p = eol + 1;
+        }
+        if (header_end == std::string::npos) {
+            return "";
+        }
+        // comments, header fields and quoted chord names can hold bar characters
+        std::string notation = text.substr(header_end);
+        for (size_t p = 0; p < notation.size();) {
+            size_t eol = notation.find('\n', p);
+            if (eol == std::string::npos) {
+                eol = notation.size();
+            }
+            size_t q = p;
+            while (q < eol && isspace((unsigned char) notation[q])) {
+                q++;
+            }
+            if (q < eol && (notation[q] == '%' || (q + 1 < eol && isalpha((unsigned char) notation[q]) && notation[q + 1] == ':'))) {
+                std::fill(notation.begin() + (ptrdiff_t) p, notation.begin() + (ptrdiff_t) eol, ' ');
+            } else {
+                for (size_t i = p; i < eol; i++) {
+                    if (notation[i] == '"') {
+                        const size_t close = notation.find('"', i + 1);
+                        if (close != std::string::npos && close < eol) {
+                            std::fill(notation.begin() + (ptrdiff_t) i, notation.begin() + (ptrdiff_t) close + 1, ' ');
+                            i = close;
+                        }
+                    } else if (notation[i] == '%') {
+                        std::fill(notation.begin() + (ptrdiff_t) i, notation.begin() + (ptrdiff_t) eol, ' ');
+                        break;
+                    }
+                }
+            }
+            p = eol + 1;
+        }
+        size_t boundary = std::string::npos;
+        for (size_t i = 0; i < notation.size();) {
+            size_t n = 0;
+            if (notation[i] == '|') {
+                n = i + 1 < notation.size() && (notation[i + 1] == '|' || notation[i + 1] == ']' || notation[i + 1] == ':') ? 2 : 1;
+            } else if (notation[i] == ':' && i + 1 < notation.size() && notation[i + 1] == '|') {
+                n = 2;
+            }
+            if (n > 0) {
+                boundary = i + n;
+                i += n;
+            } else {
+                i++;
+            }
+        }
+        if (boundary == std::string::npos) {
+            return "";
+        }
+        bool note = false;
+        for (size_t i = 0; i < boundary && !note; i++) {
+            const char c = notation[i];
+            note = (c >= 'A' && c <= 'G') || (c >= 'a' && c <= 'g') || c == 'z' || c == 'Z';
+        }
+        return note ? text.substr(0, header_end + boundary) : "";
+    }
+
+    // a music token into the DiT windows (code < 0 ends the song), the published audio into audio_pcm
+    bool feed_music(int32_t code) {
+        mtmd_gen_inp inp = mtmd_gen_inp_default(mctx);
+        inp.type    = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
+        inp.codes   = code >= 0 ? &code : nullptr;
+        inp.n_codes = code >= 0 ? 1 : 0;
+        if (flow_steps > 0) {
+            inp.n_steps = flow_steps;
+        }
+        mtmd_gen_out out{};
+        if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0) {
+            LOG_ERR("mtmd_helper_gen_audio: ace_music DiT window failed\n");
+            return false;
+        }
+        if (out.n_samples > 0) {
+            audio_pcm.insert(audio_pcm.end(), out.audio, out.audio + out.n_samples);
+        }
+        return true;
+    }
+
+    llama_token tok_music0 = LLAMA_TOKEN_NULL; // <|00000|>
+    llama_token tok_music1 = LLAMA_TOKEN_NULL; // <|32767|>
+    llama_token tok_think  = LLAMA_TOKEN_NULL; // </think>
+    llama_token tok_im_end = LLAMA_TOKEN_NULL;
+    llama_token tok_eot    = LLAMA_TOKEN_NULL; // <|endoftext|>, the first id a score may not use
+
+    llama_seq_id seq_id = 0;
+    uint64_t    seed = 0;
+    std::string caption;
+    std::string lyrics;
+    std::string user;
+    std::string chat;
+    double      max_seconds = max_song_seconds;
+    float       music_temp = -1.0f; // < 0 = the stage default
+    int32_t     music_top_k = 0;    // 0 = the stage default
+    float       music_top_p = 0.0f; // 0 = the stage default
+    int32_t     flow_steps = 0; // 0 = the model default
+    std::vector<llama_token> decoded;   // the tokens of the sequence, by position
+    std::vector<llama_token> pending;   // the rest of the stage prompt
+    size_t      n_prefilled = 0;
+    stage_type  stage = STAGE_PLAN;
+    std::vector<llama_token> stage_ids; // the tokens of the stage so far
+    std::string stage_text;
+    int32_t     attempt = 0;
+    llama_token next_tok = LLAMA_TOKEN_NULL; // sampled, not yet decoded
+    std::string plan;
+    int64_t     music_limit = 0;
+    int64_t     n_music = 0;
+    bool        music_done = false;
+    bool        closed = false;
+    bool        failed = false;
+    int64_t     t_stage = 0;
+    std::mt19937_64 rng;
+    std::vector<float> h_zero;
+
+    mtmd_helper_gen_audio_outtype out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV;
+    bool stream = false;
+    std::vector<float> audio_pcm; // interleaved
+    std::vector<char>  out_buf;
+    size_t pcm_sent        = 0;
+    bool   wav_header_sent = false;
+};
+
 // VoxCPM2: the backbone emits no token, mtmd turns each hidden state into a patch of AudioVAE latents
 // every backbone row also goes through the residual LM inside mtmd, see mtmd_gen_code_voxcpm2()
 class voxcpm2_gen_audio_pipeline : public mtmd_gen_audio_pipeline {
@@ -6963,6 +7859,8 @@ static std::unique_ptr<mtmd_gen_audio_pipeline> make_pipeline(llama_context * lc
             return std::unique_ptr<mtmd_gen_audio_pipeline>(new yue2_gen_audio_pipeline(lctx, mctx));
         case MTMD_GEN_AUDIO_TYPE_MINIMAX_MUSIC3:
             return std::unique_ptr<mtmd_gen_audio_pipeline>(new music3_gen_audio_pipeline(lctx, mctx));
+        case MTMD_GEN_AUDIO_TYPE_ACE_MUSIC:
+            return std::unique_ptr<mtmd_gen_audio_pipeline>(new ace_gen_audio_pipeline(lctx, mctx));
         case MTMD_GEN_AUDIO_TYPE_FISH_S2:
             return std::unique_ptr<mtmd_gen_audio_pipeline>(new fish_s2_gen_audio_pipeline(lctx, mctx));
         case MTMD_GEN_AUDIO_TYPE_MOSHI:

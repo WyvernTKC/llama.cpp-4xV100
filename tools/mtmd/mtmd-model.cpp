@@ -1171,6 +1171,10 @@ struct mtmd_model_loader {
                     {
                         hparams.audio_sample_rate = 44100;
                     } break;
+                case PROJECTOR_TYPE_ACE_MUSIC_GEN:
+                    {
+                        hparams.audio_sample_rate = mtmd_graph_ace_music_gen::sample_rate;
+                    } break;
                 case PROJECTOR_TYPE_DRAMA3_GEN:
                 case PROJECTOR_TYPE_FISH_S2_GEN:
                     {
@@ -1872,6 +1876,7 @@ struct mtmd_model_loader {
             model.proj_type != PROJECTOR_TYPE_CHATTERBOX &&
             model.proj_type != PROJECTOR_TYPE_LONGCAT_NEXT_GEN &&
             model.proj_type != PROJECTOR_TYPE_CHATTERBOX_SPKENC &&
+            model.proj_type != PROJECTOR_TYPE_ACE_MUSIC_GEN &&
             model.proj_type != PROJECTOR_TYPE_YUE2_GEN);
 
         // layers
@@ -3647,6 +3652,171 @@ struct mtmd_model_loader {
                             model.layers.size() != (size_t) hparams.n_layer || r.pos_conv_w->ne[2] * r.pos_conv_w->ne[0] != hparams.n_embd ||
                             r.fc_w->ne[0] != r.enc_out_w->ne[1] + hparams.n_embd) {
                         throw std::runtime_error(mtmd_format("%s: reverb: unexpected codec encoder layout\n", __func__));
+                    }
+                } break;
+            case PROJECTOR_TYPE_ACE_MUSIC_GEN:
+                {
+                    using g = mtmd_graph_ace_music_gen;
+                    auto & a = model.ace;
+                    auto check = [&](ggml_tensor * t, std::initializer_list<int64_t> ne) {
+                        int i = 0;
+                        for (int64_t n : ne) {
+                            if (t->ne[i++] != n) {
+                                throw std::runtime_error(mtmd_format("%s: ace_music: unexpected shape of %s\n", __func__, t->name));
+                            }
+                        }
+                    };
+                    auto load_tower = [&](mtmd_ace_music::tower & t, const char * name, bool text) {
+                        auto tn = [&](int il, const char * suffix) {
+                            return mtmd_format("a.gen.ace.%s.blk.%d.%s", name, il, suffix);
+                        };
+                        for (int il = 0; ; il++) {
+                            ggml_tensor * ln_1 = get_tensor(tn(il, "ln1.weight"), false);
+                            if (ln_1 == nullptr) {
+                                break;
+                            }
+                            mtmd_ace_music::layer l;
+                            l.ln_1     = ln_1;
+                            l.ln_2     = get_tensor(tn(il, "ln2.weight"));
+                            l.ffn_gate = get_tensor(tn(il, "ffn_gate.weight"));
+                            l.ffn_up   = get_tensor(tn(il, "ffn_up.weight"));
+                            l.ffn_down = get_tensor(tn(il, "ffn_down.weight"));
+                            l.q_w      = get_tensor(tn(il, "attn_q.weight"), false);
+                            if (l.q_w) {
+                                l.k_w    = get_tensor(tn(il, "attn_k.weight"));
+                                l.v_w    = get_tensor(tn(il, "attn_v.weight"));
+                                l.o_w    = get_tensor(tn(il, "attn_out.weight"));
+                                l.q_norm = get_tensor(tn(il, "attn_q_norm.weight"));
+                                l.k_norm = get_tensor(tn(il, "attn_k_norm.weight"));
+                                check(l.q_norm, { g::d_head });
+                                if (l.q_w->ne[1] % (2 * g::d_head) != 0 || l.k_w->ne[1] % g::d_head != 0) {
+                                    throw std::runtime_error(mtmd_format("%s: ace_music: unexpected attention heads in %s\n", __func__, name));
+                                }
+                            } else {
+                                l.ssm_qkv   = get_tensor(tn(il, "ssm_qkv.weight"));
+                                l.ssm_z     = get_tensor(tn(il, "ssm_z.weight"));
+                                l.ssm_a     = get_tensor(tn(il, "ssm_a.weight"));
+                                l.ssm_b     = get_tensor(tn(il, "ssm_b.weight"));
+                                l.ssm_out   = get_tensor(tn(il, "ssm_out.weight"));
+                                l.ssm_conv  = get_tensor(tn(il, "ssm_conv.weight"));
+                                l.ssm_dt    = get_tensor(tn(il, "ssm_dt.bias"));
+                                l.ssm_decay = get_tensor(tn(il, "ssm_decay"));
+                                l.ssm_norm  = get_tensor(tn(il, "ssm_norm.weight"));
+                                const int64_t H = l.ssm_dt->ne[0];
+                                check(l.ssm_norm, { g::d_delta });
+                                check(l.ssm_conv, { 3 * g::d_delta * H, g::n_taps });
+                                check(l.ssm_z,    { l.ssm_qkv->ne[0], g::d_delta * H });
+                            }
+                            l.ref_k = get_tensor(tn(il, "ref_k"), false);
+                            if (l.ref_k) {
+                                l.ref_v     = get_tensor(tn(il, "ref_v"));
+                                l.ref_scale = get_tensor(tn(il, "ref_scale"));
+                                const int64_t dim = l.q_w ? g::d_head : g::d_delta;
+                                check(l.ref_k, { dim, 16, l.ln_1->ne[0] / dim });
+                                if (l.ref_k->type != GGML_TYPE_F16 || l.ref_v->type != GGML_TYPE_F16 || ggml_nelements(l.ref_scale) != 1) {
+                                    throw std::runtime_error(mtmd_format("%s: ace_music: unexpected refiner of layer %d\n", __func__, il));
+                                }
+                            }
+                            t.layers.push_back(l);
+                        }
+                        t.norm = get_tensor(mtmd_format("a.gen.ace.%s.norm.weight", name));
+                        if (text) {
+                            t.embd = get_tensor(mtmd_format("a.gen.ace.%s.embd.weight", name));
+                        }
+                        if (t.layers.empty() || t.layers[0].q_w || !t.layers[0].ssm_dt || t.layers[0].ssm_dt->ne[0] != 16) {
+                            throw std::runtime_error(mtmd_format("%s: ace_music: unexpected %s tower\n", __func__, name));
+                        }
+                    };
+                    load_tower(a.dit, "dit", false);
+                    load_tower(a.cap, "cap", true);
+                    load_tower(a.lyr, "lyr", true);
+
+                    a.target_proj_w  = get_tensor("a.gen.ace.target_proj.weight");
+                    a.target_proj_b  = get_tensor("a.gen.ace.target_proj.bias");
+                    a.src_proj_w     = get_tensor("a.gen.ace.src_proj.weight");
+                    a.src_proj_b     = get_tensor("a.gen.ace.src_proj.bias");
+                    a.cap_proj_w     = get_tensor("a.gen.ace.cap_proj.weight");
+                    a.cap_proj_b     = get_tensor("a.gen.ace.cap_proj.bias");
+                    a.lyr_proj_w     = get_tensor("a.gen.ace.lyr_proj.weight");
+                    a.lyr_proj_b     = get_tensor("a.gen.ace.lyr_proj.bias");
+                    a.proj_in_target = get_tensor("a.gen.ace.proj_in_target.weight");
+                    a.proj_in_static = get_tensor("a.gen.ace.proj_in_static.weight");
+                    a.proj_in_b      = get_tensor("a.gen.ace.proj_in.bias");
+                    a.proj_out_w     = get_tensor("a.gen.ace.proj_out.weight");
+                    a.proj_out_b     = get_tensor("a.gen.ace.proj_out.bias");
+                    a.flow_head_w    = get_tensor("a.gen.ace.flow_head.weight");
+                    a.flow_head_b    = get_tensor("a.gen.ace.flow_head.bias");
+                    a.t_embd0_w      = get_tensor("a.gen.ace.t_embd.0.weight");
+                    a.t_embd0_b      = get_tensor("a.gen.ace.t_embd.0.bias");
+                    a.t_embd2_w      = get_tensor("a.gen.ace.t_embd.2.weight");
+                    a.t_embd2_b      = get_tensor("a.gen.ace.t_embd.2.bias");
+                    a.mask_embd      = get_tensor("a.gen.ace.mask_embd.weight");
+                    a.time_embd      = get_tensor("a.gen.ace.time_embd.weight");
+                    a.music_embd     = get_tensor("a.gen.ace.music_embd.weight");
+                    a.music_proj     = get_tensor("a.gen.ace.music_proj.weight");
+                    a.null_vocal     = get_tensor("a.gen.ace.null_vocal");
+                    a.silence        = get_tensor("a.gen.ace.silence");
+
+                    const int64_t n_dit = a.dit.n_embd();
+                    check(a.target_proj_w, { g::n_latent, n_dit });
+                    check(a.src_proj_w,    { g::n_latent, n_dit });
+                    check(a.flow_head_w,   { n_dit, g::n_latent });
+                    check(a.t_embd0_w,     { g::n_time, n_dit });
+                    check(a.mask_embd,     { n_dit, 2 });
+                    check(a.time_embd,     { n_dit });
+                    check(a.proj_in_static, { 3 * n_dit, n_dit });
+                    check(a.music_embd,    { a.music_proj->ne[0], 32768 });
+                    check(a.silence,       { g::n_latent });
+                    check(a.cap_proj_w,    { a.cap.n_embd(), n_dit });
+                    check(a.lyr_proj_w,    { a.lyr.n_embd(), n_dit });
+                    if (ggml_nelements(a.null_vocal) != n_dit || a.silence->type != GGML_TYPE_F32) {
+                        throw std::runtime_error(mtmd_format("%s: ace_music: unexpected DiT inputs\n", __func__));
+                    }
+
+                    auto dn = [&](const char * suffix) {
+                        return mtmd_format("a.gen.ace.dec.%s", suffix);
+                    };
+                    a.dec_act_alpha     = get_tensor(dn("bottleneck.act.alpha"));
+                    a.dec_act_inv_beta  = get_tensor(dn("bottleneck.act.inverse_beta"));
+                    a.dec_act2_alpha    = get_tensor(dn("bottleneck.act2.alpha"));
+                    a.dec_act2_inv_beta = get_tensor(dn("bottleneck.act2.inverse_beta"));
+                    a.dec_conv1_w       = get_tensor(dn("bottleneck.conv1.weight"));
+                    a.dec_conv1_b       = get_tensor(dn("bottleneck.conv1.bias"));
+                    a.dec_conv2_w       = get_tensor(dn("bottleneck.conv2.weight"));
+                    a.dec_conv2_b       = get_tensor(dn("bottleneck.conv2.bias"));
+                    a.dec_shortcut_w    = get_tensor(dn("bottleneck.shortcut.weight"));
+                    a.dec_shortcut_b    = get_tensor(dn("bottleneck.shortcut.bias"));
+                    // (time stride, frequency stride) of the pre-split block and the seven stream blocks
+                    static const int strides[8][2] = { { 1, 1 }, { 2, 2 }, { 2, 2 }, { 1, 2 }, { 1, 2 }, { 1, 4 }, { 1, 2 }, { 1, 2 } };
+                    a.dec.resize(8);
+                    int64_t n_freq = 0;
+                    for (int i = 0; i < 8; i++) {
+                        auto & b = a.dec[i];
+                        b.alpha      = get_tensor(dn(mtmd_format("blk.%d.alpha", i).c_str()));
+                        b.inv_beta   = get_tensor(dn(mtmd_format("blk.%d.inverse_beta", i).c_str()));
+                        b.conv1_w    = get_tensor(dn(mtmd_format("blk.%d.conv1.weight", i).c_str()));
+                        b.conv1_b    = get_tensor(dn(mtmd_format("blk.%d.conv1.bias", i).c_str()));
+                        b.up_w       = get_tensor(dn(mtmd_format("blk.%d.up.weight", i).c_str()));
+                        b.shortcut_w = get_tensor(dn(mtmd_format("blk.%d.shortcut.weight", i).c_str()));
+                        b.bias       = get_tensor(dn(mtmd_format("blk.%d.bias", i).c_str()));
+                        b.stride_t   = strides[i][0];
+                        b.stride_f   = strides[i][1];
+                        const int64_t c_out = b.conv1_w->ne[3];
+                        check(b.conv1_w, { 3, 3 });
+                        check(b.up_w, { b.stride_f > 1 ? 2 : 3, b.stride_t > 1 ? 2 : 3, c_out, c_out * b.stride_f * b.stride_t });
+                        check(b.shortcut_w, { 1, 1, b.conv1_w->ne[2], c_out });
+                        // the snake factors cover the frequency bins of the block input
+                        if (i > 0 && b.alpha->ne[0] != n_freq) {
+                            throw std::runtime_error(mtmd_format("%s: ace_music: unexpected decoder block %d\n", __func__, i));
+                        }
+                        n_freq = b.alpha->ne[0] * b.stride_f;
+                    }
+                    a.dec_out_w = get_tensor(dn("output.weight"));
+                    a.dec_out_b = get_tensor(dn("output.bias"));
+                    check(a.dec_out_w, { 7, 7, a.dec[7].conv1_w->ne[3], 2 });
+                    check(a.dec_conv1_w, { g::n_latent });
+                    if (n_freq != g::fft_size / 2 || a.dec_conv2_w->ne[1] != a.dec[0].alpha->ne[0] * a.dec[0].conv1_w->ne[2]) {
+                        throw std::runtime_error(mtmd_format("%s: ace_music: unexpected decoder layout\n", __func__));
                     }
                 } break;
             case PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN:
@@ -5549,6 +5719,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_ZONOS3_GEN:
         case PROJECTOR_TYPE_YUE2_GEN:
         case PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN:
+        case PROJECTOR_TYPE_ACE_MUSIC_GEN:
         case PROJECTOR_TYPE_FISH_S2_GEN:
         case PROJECTOR_TYPE_VOXCPM2_GEN:
         case PROJECTOR_TYPE_LONGCAT_NEXT_GEN:
@@ -5784,6 +5955,9 @@ int mtmd_model::n_mmproj_embd() const {
             return reverb.code_embd->ne[0];
         case PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN:
             return gen_code_out_embd_w->ne[0];
+        case PROJECTOR_TYPE_ACE_MUSIC_GEN:
+            // nothing is fed back to the LM: the DiT reads the music tokens it sampled
+            return ace.dit.n_embd();
         case PROJECTOR_TYPE_POCKETTTS_SPKENC:
             return spk_proj_w->ne[1];
         case PROJECTOR_TYPE_POCKETTTS_GEN:

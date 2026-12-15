@@ -942,6 +942,63 @@ struct mtmd_graph_music3_gen : mtmd_graph_snake_vae {
 };
 
 //
+// ACE-Music V1 Flash generation, see mtmd_gen_wav_ace() for the solver, the windows and the inverse STFT:
+// FLOW_COND = a text tower: token ids -> encoder rows projected to the backbone width (tower 0: caption, 1: lyrics)
+// FLOW_STEP = one velocity pass of the backbone over [caption, lyrics, vocal reference, time, audio frames]
+// GEN_WAV   = the audio decoder of one chunk: latent frames -> real and imaginary spectra of both channels
+//
+struct mtmd_graph_ace_music_gen : mtmd_graph {
+    mtmd_graph_ace_music_gen(mtmd_subcontext * ctx, const mtmd_image_f32 & img, mtmd_subctx_gen_process gen_process,
+                             int n_rows, int n_cond, int tower)
+        : mtmd_graph(ctx, img), gen_process(gen_process), n_rows(n_rows), n_cond(n_cond), tower(tower) {}
+    ggml_cgraph * build() override;
+
+    static constexpr int   n_latent    = 128;
+    static constexpr int   n_channels  = 2;
+    static constexpr int   sample_rate = 48000;
+    static constexpr int   frame_rate  = 25;
+    static constexpr int   n_frame_samples = sample_rate / frame_rate; // 1920 samples per latent frame
+    static constexpr int   d_head      = 256;   // full attention
+    static constexpr int   n_rot       = 64;    // partial rotary, NEOX pairs
+    static constexpr float rope_theta  = 1e7f;
+    static constexpr int   d_delta     = 128;   // width of a GDN head
+    static constexpr int   n_taps      = 4;     // causal conv of the GDN queries, keys and values
+    static constexpr float norm_eps    = 1e-6f;
+    static constexpr int   n_time      = 256;   // sinusoid of the ODE time
+    static constexpr int   n_cap_max   = 512;   // tokens of the caption text (lm/conditions.py)
+    static constexpr int   n_lyr_max   = 2048;  // tokens of the lyrics text
+
+    // flow solver and streaming windows (dit-generate.h, solver.py, timeline.py)
+    static constexpr int flow_intervals = 16;  // midpoint: two velocity passes per interval
+    static constexpr int win_context    = 256; // frames a window re-renders from the previous one
+    static constexpr int win_hop        = 512; // new frames per window
+    static constexpr int win_frames     = win_context + win_hop;
+    static constexpr int win_redo       = 16;  // re-rendered frames of the overlap that fade into the new ones
+
+    // audio decoder (audio-decoder.h, istft.h)
+    static constexpr int dec_chunk   = 128; // frames of one decoder pass
+    static constexpr int dec_overlap = 32;
+    static constexpr int fft_size    = 4096;
+    static constexpr int fft_hop     = 480;
+
+    mtmd_subctx_gen_process gen_process;
+    int n_rows; // FLOW_COND: text tokens, FLOW_STEP and GEN_WAV: latent frames
+    int n_cond; // FLOW_STEP: caption + lyrics rows
+    int tower;  // FLOW_COND: 0 caption, 1 lyrics
+
+    ggml_tensor * build_tower(const mtmd_ace_music::tower & t, ggml_tensor * x, ggml_tensor * pos, ggml_tensor * mask,
+                              ggml_tensor * rev, ggml_tensor * s0, int64_t prefix);
+    ggml_tensor * build_attn_layer(const mtmd_ace_music::layer & l, ggml_tensor * x, ggml_tensor * pos, ggml_tensor * mask,
+                                   ggml_tensor ** query);
+    ggml_tensor * build_gdn_layer(const mtmd_ace_music::layer & l, ggml_tensor * x, ggml_tensor * s0, ggml_tensor ** query);
+    ggml_tensor * build_dec_block(const mtmd_ace_music::dec_block & b, ggml_tensor * x);
+
+    ggml_cgraph * build_text();
+    ggml_cgraph * build_backbone();
+    ggml_cgraph * build_decoder();
+};
+
+//
 // VoxCPM2 generation, the residual LM runs on a llama_context of the gen state, see mtmd_gen_code_voxcpm2():
 // RES_INP   = backbone row -> FSQ'd hidden state, residual LM input row, stop score
 // GEN_CODE  = LocDiT flow matching with CFG-Zero* -> next patch, then LocEnc -> next backbone input row

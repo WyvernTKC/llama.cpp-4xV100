@@ -96,6 +96,7 @@ add_library(mtmd
             models/reverb.cpp
             models/snake-vae.cpp
             models/music3-gen.cpp
+            models/ace-music-gen.cpp
             models/zonos3-spkenc.cpp
             models/pockettts-seanet.cpp
             models/pockettts-spkenc.cpp

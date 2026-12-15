@@ -336,6 +336,9 @@ struct mtmd_helper_gen_audio_inp {
     // default: 0 = the model's own; other models reject non-default values
     int32_t flow_steps;
 
+    // > 0: the caller's frame limit (n_predict), for models that plan the length of what they make (e.g. ACE-Music); 0 = none
+    int32_t n_frames_max;
+
     enum mtmd_helper_gen_audio_outtype out_type;
 };
 

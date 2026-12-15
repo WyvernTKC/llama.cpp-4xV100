@@ -1132,6 +1132,106 @@ struct mtmd_music3 {
     std::vector<mtmd_layer> dit;
 };
 
+// ace_music: flow-matching DiT and spectral audio decoder, see tools/mtmd/models/ace-music-gen.cpp
+// the DiT is three towers of Qwen3.5 layers: caption (a.gen.ace.cap.*), lyrics (a.gen.ace.lyr.*) and the backbone (a.gen.ace.dit.*)
+struct mtmd_ace_music {
+    struct layer {
+        ggml_tensor * ln_1     = nullptr; // zero-centred RMS norms, stored as 1 + weight
+        ggml_tensor * ln_2     = nullptr;
+        ggml_tensor * ffn_gate = nullptr;
+        ggml_tensor * ffn_up   = nullptr;
+        ggml_tensor * ffn_down = nullptr;
+
+        // full attention with an output gate (q_w yields the query and the gate of each head), null in a GDN layer
+        ggml_tensor * q_w    = nullptr;
+        ggml_tensor * k_w    = nullptr;
+        ggml_tensor * v_w    = nullptr;
+        ggml_tensor * o_w    = nullptr;
+        ggml_tensor * q_norm = nullptr;
+        ggml_tensor * k_norm = nullptr;
+
+        // gated delta net
+        ggml_tensor * ssm_qkv   = nullptr;
+        ggml_tensor * ssm_z     = nullptr;
+        ggml_tensor * ssm_a     = nullptr;
+        ggml_tensor * ssm_b     = nullptr;
+        ggml_tensor * ssm_out   = nullptr;
+        ggml_tensor * ssm_conv  = nullptr; // [channels, taps]
+        ggml_tensor * ssm_dt    = nullptr;
+        ggml_tensor * ssm_decay = nullptr; // -exp(A_log)
+        ggml_tensor * ssm_norm  = nullptr;
+
+        // refiner of the backbone: the audio rows also attend to 16 learned key / value rows per head
+        ggml_tensor * ref_k     = nullptr; // [head_dim, 16, heads]
+        ggml_tensor * ref_v     = nullptr;
+        ggml_tensor * ref_scale = nullptr;
+    };
+
+    struct tower {
+        std::vector<layer> layers;
+        ggml_tensor * norm = nullptr;
+        ggml_tensor * embd = nullptr; // token embeddings of a text tower
+
+        int64_t n_embd() const { return norm->ne[0]; }
+    };
+
+    tower dit;
+    tower cap;
+    tower lyr;
+
+    ggml_tensor * target_proj_w  = nullptr; // noisy latent
+    ggml_tensor * target_proj_b  = nullptr;
+    ggml_tensor * src_proj_w     = nullptr; // source latent
+    ggml_tensor * src_proj_b     = nullptr;
+    ggml_tensor * cap_proj_w     = nullptr;
+    ggml_tensor * cap_proj_b     = nullptr;
+    ggml_tensor * lyr_proj_w     = nullptr;
+    ggml_tensor * lyr_proj_b     = nullptr;
+    ggml_tensor * proj_in_target = nullptr; // input projection, the part of the target embedding
+    ggml_tensor * proj_in_static = nullptr; // ... and of the source, mask and time embeddings
+    ggml_tensor * proj_in_b      = nullptr;
+    ggml_tensor * proj_out_w     = nullptr;
+    ggml_tensor * proj_out_b     = nullptr;
+    ggml_tensor * flow_head_w    = nullptr;
+    ggml_tensor * flow_head_b    = nullptr;
+    ggml_tensor * t_embd0_w      = nullptr; // sinusoid -> linear -> silu -> linear
+    ggml_tensor * t_embd0_b      = nullptr;
+    ggml_tensor * t_embd2_w      = nullptr;
+    ggml_tensor * t_embd2_b      = nullptr;
+    ggml_tensor * mask_embd      = nullptr;
+    ggml_tensor * time_embd      = nullptr; // marks every fifth frame
+    ggml_tensor * music_embd     = nullptr; // one row per music token
+    ggml_tensor * music_proj     = nullptr;
+    ggml_tensor * null_vocal     = nullptr; // the vocal reference token, always the null one
+    ggml_tensor * silence        = nullptr; // [128, rows], source latent of every frame
+
+    // decoder: 1-D bottleneck, pre-split block, seven upsampling blocks run once per stereo channel, output conv
+    struct dec_block {
+        ggml_tensor * alpha      = nullptr; // snake factors, one per frequency bin
+        ggml_tensor * inv_beta   = nullptr;
+        ggml_tensor * conv1_w    = nullptr;
+        ggml_tensor * conv1_b    = nullptr;
+        ggml_tensor * up_w       = nullptr; // transposed conv as a plain one, one output channel per phase
+        ggml_tensor * shortcut_w = nullptr; // 1x1
+        ggml_tensor * bias       = nullptr; // upsampling + shortcut bias
+        int stride_t = 1;
+        int stride_f = 1;
+    };
+    ggml_tensor * dec_act_alpha     = nullptr;
+    ggml_tensor * dec_act_inv_beta  = nullptr;
+    ggml_tensor * dec_act2_alpha    = nullptr;
+    ggml_tensor * dec_act2_inv_beta = nullptr;
+    ggml_tensor * dec_conv1_w       = nullptr;
+    ggml_tensor * dec_conv1_b       = nullptr;
+    ggml_tensor * dec_conv2_w       = nullptr;
+    ggml_tensor * dec_conv2_b       = nullptr;
+    ggml_tensor * dec_shortcut_w    = nullptr;
+    ggml_tensor * dec_shortcut_b    = nullptr;
+    std::vector<dec_block> dec;
+    ggml_tensor * dec_out_w         = nullptr;
+    ggml_tensor * dec_out_b         = nullptr;
+};
+
 // reverb gen: code tables and heads, the codec decoder is mtmd_model::snake_vae
 // reverb spkenc: DAC encoder, HuBERT (mtmd_model::layers), semantic encoder, RVQ
 struct mtmd_reverb {
@@ -1570,6 +1670,7 @@ struct mtmd_model {
     mtmd_yue2 yue2;
     mtmd_voxcpm2 voxcpm2;
     mtmd_music3 music3;
+    mtmd_ace_music ace;
     mtmd_reverb reverb;
     mtmd_snake_vae snake_vae; // yue2, minimax_music3, reverb
     mtmd_tiny_voca tiny_voca;

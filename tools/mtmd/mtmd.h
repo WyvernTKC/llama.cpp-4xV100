@@ -496,6 +496,7 @@ enum mtmd_gen_audio_type {
     MTMD_GEN_AUDIO_TYPE_VOXCPM2,
     MTMD_GEN_AUDIO_TYPE_LONGCAT_NEXT,
     MTMD_GEN_AUDIO_TYPE_REVERB,
+    MTMD_GEN_AUDIO_TYPE_ACE_MUSIC,
 };
 
 struct mtmd_gen_audio_info {
@@ -532,6 +533,8 @@ enum mtmd_gen_process_type {
                                     // for lfm3a, this is the codec decoder + ISTFT, n_codes == 0 flushes the tail
                                     // for yue2, this is one VAE pass, the caller splits a long song into tiles
                                     // for minimax_music3, this is one window: flow matching + vocoder
+                                    // for ace_music, GEN_CODE sets the text condition of a new song and GEN_WAV
+                                    //   takes its music tokens, see mtmd_gen_inp
 };
 
 struct mtmd_gen_inp {
@@ -572,6 +575,12 @@ struct mtmd_gen_inp {
 
     // flow matching: steps of the ODE solver, <= 0 = model default (yue2 GEN_CODE: 32, minimax_music3 GEN_WAV: 30, voxcpm2 GEN_CODE: 10)
     int32_t n_steps;
+
+    // ace_music GEN_CODE: codes = the caption tokens, then the lyrics tokens (LM vocabulary), code0 = caption tokens;
+    //                    starts a new song, its seed is the seed of the state
+    // ace_music GEN_WAV: codes = the next music tokens of the song (0..32767, one per latent frame), n_codes == 0 ends
+    //                    it; renders the windows that are ready and returns the samples that became stable (may be
+    //                    none); n_steps = intervals of the midpoint solver (default 16)
 
     // minimax_music3 GEN_CODE: feats holds the backbone hidden rows, cond then uncond with guidance
     // classifier-free guidance scale, <= 0 = model default (minimax_music3 residual codes: 1.5, voxcpm2 GEN_CODE: 2.0)
