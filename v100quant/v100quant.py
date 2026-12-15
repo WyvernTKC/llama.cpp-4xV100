@@ -71,10 +71,11 @@ Stages (each one records its result in <work>/state.json and is skipped on a rer
            inputs of both over the same calibration chunks, fit each layer's router to the teacher's routing distribution
            (router_fit.py), patch only those F32 tensors, KLD again. No size or speed change.
   gptq     (default on, --no-gptq; after build and router) arm-calibrated GPTQ (gptq.py): dump the file's own FFN inputs and router
-           logits over --gptq-chunks calibration chunks, then re-round, with error feedback in llama-quantize's own block
-           formats, the Q4_1 gate/up of the routed experts and every tensor of the dense glu groups (shared experts).
-           The routed down keeps its blocks (GPTQ there raised the 99.9% tail +35%), and Q8_0 experts are not touched
-           (worse on every Q8_0 variant). KLD again; the result is kept only if the score improves and no guard
+           logits over every chunk of the calibration text (--gptq-chunks, capped by free disk), then re-round, with
+           error feedback in llama-quantize's own block formats, the Q4_1 / Q5_0 gate, up and down of the routed experts
+           (--gptq-down) and every tensor of the dense glu groups (shared experts). Q8_0 experts are not touched
+           (worse on every Q8_0 variant). The routed down needs the large calibration set: from 24-40 chunks GPTQ there
+           raised the 99.9% tail +35%; from all 164 (Qwen4 r4, 12-15) it is the part that gains. KLD again; the result is kept only if the score improves and no guard
            rises by more than --guard-gap. Skipped for files without Q4_1 experts. Ornith-1.5 / Qwen4-35B
            all-Q4_1: KLD mean -8.0% / -9.5%, 99.9% flat, about 4 min on 4 V100; Qwen4-35B k09s mix with exact scales:
            TV -0.134 of the gap vs neither. Needs torch + numba in --gptq-python ($V100QUANT_TORCH_PYTHON; skipped
@@ -3013,13 +3014,50 @@ def gptq_device(args, env):
     return "cpu"
 
 
+def gptq_chunks(args, model, where, copies=1):
+    """the chunk count for the GPTQ dump: --gptq-chunks, or with 0 every chunk of the calibration text (llama-router-dump
+    caps the count at what the text holds), at most what fits in 80% of the free space at where. A chunk is 2048 tokens
+    of FFN input (n_embd floats) and router logits (n_expert floats) for every layer; copies = 2 with the QEP teacher
+    dump beside it."""
+    r = GGUFReader(model, "r")
+    arch = r.fields["general.architecture"].contents()
+
+    def meta(key):
+        f = r.fields.get(f"{arch}.{key}")
+        return int(f.contents()) if f is not None else 0
+    per = copies * 2048 * 4 * meta("block_count") * (meta("embedding_length") + meta("expert_count"))
+    fit = int(0.8 * shutil.disk_usage(where).free // max(per, 1))
+    want = args.gptq_chunks or 1 << 20
+    if fit < 1:
+        sys.exit(f"gptq: no room for one calibration chunk of the dump ({per / 2**30:.2f} GiB) in {where}")
+    return min(want, fit)
+
+
+def dump_report(logf, requested, asked):
+    """log how many calibration chunks llama-router-dump used (its log), and why fewer than the text holds: requested is
+    the count passed (after the disk cap), asked is --gptq-chunks (0 = all)"""
+    if not Path(logf).exists():
+        return
+    m = re.search(r"(\d+) tokens, (\d+) chunks of \d+, using (\d+)", Path(logf).read_text(errors="replace"))
+    if not m:
+        return
+    n_tok, n_text, used = map(int, m.groups())
+    note = ""
+    if used != min(requested, n_text):
+        note = f"; a dump already there was used (this run asked for {min(requested, n_text)})"
+    elif used < min(asked or n_text, n_text):
+        note = f"; {min(asked or n_text, n_text) - used} fewer than asked: the free disk space capped it"
+    log(f"gptq: calibration dump of {used} chunks ({n_text} in the text, {n_tok} tokens){note}")
+
+
 def stage_gptq(args, st, env, flags, affinity):
-    """arm-calibrated GPTQ on the file the build (and router) stages left: the routed experts' gate/up where they are
-    one of --gptq-routed-types (Q4_1, Q5_0), and every tensor of the dense glu groups (shared experts); the routed down
-    keeps llama-quantize's blocks. Measured on the eval text + chat and kept only if the score (mean, p99.9, chat as
-    fractions of the hi..low gap) improves. Ornith-1.5 / Qwen4-35B Q4_1 arms: KLD mean -8.0% / -9.5%, p99.9 flat;
-    Qwen4 Q5_0 arm: KLD mean -5.9%, TV -3.9%, wiki TV -2.0%; Q8_0 experts got worse, hence the type filter and the
-    measured accept."""
+    """arm-calibrated GPTQ on the file the build (and router) stages left: the routed experts' tensors where they are
+    one of --gptq-routed-types (Q4_1, Q5_0), the down too with --gptq-down all, and every tensor of the dense glu groups
+    (shared experts), with Hessians from every chunk of the calibration text (--gptq-chunks). Measured on the eval text
+    + chat and kept only if the score improves and no guard breaks. Ornith-1.5 / Qwen4-35B Q4_1 arms: KLD mean -8.0% /
+    -9.5%, p99.9 flat; Qwen4 Q5_0 arm: KLD mean -5.9%, TV -3.9%, wiki TV -2.0%; Q8_0 experts got worse, hence the type
+    filter and the measured accept. Qwen4 r4 (12-15), all 164 chunks + routed down against 40 chunks + gate/up only:
+    score -0.040 of the gap, assistant chat KLD -9%, first-token KL -30%, p99.9 flat."""
     import fold as fd
     work = Path(args.work)
     gdir = work / "gptq"
@@ -3051,15 +3089,17 @@ def stage_gptq(args, st, env, flags, affinity):
     tdump = gdir / "dump-teacher"
     if not out.exists():
         with GpuLock("v100quant-gptq", not args.no_lock):
-            router_dump(args, env, cur, calib_file(st), dump, "gptq", chunks=args.gptq_chunks, logits=True)
+            chunks = gptq_chunks(args, cur, work, 2 if args.gptq_qep > 0 else 1)
+            router_dump(args, env, cur, calib_file(st), dump, "gptq", chunks=chunks, logits=True)
+            dump_report(work / "router-dump-gptq.log", chunks, args.gptq_chunks)
             qep = []
             if args.gptq_qep > 0:   # the reference's inputs of the same tokens: asymmetric fit (QEP / GPTAQ)
                 teacher = args.router_teacher or st["arms"]["arms"]["hi"]["file"]
-                router_dump(args, env, teacher, calib_file(st), tdump, "gptq-teacher", chunks=args.gptq_chunks)
+                router_dump(args, env, teacher, calib_file(st), tdump, "gptq-teacher", chunks=chunks)
                 qep = ["--teacher-dump", tdump, "--qep-alpha", str(args.gptq_qep)]
             dev = gptq_device(args, env)
             run([args.gptq_python, HERE / "gptq.py", "run", src, fmap_path, dump, imat, "--arm", f"{cur}={out}",
-                 "--device", dev, "--dk", str(args.gptq_dk), "--down", "dense", "--routed-types", ",".join(rtypes),
+                 "--device", dev, "--dk", str(args.gptq_dk), "--down", args.gptq_down, "--routed-types", ",".join(rtypes),
                  "--report", work / "gptq-report.json"] + qep + (["--route-weight"] if args.gptq_route_weight else []),
                 {"CUDA_VISIBLE_DEVICES": ",".join(gpu_devices(env))} if dev != "cpu" else None, None, work / "gptq.log")
         shutil.rmtree(dump, ignore_errors=True)   # tens of GB
@@ -3375,8 +3415,16 @@ def main():
                         "the GPU path needs a torch with sm_70 kernels on Volta (cu126 wheels; cu128 has none)")
     r.add_argument("--gptq-device", default="auto", help="auto (the launcher's GPUs if that torch runs on them, else "
                                                          "cpu), cpu, or a torch device list such as cuda:0,cuda:1")
-    r.add_argument("--gptq-chunks", type=int, default=40,
-                   help="2048-token calib chunks the GPTQ Hessians come from (x 2048 x 4 B x layers on disk, deleted after)")
+    r.add_argument("--gptq-chunks", type=int, default=0,
+                   help="2048-token calib chunks the GPTQ Hessians come from; 0 = every chunk of the calibration text. "
+                        "The dump (FFN inputs + router logits of every layer, deleted after) is capped to 80%% of the "
+                        "free space in the work dir: ~0.75 GB a chunk on Qwen4-35B. Qwen4 r4 (12-15): 40 chunks gave "
+                        "~1.2-1.7k calibration tokens per expert for 2048 inputs and GPTQ overfit; all 164 chunks with "
+                        "--gptq-down all: score -0.040 of the gap, assistant chat KLD -9%%, first-token KL -30%%")
+    r.add_argument("--gptq-down", choices=["all", "dense", "none"], default="all",
+                   help="which down tensors GPTQ rounds: all (the routed experts' too), dense (shared experts only; the "
+                        "default before 12-15, when 24-40 chunks made the routed down's 99.9%% tail +35%%) or none. Qwen4 "
+                        "r4 with all 164 chunks: all vs dense score -0.037 of the gap; 164 chunks with dense = 40 chunks")
     r.add_argument("--gptq-dk", type=float, default=1024.0, help="GPTQ diagonal shrinkage in pseudo-tokens")
     r.add_argument("--gptq-route-weight", action="store_true",
                    help="GPTQ: routed experts weight each calibration token by its routing weight squared")

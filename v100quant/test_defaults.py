@@ -19,7 +19,7 @@ def stub(name):
     def f(args, st, *rest):
         calls.append(name)
         seen.update(exact=args.exact_scales, gptq=args.gptq, indep=args.indep_text, chunks=args.indep_chunks,
-                    score=vq.SCORE_KEYS)
+                    score=vq.SCORE_KEYS, gptq_chunks=args.gptq_chunks, gptq_down=args.gptq_down)
     return f
 
 
@@ -54,6 +54,8 @@ try:
     err = run_main(w1)
     check("new dir runs", err is None, err)
     check("new dir: exact scales + GPTQ on", seen.get("exact") is True and seen.get("gptq") is True, seen)
+    check("GPTQ: every calibration chunk, routed down too (12-15)",
+          seen.get("gptq_chunks") == 0 and seen.get("gptq_down") == "all", seen)
     if has_wiki:
         check("new dir: wiki text, 20 chunks, score tv + i_tv + t_tv",
               seen.get("indep") and Path(seen["indep"]).name == "wiki.test.raw" and seen.get("chunks") == 20
