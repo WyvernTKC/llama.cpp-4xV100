@@ -3000,8 +3000,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_derive_split_state
         GGML_ASSERT(tensor->src[7] == nullptr ||
             (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[7].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) ||
             (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_2 && src_ss[7].axis == GGML_BACKEND_SPLIT_AXIS_1));
-        // the cell rows of a unified cache (ggml_flash_attn_ext_rows) are not used under -sm tensor (auto_fkvr)
-        GGML_ASSERT(tensor->src[5] == nullptr);
+        // the cell rows of ggml_flash_attn_ext_rows: every device reads its K/V heads through the full row lists
+        //   (not used under -sm tensor while auto_fkvr stays off there)
+        GGML_ASSERT(tensor->src[5] == nullptr || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         // the relative-position bias of each q head (ggml_flash_attn_ext_set_rel_pos): the table split by head like q (dim 2
         //   of both), the positions replicated
         GGML_ASSERT(tensor->src[8] == nullptr || (src_ss[9].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && (

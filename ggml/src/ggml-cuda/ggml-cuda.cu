@@ -1022,7 +1022,8 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
 ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     device(device),
     name(GGML_CUDA_NAME + std::to_string(device)),
-    concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()) {
+    concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()),
+    internal_async(std::make_unique<ggml_cuda_internal_async>()) {
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -1649,6 +1650,17 @@ static void ggml_backend_cuda_comm_allreduce_nccl_16bit(
 
 static bool ggml_backend_cuda_comm_allreduce_nccl(
         ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
+    const ggml_type type = tensors[0]->type;
+
+    ncclDataType_t nccl_type;
+    switch (type) {
+        case GGML_TYPE_F32:  nccl_type = ncclFloat;    break;
+        case GGML_TYPE_F16:  nccl_type = ncclHalf;     break;
+        case GGML_TYPE_BF16: nccl_type = ncclBfloat16; break;
+        default:
+            return false;
+    }
+
     const int64_t ne = ggml_nelements(tensors[0]);
     // FIXME the input of llm_graph_context::build_in_out_ids can produce a tensor with 0 elements if n_outputs == 0
     // This then causes a crash in this function
@@ -1656,11 +1668,17 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
         return true;
     }
 
+    // the reductions below read and write F32, other types take the generic implementation of the meta backend
+    if (tensors[0]->type != GGML_TYPE_F32) {
+        return false;
+    }
+
     const size_t n_backends = comm_ctx->backends.size();
     const size_t n_ranks    = comm_ctx->n_ranks();
 
     for (size_t i = 0; i < n_backends; ++i) {
         GGML_ASSERT(tensors[i] != nullptr);
+        GGML_ASSERT(tensors[i]->type == type);
         GGML_ASSERT(ggml_nelements(tensors[i]) == ne);
         GGML_ASSERT(ggml_is_contiguously_allocated(tensors[i]));
     }
@@ -1689,7 +1707,7 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
         NCCL_CHECK(ncclGroupStart());
         for (size_t i = 0; i < n_backends; ++i) {
             ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
-            NCCL_CHECK(ncclAllReduce(tensors[i]->data, tensors[i]->data, ne, ncclFloat, ncclSum, comm_ctx->comms[i], cuda_ctx->stream()));
+            NCCL_CHECK(ncclAllReduce(tensors[i]->data, tensors[i]->data, ne, nccl_type, ncclSum, comm_ctx->comms[i], cuda_ctx->stream()));
         }
         NCCL_CHECK(ncclGroupEnd());
         return true;
@@ -4590,6 +4608,16 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
                                                     const ggml_tensor * reshape = nullptr) {
     if (!ggml_cuda_rms_norm_mul_fusable_rows(rms_norm, mul) || !ggml_cuda_rope_fusable_rows(rope)) {
         return false;
+    }
+
+    // the fused kernel does not write rms_norm or mul, so they cannot be the weight or the freq factors
+    if (mul && mul->src[0] == mul->src[1]) {
+        return false;
+    }
+    for (int i = 1; i < GGML_MAX_SRC; ++i) {
+        if (rope->src[i] != nullptr && (rope->src[i] == rms_norm || (mul && rope->src[i] == mul))) {
+            return false;
+        }
     }
 
     const ggml_tensor * normed = mul ? mul : rms_norm;
@@ -9186,7 +9214,7 @@ static int ggml_cuda_match_hc_pre_coef(const ggml_cgraph * cgraph, const int i) 
         const ggml_tensor * a     = add->src[1];
         const ggml_tensor * x     = pre->src[0];
         const int64_t hc = x->ne[1];
-        const bool ok = add->src[0] == node && sig->src[0] == add && scale->src[0] == sig &&
+        const bool ok = add->src[0] == node && a != node && sig->src[0] == add && scale->src[0] == sig &&
             (!with_view || a == cgraph->nodes[i + 1]) && ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID &&
             pre->src[1] == scale && ggml_get_op_params_i32(pre, 1) == 0 &&
             mixes->type == GGML_TYPE_F32 && m->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 &&
@@ -9273,7 +9301,7 @@ static int ggml_cuda_match_mul_add_sigmoid_scale(const ggml_cgraph * cgraph, con
         const ggml_tensor * x = node->src[0];
         const ggml_tensor * m = node->src[1];
         const ggml_tensor * a = add->src[1];
-        const bool ok = add->src[0] == node && sig->src[0] == add && scale->src[0] == sig &&
+        const bool ok = add->src[0] == node && a != node && sig->src[0] == add && scale->src[0] == sig &&
             (!with_view || a == cgraph->nodes[i + 1]) &&
             ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID &&
             x->type == GGML_TYPE_F32 && m->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 &&
@@ -10178,7 +10206,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const ggml_tensor * x = node->src[0];
             const ggml_tensor * m = node->src[1];
             const ggml_tensor * a = add->src[1];
-            const bool ok = add->src[0] == node && sig->src[0] == add && scale->src[0] == sig &&
+            const bool ok = add->src[0] == node && a != node && sig->src[0] == add && scale->src[0] == sig &&
                 (!with_view || a == cgraph->nodes[i + 1]) &&
                 ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID &&
                 x->type == GGML_TYPE_F32 && m->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 &&
@@ -11738,7 +11766,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
-                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
+                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
@@ -11788,6 +11816,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                ggml_cuda_internal_async_join(*cuda_ctx, node);
+
                 cuda_ctx->q8_1_input_invalidate(node);
                 cuda_ctx->cublas_input_invalidate(node);
 
@@ -11833,6 +11863,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+
+                // only the first node of a fused group can join
+                for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
+                    GGML_ASSERT(!ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[j]));
+                }
 
                 if (nodes_to_skip != 0) {
                     for (int j = i; j <= i + nodes_to_skip; j++) {
@@ -11899,6 +11934,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
             ggml_cuda_flush_deferred_glu(cuda_ctx);
             ggml_cuda_expert_cpu_merge_pending(cuda_ctx, cgraph);
+
+            ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
         }
 
 #ifdef USE_CUDA_GRAPH
@@ -13535,7 +13572,20 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (op->op == GGML_OP_MUL_MAT_ID && b->type != GGML_TYPE_F32 && b->type != GGML_TYPE_BF16) {
                     return false;
                 }
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+                // the BF16 result paths are not tested on AMD and Moore Threads GPUs
+                if (op->type != GGML_TYPE_F32) {
+                    return false;
+                }
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+                if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
+                    return false;
+                }
                 const int cc_dev = ggml_cuda_info().devices[dev_ctx->device].cc;
+                // the BF16 result paths are not tested on NVIDIA GPUs below compute capability 8.0
+                if (op->type == GGML_TYPE_BF16 && GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev < GGML_CUDA_CC_AMPERE) {
+                    return false;
+                }
                 const bool f32_src1_ok = GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev < GGML_CUDA_CC_AMPERE;
                 const enum ggml_prec prec_src1 = ggml_prec_get_src(op, 1);
                 const bool fp8_id_mmvf = op->op == GGML_OP_MUL_MAT_ID &&
@@ -13739,9 +13789,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_I32;
         case GGML_OP_REPEAT:
             {
-                // the CUDA REPEAT path only implements F32/F16; other types assert at runtime
+                // the CUDA REPEAT path only implements F32/F16/BF16; other types assert at runtime
                 ggml_type src0_type = op->src[0]->type;
-                return src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_F16;
+                return src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_F16 || src0_type == GGML_TYPE_BF16;
             }
         case GGML_OP_REPEAT_BACK:
                 return op->type == GGML_TYPE_F32 && (op->src[0]->ne[2]*op->src[0]->ne[3]) <= (1 << 15);
@@ -13979,7 +14029,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_FILL:
+            // BF16 is needed by the generic reduction of BF16 partial sums in the meta backend (the NCCL path takes F32 only)
+            return op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16;
         case GGML_OP_CUMSUM:
+            // only F32 is implemented, and rows must be contiguous (same as the CPU implementation)
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) && op->nb[0] == ggml_type_size(op->type);
         case GGML_OP_TRI:
             return true;
         case GGML_OP_DIAG:

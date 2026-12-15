@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { SkipForward, Square } from '@lucide/svelte';
+	import { SkipForward, Square, X } from '@lucide/svelte';
 	import {
 		ChatFormActionDictate,
 		ChatFormActionRecord,
@@ -13,6 +13,7 @@
 		CHAT_FORM_CONTROLS_FADE_MS,
 		CHAT_FORM_CONTROLS_GROW_MS,
 		ICON_CLASS_DEFAULT,
+		ICON_STRIP_TRANSITION_DURATION,
 		SET_WORKING_DIRECTORY_LABEL
 	} from '#lib/constants/index.ts';
 	import { setChatFormActionsContext } from '#lib/contexts/index.ts';
@@ -29,7 +30,7 @@
 	} from '#lib/stores/index.ts';
 	import { abbreviateWorkingDir, getFileTypeCategory } from '#lib/utils/index.ts';
 	import { cubicInOut } from 'svelte/easing';
-	import { fade } from 'svelte/transition';
+	import { fade, slide } from 'svelte/transition';
 
 	interface Props {
 		canSend?: boolean;
@@ -57,8 +58,13 @@
 		onFilesSelect?: (files: File[]) => void;
 		onMicClick?: () => void;
 		onStop?: () => void;
+		/** Leaves system message mode: the button sits at the very left of the row. */
+		onSystemModeExit?: () => void;
 		onSystemPromptClick?: () => void;
+		/** Called as the + menu opens. */
+		onAddMenuOpen?: () => void;
 		onToolsClick?: () => void;
+		onWorkingDirectoryChange?: (directory: string | null) => void;
 		onWorkingDirectoryClick?: () => void;
 	}
 
@@ -73,13 +79,16 @@
 		isRecording = false,
 		isTranscribing = false,
 		micWarning = null,
+		onAddMenuOpen,
 		onDictateClick,
 		onFilesSelect,
 		onFileUpload,
 		onMicClick,
 		onStop,
+		onSystemModeExit,
 		onSystemPromptClick,
 		onToolsClick,
+		onWorkingDirectoryChange,
 		onWorkingDirectoryClick,
 		showAddButton = true,
 		showDictateButton = false,
@@ -139,6 +148,9 @@
 		get hasVisionModality() {
 			return hasVisionModality;
 		},
+		get onAddMenuOpen() {
+			return onAddMenuOpen;
+		},
 		get onFilesSelect() {
 			return onFilesSelect;
 		},
@@ -151,6 +163,9 @@
 		get onToolsClick() {
 			return onToolsClick;
 		},
+		get onWorkingDirectoryChange() {
+			return onWorkingDirectoryChange;
+		},
 		get onWorkingDirectoryClick() {
 			return onWorkingDirectoryClick;
 		},
@@ -161,6 +176,9 @@
 		},
 		get workingDirectoryLabel() {
 			return this.workingDirectory ?? SET_WORKING_DIRECTORY_LABEL;
+		},
+		get workingDirectoryPath() {
+			return workingDirectory;
 		}
 	});
 </script>
@@ -173,6 +191,26 @@
 		!showAddButton && 'justify-end'
 	]}
 >
+	{#if onSystemModeExit}
+		<!-- slides in beside the + button, which glides over as the room opens up -->
+		<div
+			transition:slide={{ axis: 'x', duration: ICON_STRIP_TRANSITION_DURATION }}
+			class={['flex items-center', inline && 'order-first']}
+		>
+			<Button
+				class="group size-8 rounded-full p-0 max-md:size-9"
+				onclick={onSystemModeExit}
+				title="Leave system message"
+				type="button"
+				variant="secondary"
+			>
+				<span class="sr-only">Leave system message</span>
+
+				<X class={ICON_CLASS_DEFAULT} />
+			</Button>
+		</div>
+	{/if}
+
 	{#if showAddButton}
 		<div class={['flex items-center gap-2', inline ? 'order-first' : 'mr-auto']}>
 			<ChatFormActionsAdd />

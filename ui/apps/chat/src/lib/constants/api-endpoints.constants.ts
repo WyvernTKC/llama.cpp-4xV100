@@ -24,6 +24,9 @@ export const API_AUDIO = {
 	TRANSCRIPTIONS: '/v1/audio/transcriptions'
 };
 
+// counts the tokens of a text with a model's tokenizer; in router mode the body names the model
+export const API_TOKENIZE = '/tokenize';
+
 export const API_TOOLS = {
 	EXECUTE: '/tools',
 	LIST: '/tools'

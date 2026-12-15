@@ -1,4 +1,4 @@
-import { parseMcpToolCallProgress } from '#lib/utils/mcp.ts';
+import { parseMcpToolCallProgress } from '#lib/extensions/mcp/utils.ts';
 import { describe, expect, it } from 'vitest';
 
 // the _meta key and field names are the wire contract with the stable-diffusion.cpp server

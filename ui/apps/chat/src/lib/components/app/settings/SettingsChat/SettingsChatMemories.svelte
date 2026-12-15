@@ -90,7 +90,6 @@
 	cancelText="Cancel"
 	confirmText="Delete all"
 	description="This deletes every saved memory. New chats will start without them. This cannot be undone."
-	icon={Trash2}
 	onCancel={() => (showClearDialog = false)}
 	onConfirm={clearAll}
 	open={showClearDialog}

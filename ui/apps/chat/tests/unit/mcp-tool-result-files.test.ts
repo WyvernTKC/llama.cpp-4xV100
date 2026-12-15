@@ -1,8 +1,9 @@
-import { CORS_PROXY, CORS_PROXY_ENDPOINT, MCP_TOOL_FILE_MAX_COUNT } from '#lib/constants/index.ts';
-import { AttachmentType, MCPTransportType } from '#lib/enums/index.ts';
-import { MCPService } from '#lib/services/mcp.service.ts';
-import type { MCPServerConfig } from '#lib/types/index.ts';
-import { findMcpToolResultFileUrls, getMcpToolFileMimeType } from '#lib/utils/index.ts';
+import { type MCPServerConfig, MCPTransportType } from '@ggml-org/llama-mcp';
+import { CORS_PROXY, CORS_PROXY_ENDPOINT } from '#lib/constants/index.ts';
+import { AttachmentType } from '#lib/enums/index.ts';
+import { MCP_TOOL_FILE_MAX_COUNT } from '#lib/extensions/mcp/constants/index.ts';
+import { fetchToolFile } from '#lib/extensions/mcp/tool-files.ts';
+import { findMcpToolResultFileUrls, getMcpToolFileMimeType } from '#lib/extensions/mcp/utils.ts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const SERVER_URL = 'http://192.168.1.20:8933/mcp';
@@ -79,7 +80,7 @@ describe('getMcpToolFileMimeType', () => {
 	});
 });
 
-describe('MCPService.fetchToolFile', () => {
+describe('fetchToolFile', () => {
 	beforeEach(() => {
 		vi.stubGlobal('FileReader', NodeFileReader);
 	});
@@ -98,10 +99,7 @@ describe('MCPService.fetchToolFile', () => {
 
 		vi.stubGlobal('fetch', fetchMock);
 
-		const file = await MCPService.fetchToolFile(
-			config({ headers: { 'x-api-key': 's' } }),
-			DOCX_URL
-		);
+		const file = await fetchToolFile(config({ headers: { 'x-api-key': 's' } }), DOCX_URL);
 
 		expect(String(fetchMock.mock.calls[0][0])).toBe(DOCX_URL);
 		expect(fetchMock.mock.calls[0][1].headers).toEqual({ 'x-api-key': 's' });
@@ -121,7 +119,7 @@ describe('MCPService.fetchToolFile', () => {
 		vi.stubGlobal('fetch', fetchMock);
 		vi.stubGlobal('window', { location: { origin: 'http://localhost:8080' } });
 
-		await MCPService.fetchToolFile(config({ useProxy: true }), DOCX_URL);
+		await fetchToolFile(config({ useProxy: true }), DOCX_URL);
 
 		const requested = new URL(String(fetchMock.mock.calls[0][0]));
 
@@ -132,6 +130,6 @@ describe('MCPService.fetchToolFile', () => {
 	it('fails on an HTTP error', async () => {
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('gone', { status: 404 })));
 
-		await expect(MCPService.fetchToolFile(config(), DOCX_URL)).rejects.toThrow('HTTP 404');
+		await expect(fetchToolFile(config(), DOCX_URL)).rejects.toThrow('HTTP 404');
 	});
 });

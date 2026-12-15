@@ -1,8 +1,10 @@
-import { CORS_PROXY, CORS_PROXY_ENDPOINT, MCP_TOOL_VIDEO_MAX_COUNT } from '#lib/constants/index.ts';
-import { AttachmentType, MCPTransportType } from '#lib/enums/index.ts';
-import { MCPService } from '#lib/services/mcp.service.ts';
-import type { MCPServerConfig } from '#lib/types/index.ts';
-import { findMcpToolResultVideoUrls, getMcpToolVideoMimeType } from '#lib/utils/index.ts';
+import { type MCPServerConfig, MCPTransportType } from '@ggml-org/llama-mcp';
+import { CORS_PROXY, CORS_PROXY_ENDPOINT } from '#lib/constants/index.ts';
+import { AttachmentType } from '#lib/enums/index.ts';
+import { MCPService } from '#lib/extensions/mcp/client.ts';
+import { MCP_TOOL_VIDEO_MAX_COUNT } from '#lib/extensions/mcp/constants/index.ts';
+import { fetchToolVideo } from '#lib/extensions/mcp/tool-files.ts';
+import { findMcpToolResultVideoUrls, getMcpToolVideoMimeType } from '#lib/extensions/mcp/utils.ts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const SERVER_URL = 'http://192.168.1.20:8080/mcp';
@@ -94,7 +96,7 @@ describe('getMcpToolVideoMimeType', () => {
 	});
 });
 
-describe('MCPService.fetchToolVideo', () => {
+describe('fetchToolVideo', () => {
 	beforeEach(() => {
 		vi.stubGlobal('FileReader', NodeFileReader);
 	});
@@ -113,10 +115,7 @@ describe('MCPService.fetchToolVideo', () => {
 
 		vi.stubGlobal('fetch', fetchMock);
 
-		const video = await MCPService.fetchToolVideo(
-			config({ headers: { 'x-api-key': 'secret' } }),
-			VIDEO_URL
-		);
+		const video = await fetchToolVideo(config({ headers: { 'x-api-key': 'secret' } }), VIDEO_URL);
 
 		expect(String(fetchMock.mock.calls[0][0])).toBe(VIDEO_URL);
 		expect(fetchMock.mock.calls[0][1].headers).toEqual({ 'x-api-key': 'secret' });
@@ -135,7 +134,7 @@ describe('MCPService.fetchToolVideo', () => {
 		vi.stubGlobal('fetch', fetchMock);
 		vi.stubGlobal('window', { location: { origin: 'http://localhost:8080' } });
 
-		const video = await MCPService.fetchToolVideo(
+		const video = await fetchToolVideo(
 			config({ headers: { 'x-api-key': 'secret' }, useProxy: true }),
 			VIDEO_URL
 		);
@@ -154,7 +153,7 @@ describe('MCPService.fetchToolVideo', () => {
 	it('fails on an HTTP error', async () => {
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('gone', { status: 404 })));
 
-		await expect(MCPService.fetchToolVideo(config(), VIDEO_URL)).rejects.toThrow('HTTP 404');
+		await expect(fetchToolVideo(config(), VIDEO_URL)).rejects.toThrow('HTTP 404');
 	});
 
 	it('stops reading a file that is too large', async () => {
@@ -171,7 +170,7 @@ describe('MCPService.fetchToolVideo', () => {
 
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)));
 
-		await expect(MCPService.fetchToolVideo(config(), VIDEO_URL)).rejects.toThrow('larger than');
+		await expect(fetchToolVideo(config(), VIDEO_URL)).rejects.toThrow('larger than');
 		expect(sent).toBeLessThan(8);
 	});
 });

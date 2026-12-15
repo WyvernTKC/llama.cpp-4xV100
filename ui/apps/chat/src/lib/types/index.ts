@@ -27,7 +27,6 @@ export type {
 	ApiChatCompletionToolCall,
 	ApiChatCompletionStreamChunk,
 	ApiChatCompletionResponse,
-	ApiSlotData,
 	ApiProcessingState,
 	ApiModelsLoadResponse,
 	ApiModelsListResponse,
@@ -41,9 +40,7 @@ export type {
 	HfCatalogBuild,
 	HfCatalogEntry,
 	HfCatalogSize,
-	HfModelApiResponse,
 	HfModelCardData,
-	HfModelDetails,
 	HfModelDetailInfo,
 	HfModelGguf,
 	HfModelInfo,
@@ -82,8 +79,7 @@ export type {
 	FileProcessingResult,
 	FileMentionEntry,
 	ChatFormCommand,
-	ChatCommandsOptions,
-	ControlAction
+	ChatCommandsOptions
 } from './chat.d';
 
 // Database types
@@ -113,7 +109,7 @@ export type {
 	ModelOption,
 	ModelDownloadEntry,
 	ModelDownloadFileProgress,
-	ModelDownloadProgress,
+	ModelDownloadFilesProgress,
 	ModelLoadProgress,
 	ModelSidecarBadge,
 	ModalityCapabilities
@@ -125,7 +121,6 @@ export type {
 	ModelCompanionDraft,
 	ModelDownloadEntryState,
 	ModelQuantChip,
-	ModelQuantOption,
 	ModelSelectableFile
 } from './models-discover';
 
@@ -157,53 +152,12 @@ export type {
 	ParsedClipboardContent
 } from './common';
 
-// MCP types
+// MCP server settings
 export type {
-	ClientCapabilities,
-	ServerCapabilities,
-	Implementation,
-	MCPConnectionLog,
-	MCPServerInfo,
-	MCPCapabilitiesInfo,
-	MCPToolInfo,
-	MCPPromptInfo,
-	MCPConnectionDetails,
-	MCPPhaseCallback,
-	MCPConnection,
-	HealthCheckState,
-	HealthCheckParams,
-	MCPServerConfig,
-	MCPClientConfig,
-	MCPServerSettingsEntry,
-	MCPServerDisplayInfo,
-	RecommendedMCPServer,
-	MCPToolCall,
-	OpenAIToolDefinition,
-	ServerStatus,
-	ToolCallParams,
-	ToolExecutionResult,
-	ServerToolInfo,
-	Tool,
-	Prompt,
-	GetPromptResult,
-	PromptMessage,
 	MCPProgressNotification,
-	MCPProgressState,
-	MCPToolCallProgress,
-	MCPResourceAnnotations,
-	MCPResourceIcon,
-	MCPResource,
-	MCPResourceTemplate,
-	MCPTextResourceContent,
-	MCPBlobResourceContent,
-	MCPResourceContent,
-	MCPReadResourceResult,
-	MCPResourceInfo,
-	MCPResourceTemplateInfo,
-	MCPCachedResource,
-	MCPResourceAttachment,
-	MCPResourceSubscription,
-	MCPServerResources
+	MCPServerDisplayInfo,
+	MCPServerSettingsEntry,
+	MCPToolCallProgress
 } from './mcp';
 
 // Group types
@@ -228,8 +182,6 @@ export type {
 	AgenticToolCallPayload,
 	AgenticMessage,
 	AgenticAssistantMessage,
-	AgenticToolCallList,
-	AgenticChatCompletionRequest,
 	AgenticSession,
 	AgenticFlowCallbacks,
 	AgenticFlowOptions,
@@ -256,8 +208,11 @@ export type {
 	EditFileEdit,
 	EditFileMeta,
 	EditFileTitleMeta,
+	OpenAIToolDefinition,
+	ServerToolInfo,
 	ToolEntry,
 	ToolGroup,
+	ToolExecutionResult,
 	ToolUiEntry,
 	WriteFileMeta,
 	WriteFileTitleMeta

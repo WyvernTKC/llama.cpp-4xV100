@@ -14,6 +14,7 @@
 	} from '#lib/components/app/index.ts';
 	import { MAX_HEIGHT_CODE_BLOCK } from '#lib/constants/index.ts';
 	import { AttachmentType, FileTypeText, MimeTypeAudio, ToolResultKind } from '#lib/enums/index.ts';
+	import { useFullHeightBlocks } from '#lib/hooks/use-full-height-blocks.svelte.ts';
 	import { agenticStore } from '#lib/stores/index.ts';
 	import type {
 		AgenticSection,
@@ -41,6 +42,8 @@
 	}
 
 	let { attachments, isStreaming, onToggle, open, section }: Props = $props();
+
+	const { fullHeightBlocks } = useFullHeightBlocks();
 
 	const argFields = $derived(simpleToolArgFields(section.toolArgs));
 	const outputKind = $derived(classifyToolResult(section.toolResult));
@@ -134,7 +137,7 @@
 				<SyntaxHighlightedCode
 					code={formatJsonPretty(section.toolArgs)}
 					language={FileTypeText.JSON}
-					maxHeight={MAX_HEIGHT_CODE_BLOCK}
+					maxHeight={fullHeightBlocks ? undefined : MAX_HEIGHT_CODE_BLOCK}
 					streaming={ctx.isCodeStreaming}
 				/>
 			{:else if ctx.isStreaming}
@@ -161,7 +164,7 @@
 					<SyntaxHighlightedCode
 						code={formatJsonPretty(section.toolArgs ?? '')}
 						language={FileTypeText.JSON}
-						maxHeight={MAX_HEIGHT_CODE_BLOCK}
+						maxHeight={fullHeightBlocks ? undefined : MAX_HEIGHT_CODE_BLOCK}
 						streaming={ctx.isCodeStreaming}
 					/>
 				{/if}
@@ -188,7 +191,7 @@
 					<SyntaxHighlightedCode
 						code={formatJsonPretty(section.toolResult)}
 						language={FileTypeText.JSON}
-						maxHeight={MAX_HEIGHT_CODE_BLOCK}
+						maxHeight={fullHeightBlocks ? undefined : MAX_HEIGHT_CODE_BLOCK}
 					/>
 				{:else if outputKind === ToolResultKind.MARKDOWN}
 					<MarkdownContent {attachments} content={section.toolResult} />
@@ -275,7 +278,8 @@
 			<button
 				aria-label="Download {file.name}"
 				class="flex max-w-full items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-left text-body-sm hover:bg-muted"
-				onclick={() => downloadDataUrl(createBase64DataUrl(file.mimeType, file.base64Data), file.name)}
+				onclick={() =>
+					downloadDataUrl(createBase64DataUrl(file.mimeType, file.base64Data), file.name)}
 				type="button"
 			>
 				<Download class="h-4 w-4 shrink-0" />
@@ -283,7 +287,9 @@
 				<span class="truncate">{file.name}</span>
 
 				{#if file.size}
-					<span class="shrink-0 text-caption text-muted-foreground">{formatFileSize(file.size)}</span>
+					<span class="shrink-0 text-caption text-muted-foreground"
+						>{formatFileSize(file.size)}</span
+					>
 				{/if}
 			</button>
 		{/each}
