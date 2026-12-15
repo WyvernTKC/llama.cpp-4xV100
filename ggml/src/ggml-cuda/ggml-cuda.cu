@@ -10343,12 +10343,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         // closure check: the trailing add must read the same x as the leading mul
         const ggml_tensor * x_in_add = (add->src[0] == mul1) ? add->src[1] : add->src[0];
 
-        // Kernel iterates over total = T * C, so x and add must be 2D and
-        // a / inv_b must collapse to [1, C, 1, 1]. Higher dims are not handled.
-        const bool dim_ok   = (x->ne[2]   == 1 && x->ne[3]   == 1) &&
-                              (add->ne[2] == 1 && add->ne[3] == 1) &&
-                              (a->ne[2]   == 1 && a->ne[3]   == 1);
-        const bool shape_ok = ggml_are_same_shape(a, inv_b) && a->ne[0] == 1 && a->ne[1] == x->ne[1];
+        // The kernel iterates over every element of x (and add, its shape); a / inv_b hold one factor per index of
+        // at most one dim of x ([1, C] for x [T, C], [F] for x [F, T, C, N]).
+        int n_dims_a = 0;
+        bool bcast_ok = true;
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            n_dims_a += a->ne[d] != 1;
+            bcast_ok = bcast_ok && (a->ne[d] == 1 || a->ne[d] == x->ne[d]);
+        }
+        const bool dim_ok   = ggml_are_same_shape(add, x) && ggml_nelements(x) <= INT_MAX;
+        const bool shape_ok = ggml_are_same_shape(a, inv_b) && bcast_ok && n_dims_a <= 1;
 
         // x is in the supported whitelist and every chain intermediate shares
         // x's type. launch_snake reads a and inv_b as const float *, so they

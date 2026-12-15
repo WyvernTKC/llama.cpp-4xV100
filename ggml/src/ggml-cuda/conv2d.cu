@@ -168,6 +168,13 @@ static __global__ void conv2d_implicit_gemm_f16(const half * __restrict__ input,
     using tile_c = tile<16, 16, float>;
 #    endif
     [[maybe_unused]] tile_c c[2][2];
+#elif defined(VOLTA_MMA_AVAILABLE)
+    // m8n8k4: a warp's 32 x 32 tile as 4 column blocks of 32 rows x 8 positions, 8 values of the reduction per step;
+    //   the weights are rows of a_s (k contiguous), the patches columns of b_s (positions contiguous)
+    using tile_a = tile<32, 4, half2>;
+    using tile_b = tile<8, 4, half2, DATA_LAYOUT_J_MAJOR_MIRRORED>;
+    using tile_c = tile<32, 8, float>;
+    [[maybe_unused]] tile_c c[4];
 #else
     if constexpr (use_mma) {
         NO_DEVICE_CODE;
@@ -237,6 +244,18 @@ static __global__ void conv2d_implicit_gemm_f16(const half * __restrict__ input,
                     }
                 }
             }
+#elif defined(VOLTA_MMA_AVAILABLE)
+#    pragma unroll
+            for (int k = 0; k < BK; k += 8) {
+                tile_a a;
+                load_ldmatrix(a, &a_s[wm][k / 2], AS);
+#    pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    tile_b b;
+                    load_ldmatrix(b, &b_s[k][(wn + 8 * j) / 2], BS);
+                    mma(c[j], a, b);
+                }
+            }
 #endif
         } else {
 #pragma unroll 4
@@ -277,6 +296,18 @@ static __global__ void conv2d_implicit_gemm_f16(const half * __restrict__ input,
                 }
             }
         }
+#elif defined(VOLTA_MMA_AVAILABLE)
+#    pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#    pragma unroll
+            for (int l = 0; l < tile_c::ne; ++l) {
+                const int co  = m0 + wm + tile_c::get_i(l);
+                const int pos = n0 + wn + 8 * j + tile_c::get_j(l);
+                if (co < oc && pos < ow * oh) {
+                    output[(int64_t(blockIdx.z) * oc + co) * ow * oh + pos] = c[j].x[l];
+                }
+            }
+        }
 #endif
     } else {
 #pragma unroll
@@ -288,6 +319,122 @@ static __global__ void conv2d_implicit_gemm_f16(const half * __restrict__ input,
                     output[(int64_t(blockIdx.z) * oc + co) * ow * oh + pos] = c_simt[i][j];
                 }
             }
+        }
+    }
+}
+
+// A few output channels (a last projection to audio or image channels): the 64-row tiles of the implicit GEMM would be
+//   mostly padding. One thread computes XT neighbouring outputs of a row for every channel, from one read of the input
+//   row segment per input row of the kernel; stride and dilation 1, on the padded F16 input (P.IW, P.IH its size).
+template <int NOC, int KW, int XT>
+static __global__ void conv2d_small_oc_f16(const half * __restrict__ input,
+                                           const half * __restrict__ weight,
+                                           float * __restrict__ output,
+                                           const conv_params P) {
+    const int     ow = int(P.OW), oh = int(P.OH), pw = int(P.IW), ph = int(P.IH);
+    const int     kh = int(P.KH), ic = int(P.IC);
+    const int     nxt = (ow + XT - 1) / XT;
+    const int64_t i   = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= int64_t(nxt) * oh * P.B) {
+        return;
+    }
+    const int x0 = int(i % nxt) * XT;
+    const int y  = int(i / nxt % oh);
+    const int n  = int(i / (int64_t(nxt) * oh));
+
+    float acc[NOC][XT] = {};
+    for (int c = 0; c < ic; ++c) {
+        const half * in_c = input + (int64_t(n) * ic + c) * ph * pw + int64_t(y) * pw;
+        for (int ky = 0; ky < kh; ++ky) {
+            const half * row = in_c + int64_t(ky) * pw;
+            float v[XT + KW - 1];
+#pragma unroll
+            for (int t = 0; t < XT + KW - 1; ++t) {
+                v[t] = __half2float(row[min(x0 + t, pw - 1)]);
+            }
+#pragma unroll
+            for (int o = 0; o < NOC; ++o) {
+                const half * w = weight + ((int64_t(o) * ic + c) * kh + ky) * KW;
+#pragma unroll
+                for (int kx = 0; kx < KW; ++kx) {
+                    const float wv = __half2float(w[kx]);
+#pragma unroll
+                    for (int t = 0; t < XT; ++t) {
+                        acc[o][t] = fmaf(wv, v[t + kx], acc[o][t]);
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 0; o < NOC; ++o) {
+        float * dst = output + ((int64_t(n) * NOC + o) * oh + y) * ow;
+#pragma unroll
+        for (int t = 0; t < XT; ++t) {
+            if (x0 + t < ow) {
+                dst[x0 + t] = acc[o][t];
+            }
+        }
+    }
+}
+
+template <int NOC>
+static void conv2d_launch_small_oc(const half * input, const half * weight, float * output, const conv_params & P,
+                                   cudaStream_t stream) {
+    constexpr int XT      = 4;
+    const int64_t threads = (P.OW + XT - 1) / XT * P.OH * P.B;
+    const int     blocks  = int((threads + 255) / 256);
+    switch (P.KW) {
+        case 3:  conv2d_small_oc_f16<NOC, 3, XT><<<blocks, 256, 0, stream>>>(input, weight, output, P); break;
+        case 5:  conv2d_small_oc_f16<NOC, 5, XT><<<blocks, 256, 0, stream>>>(input, weight, output, P); break;
+        case 7:  conv2d_small_oc_f16<NOC, 7, XT><<<blocks, 256, 0, stream>>>(input, weight, output, P); break;
+        default: GGML_ABORT("unsupported kernel width %d", int(P.KW));
+    }
+}
+
+// The patches of n_pos output positions from p0 on, col [k][n_pos] with k = (ic, ky, kx), from the padded F16 input
+//   (P.IW, P.IH its size): positions are contiguous in col and mostly in the input, both sides coalesce.
+//   VEC neighbouring positions per thread, one store (n_pos a multiple of VEC).
+template <int VEC>
+static __global__ void conv2d_im2col_f16(const half * __restrict__ input,
+                                         half * __restrict__ col,
+                                         const conv_params P,
+                                         const int         n,
+                                         const int64_t     p0,
+                                         const int         n_pos,
+                                         const uint3       ow_fd,
+                                         const uint3       kw_fd,
+                                         const uint3       kwkh_fd) {
+    const int j = (blockIdx.x * blockDim.x + threadIdx.x) * VEC;
+    if (j >= n_pos) {
+        return;
+    }
+    const int k   = blockIdx.y;
+    const int pos = int(p0 + j);
+    int       oy  = int(fastdiv(uint32_t(pos), ow_fd));
+    int       ox  = pos - oy * int(P.OW);
+    const int ci  = int(fastdiv(uint32_t(k), kwkh_fd));
+    const int r   = k - ci * int(P.KW * P.KH);
+    const int ky  = int(fastdiv(uint32_t(r), kw_fd));
+    const int kx  = r - ky * int(P.KW);
+    const half * in = input + (int64_t(n) * P.IC + ci) * P.IH * P.IW + int64_t(ky) * P.DL_Y * P.IW + kx * P.DL_X;
+
+    __align__(8) half v[VEC];
+#pragma unroll
+    for (int t = 0; t < VEC; ++t) {
+        v[t] = in[int64_t(oy) * P.ST_Y * P.IW + ox * P.ST_X];
+        if (++ox == int(P.OW)) {
+            ox = 0;
+            ++oy;
+        }
+    }
+    half * dst = col + int64_t(k) * n_pos + j;
+    if constexpr (VEC == 4) {
+        *reinterpret_cast<uint2 *>(dst) = *reinterpret_cast<const uint2 *>(v);
+    } else {
+#pragma unroll
+        for (int t = 0; t < VEC; ++t) {
+            dst[t] = v[t];
         }
     }
 }
@@ -383,8 +530,8 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     conv_params   params = { IW, IH, OW, OH, KW, KH, ST_X, ST_Y, PD_X, PD_Y, DL_X, DL_Y, IC, OC, B, total };
 
     const auto & device = ggml_cuda_info().devices[ctx.device];
-    const bool   use_mma =
-        turing_mma_available(device.cc) || amd_wmma_available(device.cc) || amd_mfma_available(device.cc);
+    const bool   use_mma = turing_mma_available(device.cc) || volta_mma_available(device.cc) ||
+                         amd_wmma_available(device.cc) || amd_mfma_available(device.cc);
     // Devices without a native fragment implementation in mma.cuh can share the tiling.
     const bool use_simt   = GGML_CUDA_CC_IS_MTHREADS(device.cc) || (!use_mma && IC * KW * KH >= 64);
     const bool pointwise  = KW == 1 && KH == 1 && ST_X == 1 && ST_Y == 1 && PD_X == 0 && PD_Y == 0;
@@ -430,6 +577,48 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                                           x_half.get() + int64_t(n) * IC * positions, CUDA_R_16F, positions, K_H,
                                           CUDA_R_16F, int(IC), &beta, Y_D + int64_t(n) * OC * positions, CUDA_R_32F,
                                           positions, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+            return;
+        }
+        // Volta: the gather of the implicit GEMM's tiles (no cp.async) bounds its tensor cores, explicit patches for
+        //   a slice of the positions at a time (at most 256 MiB) and a cuBLAS GEMM run twice as fast on a large conv
+        const int64_t k_total = IC * KW * KH;
+        if (volta_mma_available(device.cc) && OC > 4 && k_total >= 256 && k_total <= 65535 && OW * OH >= 4096) {
+            const int64_t positions = OW * OH;
+            const int64_t slice     = std::min(positions, std::max(int64_t(256), (int64_t(128) << 20) / k_total / 256 * 256));
+            ggml_cuda_pool_alloc<half> col(ctx.pool(), k_total * slice);
+            const uint3 ow_fd   = init_fastdiv_values(uint64_t(OW));
+            const uint3 kw_fd   = init_fastdiv_values(uint64_t(KW));
+            const uint3 kwkh_fd = init_fastdiv_values(uint64_t(KW * KH));
+            const float    alpha = 1.0f, beta = 0.0f;
+            cublasHandle_t cublas_h = ctx.cublas_handle();
+            for (int n = 0; n < B; ++n) {
+                for (int64_t p0 = 0; p0 < positions; p0 += slice) {
+                    const int n_pos = int(std::min(slice, positions - p0));
+                    if (n_pos % 4 == 0) {
+                        const dim3 grid_col(unsigned((n_pos / 4 + 255) / 256), unsigned(k_total), 1);
+                        conv2d_im2col_f16<4><<<grid_col, 256, 0, st>>>(x_half.get(), col.get(), padded_params, n, p0,
+                                                                       n_pos, ow_fd, kw_fd, kwkh_fd);
+                    } else {
+                        const dim3 grid_col(unsigned((n_pos + 255) / 256), unsigned(k_total), 1);
+                        conv2d_im2col_f16<1><<<grid_col, 256, 0, st>>>(x_half.get(), col.get(), padded_params, n, p0,
+                                                                       n_pos, ow_fd, kw_fd, kwkh_fd);
+                    }
+                    CUBLAS_CHECK(cublasGemmEx(cublas_h, CUBLAS_OP_N, CUBLAS_OP_N, n_pos, int(OC), int(k_total), &alpha,
+                                              col.get(), CUDA_R_16F, n_pos, K_H, CUDA_R_16F, int(k_total), &beta,
+                                              Y_D + int64_t(n) * OC * positions + p0, CUDA_R_32F, int(positions),
+                                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                }
+            }
+            return;
+        }
+        if (OC <= 4 && ST_X == 1 && ST_Y == 1 && DL_X == 1 && DL_Y == 1 && (KW == 3 || KW == 5 || KW == 7) &&
+            (OW + 3) / 4 * OH * B <= limit) {
+            switch (OC) {
+                case 1:  conv2d_launch_small_oc<1>(x_half.get(), K_H, Y_D, padded_params, st); break;
+                case 2:  conv2d_launch_small_oc<2>(x_half.get(), K_H, Y_D, padded_params, st); break;
+                case 3:  conv2d_launch_small_oc<3>(x_half.get(), K_H, Y_D, padded_params, st); break;
+                default: conv2d_launch_small_oc<4>(x_half.get(), K_H, Y_D, padded_params, st); break;
             }
             return;
         }

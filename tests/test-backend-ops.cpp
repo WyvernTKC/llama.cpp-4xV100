@@ -7723,6 +7723,7 @@ struct test_loop_ctrl : public test_case {
 struct test_snake_fuse : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;   // [T, C, D2, D3]
+    const int axis;                    // the dim of x that a and inv_b follow
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -7743,21 +7744,24 @@ struct test_snake_fuse : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR2(type, ne);
+        return axis == 1 ? VARS_TO_STR2(type, ne) : VARS_TO_STR3(type, ne, axis);
     }
 
     test_snake_fuse(ggml_type type = GGML_TYPE_F32,
-            std::array<int64_t, 4> ne = {256, 192, 1, 1})
-        : type(type), ne(ne) {}
+            std::array<int64_t, 4> ne = {256, 192, 1, 1}, int axis = 1)
+        : type(type), ne(ne), axis(axis) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], ne[2], ne[3]);
         ggml_set_name(x, "x");
 
-        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, ne[1]);
+        std::array<int64_t, 4> ne_a = { 1, 1, 1, 1 };
+        ne_a[axis] = ne[axis];
+
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_a.data());
         ggml_set_name(a, "a");
 
-        ggml_tensor * inv_b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, ne[1]);
+        ggml_tensor * inv_b = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_a.data());
         ggml_set_name(inv_b, "inv_b");
 
         // exact 5-op chain that BigVGAN / Vocos frontends emit
@@ -17701,10 +17705,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_snake_fuse(type, {1025,  13, 1, 1}));   // large prime, grid-stride
         test_cases.emplace_back(new test_snake_fuse(type, { 128,  16, 1, 1}));   // power-of-two
         test_cases.emplace_back(new test_snake_fuse(type, { 256, 192, 1, 1}));   // BigVGAN-ish
-        // higher-rank shapes: matcher must reject fusion, fallback to naive chain
+        // higher-rank shapes, the factors broadcast over the outer dims
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 1}));   // ne[2] > 1
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 1, 2}));   // ne[3] > 1
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 3}));   // ne[2] > 1 and ne[3] > 1
+        // the factors along another dim: first (frequency bins of a spectrogram decoder), third, last
+        test_cases.emplace_back(new test_snake_fuse(type, {  33,  17, 5, 2}, 0));
+        test_cases.emplace_back(new test_snake_fuse(type, {  33,  17, 5, 2}, 2));
+        test_cases.emplace_back(new test_snake_fuse(type, {  33,  17, 5, 2}, 3));
     }
 
     // the fused op chains of the Inkling 2 graph
@@ -18528,6 +18536,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 {  7,  7, 512,  64, 2, 3, 3, 1, 1, 1, 1 },
                 { 70, 37,  64,  32, 1, 3, 3, 1, 1, 1, 1 },
                 { 13, 11, 128,   3, 1, 3, 3, 1, 1, 1, 1 },   // VAE conv_out
+                { 37, 21, 128,   2, 2, 7, 7, 1, 1, 3, 3 },   // audio decoder output: 7x7 filter, 2 channels
                 { 30, 17,  32,  65, 2, 3, 3, 1, 1, 1, 2 },
                 { 40,  9,  64,  64, 3, 4, 3, 1, 1, 2, 1 },
                 { 21, 21,  64,  17, 2, 4, 4, 1, 1, 1, 1 },

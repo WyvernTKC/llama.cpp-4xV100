@@ -41,6 +41,35 @@ static __global__ void cpy_scalar(const char * cx, char * cdst, const int64_t ne
     cpy_1(cx + x_offset, cdst + dst_offset);
 }
 
+// cpy_scalar for fewer than 2^31 elements: the indices by 32-bit fastdiv instead of 64-bit divisions,
+//   which bound the generic copy of large permuted tensors
+template <cpy_kernel_t cpy_1>
+static __global__ void cpy_scalar_fd(const char * cx, char * cdst, const uint32_t ne,
+                                     const uint3 ne00_fd, const uint3 ne01_fd, const uint3 ne02_fd,
+                                     const int64_t nb00, const int64_t nb01, const int64_t nb02, const int64_t nb03,
+                                     const uint3 ne10_fd, const uint3 ne11_fd, const uint3 ne12_fd,
+                                     const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= ne) {
+        return;
+    }
+
+    const uint2 s0 = fast_div_modulo(i,    ne00_fd);
+    const uint2 s1 = fast_div_modulo(s0.x, ne01_fd);
+    const uint2 s2 = fast_div_modulo(s1.x, ne02_fd);
+    const int64_t x_offset = s0.y*nb00 + s1.y*nb01 + s2.y*nb02 + s2.x*nb03;
+
+    const uint2 d0 = fast_div_modulo(i,    ne10_fd);
+    const uint2 d1 = fast_div_modulo(d0.x, ne11_fd);
+    const uint2 d2 = fast_div_modulo(d1.x, ne12_fd);
+    const int64_t dst_offset = d0.y*nb10 + d1.y*nb11 + d2.y*nb12 + d2.x*nb13;
+
+    ggml_cuda_pdl_sync();
+    cpy_1(cx + x_offset, cdst + dst_offset);
+}
+
 struct cpy_scalar_batch_ptrs {
     const char * src[GGML_CUDA_CPY_BATCH_MAX];
     char       * dst[GGML_CUDA_CPY_BATCH_MAX];
@@ -291,6 +320,13 @@ static void ggml_cpy_scalar_cuda(
         const int64_t num_blocks = (ne + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
         GGML_ASSERT(num_blocks <= INT_MAX);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_CPY_BLOCK_SIZE, 0, stream);
+        if (ne > 0 && ne <= INT_MAX) {
+            ggml_cuda_kernel_launch(cpy_scalar_fd<cpy_1_scalar<src_t, dst_t>>, launch_params,
+                cx, cdst, uint32_t(ne), init_fastdiv_values(ne00), init_fastdiv_values(ne01), init_fastdiv_values(ne02),
+                nb00, nb01, nb02, nb03, init_fastdiv_values(ne10), init_fastdiv_values(ne11), init_fastdiv_values(ne12),
+                nb10, nb11, nb12, nb13);
+            return;
+        }
         ggml_cuda_kernel_launch(cpy_scalar<cpy_1_scalar<src_t, dst_t>>, launch_params,
             cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
     };
