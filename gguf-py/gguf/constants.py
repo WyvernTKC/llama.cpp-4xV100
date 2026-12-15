@@ -362,6 +362,10 @@ class Keys:
         COUNT     = "{arch}.loop.count"
         GATE_RANK = "{arch}.loop.gate_rank"
         VARYING   = "{arch}.loop.varying"
+        LENGTH    = "{arch}.loop.length"
+        DEPTH     = "{arch}.loop.depth"
+        VISITS    = "{arch}.loop.visits"
+        ORTHO_EPS = "{arch}.loop.ortho_epsilon"
 
     class Metis:
         PASS_COUNT               = "{arch}.metis.pass_count"
@@ -945,6 +949,10 @@ class MODEL_TENSOR(IntEnum):
     LOOP_FFN_CTRL_DOWN   = auto()
     LOOP_FFN_CTRL_GAIN   = auto()
     LOOP_FFN_CTRL_FORGET = auto()
+    LOOP_PROJECTION      = auto()
+    LOOP_SCALE           = auto()
+    LOOP_DECAY           = auto()
+    LOOP_INIT_STATE      = auto()
     STREAM_EMBD          = auto()
     DEPTH_MEM_STATE_WRITE = auto()
     DEPTH_MEM_META_WRITE = auto()
@@ -1998,6 +2006,10 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.LOOP_FFN_CTRL_DOWN:        "blk.{bid}.loop_ffn_ctrl_down",
     MODEL_TENSOR.LOOP_FFN_CTRL_GAIN:        "blk.{bid}.loop_ffn_ctrl_gain",
     MODEL_TENSOR.LOOP_FFN_CTRL_FORGET:      "blk.{bid}.loop_ffn_ctrl_forget",
+    MODEL_TENSOR.LOOP_PROJECTION:           "loop.projection",
+    MODEL_TENSOR.LOOP_SCALE:                "loop.scale",
+    MODEL_TENSOR.LOOP_DECAY:                "loop.decay",
+    MODEL_TENSOR.LOOP_INIT_STATE:           "loop.initial_state",
     MODEL_TENSOR.STREAM_EMBD:               "stream_embd",
     MODEL_TENSOR.DEPTH_MEM_STATE_WRITE:     "depth_mem_state_write",
     MODEL_TENSOR.DEPTH_MEM_META_WRITE:      "depth_mem_meta_write",
@@ -3815,6 +3827,10 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.SSM_ALPHA,
         MODEL_TENSOR.SSM_BETA_ALPHA_CAT,
         MODEL_TENSOR.SSM_OUT,
+        MODEL_TENSOR.LOOP_PROJECTION,
+        MODEL_TENSOR.LOOP_SCALE,
+        MODEL_TENSOR.LOOP_DECAY,
+        MODEL_TENSOR.LOOP_INIT_STATE,
         # NextN/MTP tensors - preserved but unused
         MODEL_TENSOR.NEXTN_EH_PROJ,
         MODEL_TENSOR.NEXTN_EMBED_TOKENS,
@@ -8050,6 +8066,7 @@ class VisionProjectorType:
     REVERB_GEN = "reverb_gen" # audio generation: codebook embeddings and heads + Higgs Audio v2 codec decoder
     REVERB_SPKENC = "reverb_spkenc" # audio: Higgs Audio v2 codec encoder, reference clip -> prompt rows
     MINIMAX_MUSIC3_GEN = "minimax_music3_gen" # audio generation: RVQ depth decoder + flow-matching DiT + DAC decoder
+    ACE_MUSIC_GEN      = "ace_music_gen"      # audio generation: flow-matching DiT (Qwen3.5 layers) + spectral decoder
     FISH_S2_GEN = "fish_s2_gen" # audio generation: fast AR code predictor + Fish DAC decoder
     FISH_S2_SPKENC = "fish_s2_spkenc" # audio: Fish DAC encoder + RVQ, reference clip -> prompt rows
     KOKORO = "kokoro" # audio generation: StyleTTS2 prosody predictor + iSTFTNet decoder

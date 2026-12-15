@@ -3613,6 +3613,9 @@ def get_model_architecture(hparams: dict[str, Any], model_type: ModelType) -> st
     # some configs only have a model_type (fishaudio/s2-pro)
     if arch is None:
         arch = hparams.get("model_type")
+    # some releases only name the model and list their component directories (ACE Music V1 Flash)
+    if arch is None and isinstance(hparams.get("model"), str) and isinstance(hparams.get("components"), dict):
+        arch = hparams["model"]
     if arch is None:
         raise ValueError("Failed to detect model architecture")
     return arch

@@ -758,6 +758,81 @@ class _Qwen35MRopeMixin:
             self.gguf_writer.add_rope_dimension_sections(self._QWEN35_DEFAULT_MROPE_SECTION)
 
 
+class _LoopLayout:
+    """Looped core of a Qwen3.5 checkpoint (ACE Music V1 Flash): loop/config.json beside config.json.
+
+    The core layers [start, start + length) run once per visit. A GGUF stores one cache slot per visit for `slots`
+    visits: the prelude, the core once per slot (weights only at the first one), then the coda.
+    """
+
+    # the checkpoints are trained for 1 to 3 visits
+    SLOT_VISITS = 3
+    # rows of the per-position initial state table when the checkpoint has none
+    CONTEXT = 24576
+
+    def __init__(self, dir_model: Path, start: int, length: int, coda: int, depth: int, ortho_eps: float):
+        self.dir = dir_model / "loop"
+        self.start, self.length, self.coda, self.depth, self.ortho_eps = start, length, coda, depth, ortho_eps
+        self.slots = max(self.SLOT_VISITS, depth)
+
+    @classmethod
+    def read(cls, dir_model: Path) -> _LoopLayout | None:
+        path = dir_model / "loop" / "config.json"
+        if not path.is_file():
+            return None
+        with open(path, encoding="utf-8") as f:
+            cfg = json.load(f)
+        start, length, coda = (int(n) for n in cfg["layout"])
+        depth = int(cfg.get("depth", 1))
+        ortho_eps = 0.0
+        if cfg.get("injection") == "orthoinj":
+            ortho_eps = float(cfg["ortho_eps"])
+            if not (np.isfinite(ortho_eps) and ortho_eps > 0):
+                raise ValueError(f"{path}: orthoinj needs a positive finite ortho_eps")
+        if start <= 0 or length <= 0 or coda < 0 or depth <= 0:
+            raise ValueError(f"{path}: invalid loop layout {cfg['layout']} or depth {depth}")
+        return cls(dir_model, start, length, coda, depth, ortho_eps)
+
+    @property
+    def n_phys(self) -> int:
+        return self.start + self.length + self.coda
+
+    @property
+    def n_slot(self) -> int:
+        return self.start + self.length * self.slots + self.coda
+
+    def slot_of_phys(self, il: int) -> int:
+        return il if il < self.start + self.length else il + self.length * (self.slots - 1)
+
+    def phys_of_slot(self, il: int) -> int:
+        if il < self.start:
+            return il
+        if il < self.start + self.length * self.slots:
+            return self.start + (il - self.start) % self.length
+        return il - self.length * (self.slots - 1)
+
+    def slot_of_visit_layer(self, il: int, visits: int) -> int:
+        # layer il of the model that runs `visits` core visits
+        end = self.start + self.length * visits
+        return il if il < end else il - end + self.start + self.length * self.slots
+
+    def initial_state(self, width: int) -> Tensor:
+        path = self.dir / "initial_state.safetensors"
+        if path.is_file():
+            with gguf.utility.SafetensorsLocal(path) as part:
+                return LazyTorchTensor.to_eager(LazyTorchTensor.from_local_tensor(part["initial_state"])).float()
+        # the same table as the C++ backend of ACE Music V1 Flash (src/cpp/convert/convert_lm.py)
+        table = np.random.default_rng(42).standard_normal((self.CONTEXT, width), np.float32)
+        return torch.from_numpy((table.astype(np.float64) / np.sqrt(width)).astype(np.float32))
+
+    def initial_state_rows(self) -> int:
+        path = self.dir / "initial_state.safetensors"
+        if path.is_file():
+            with gguf.utility.SafetensorsLocal(path) as part:
+                return int(LazyTorchTensor.from_local_tensor(part["initial_state"]).shape[0])
+        return self.CONTEXT
+
+
 @ModelBase.register("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3_5TextModel")
 @ModelBase.example("Qwen/Qwen3.5-9B")
 class Qwen3_5TextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
@@ -768,6 +843,15 @@ class Qwen3_5TextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         (gguf.MODEL_TENSOR.SSM_BETA_ALPHA_CAT, (gguf.MODEL_TENSOR.SSM_BETA, gguf.MODEL_TENSOR.SSM_ALPHA), True),
     )
 
+    _LOOP_TENSORS = {
+        "loop.projection":    gguf.MODEL_TENSOR.LOOP_PROJECTION,
+        "loop.scale":         gguf.MODEL_TENSOR.LOOP_SCALE,
+        "loop.decay":         gguf.MODEL_TENSOR.LOOP_DECAY,
+        "loop.initial_state": gguf.MODEL_TENSOR.LOOP_INIT_STATE,
+    }
+
+    _loop: _LoopLayout | None = None
+
     def __init__(self, dir_model, *args, **kwargs):
         # Inner TextModel does not own mtp.*. Set no_mtp before mixin bumps block_count.
         hparams = kwargs.pop("hparams", None)
@@ -775,11 +859,79 @@ class Qwen3_5TextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             hparams = ModelBase.load_hparams(dir_model, self.is_mistral_format)
         if get_model_architecture(hparams, ModelType.TEXT) == "Qwen3_5TextModel":
             self.no_mtp = True
+        # set before super().__init__(): filter_tensors renames the layers while the tensors are indexed
+        type(self)._loop = _LoopLayout.read(Path(dir_model))
+        if self._loop is not None:
+            hparams = self._loop_hparams(hparams, self._loop)
         super().__init__(dir_model, *args, hparams=hparams, **kwargs)
+        n_layer = self.hparams["num_hidden_layers"]
+        if self.block_count > n_layer and not any(
+                (bid := next((int(p) for p in name.split(".") if p.isdecimal()), None)) is not None and bid >= n_layer
+                for name in self.model_tensors):
+            logger.warning(f"{self.block_count - n_layer} MTP layers in the config, none in the checkpoint: converting without MTP")
+            self.no_mtp = True
+            self.block_count = n_layer
+            self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+
+    @staticmethod
+    def _loop_hparams(hparams: dict[str, Any], loop: _LoopLayout) -> dict[str, Any]:
+        text = dict(hparams.get("text_config", hparams))
+        if text["num_hidden_layers"] != loop.n_phys:
+            raise ValueError(f"loop layout covers {loop.n_phys} layers, the model has {text['num_hidden_layers']}")
+        if (layer_types := text.get("layer_types")) is not None:
+            text["layer_types"] = [layer_types[loop.phys_of_slot(il)] for il in range(loop.n_slot)]
+        text["num_hidden_layers"] = loop.n_slot
+        # the initial state table has one row per position
+        text["max_position_embeddings"] = loop.initial_state_rows()
+        if "text_config" in hparams:
+            return {**hparams, "text_config": text}
+        return text
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        titem = super().filter_tensors(item)
+        loop = cls._loop
+        if titem is None or loop is None:
+            return titem
+        name, gen = titem
+        head, sep, tail = name.partition(".layers.")
+        index, _, rest = tail.partition(".")
+        if sep and index.isdecimal() and int(index) < loop.n_phys:
+            name = f"{head}.layers.{loop.slot_of_phys(int(index))}.{rest}"
+        return name, gen
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
         self._try_set_pooling_type()
+        if (loop := self._loop) is not None:
+            self.gguf_writer.add_loop_start(loop.start)
+            self.gguf_writer.add_loop_length(loop.length)
+            self.gguf_writer.add_loop_depth(loop.slots)
+            self.gguf_writer.add_loop_visits(loop.depth)
+            if loop.ortho_eps > 0:
+                self.gguf_writer.add_loop_ortho_epsilon(loop.ortho_eps)
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        yield from super().generate_extra_tensors()
+        if (loop := self._loop) is None:
+            return
+        weights = {}
+        with gguf.utility.SafetensorsLocal(loop.dir / "weights.safetensors") as part:
+            for key in ("projection.weight", "dt_bias", "log_a"):
+                weights[key] = LazyTorchTensor.to_eager(LazyTorchTensor.from_local_tensor(part[key])).double()
+        # stored as the boundary uses them: scale = softplus(dt_bias), decay = exp(-scale * exp(log_a))
+        scale = torch.nn.functional.softplus(weights["dt_bias"])
+        decay = torch.exp(-scale * torch.exp(weights["log_a"]))
+        yield "loop.projection", weights["projection.weight"].float()
+        yield "loop.scale", scale.float()
+        yield "loop.decay", decay.float()
+        yield "loop.initial_state", loop.initial_state(self.hparams["hidden_size"])
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if (key := self._LOOP_TENSORS.get(name)) is not None:
+            yield self.format_tensor_name(key, suffix=""), data_torch
+            return
+        yield from super().modify_tensors(data_torch, name, bid)
 
 
 @ModelBase.register("MiniCPMOCRForSequenceClassification")
@@ -1010,6 +1162,8 @@ class DFlashModel(Qwen3Model):
             if self._target_is_inkling2 and target_layer_ids[-1] != self._target_n_visits:
                 raise ValueError(f"Inkling2 DFlash2: target_layer_ids {target_layer_ids} must end at the Inkling final norm ({self._target_n_visits})")
             extract_layer_ids = target_layer_ids if self._target_is_inkling2 else [i + 1 for i in target_layer_ids]
+            if self.target_model_dir is not None and (loop := _LoopLayout.read(self.target_model_dir)) is not None:
+                extract_layer_ids = self._loop_target_slots(loop, target_layer_ids)
             self.gguf_writer.add_target_layers(extract_layer_ids)
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
@@ -1032,6 +1186,19 @@ class DFlashModel(Qwen3Model):
         if self._target_uses_mrope():
             head_dim = self.hparams.get("head_dim") or self.hparams["hidden_size"] // self.hparams["num_attention_heads"]
             self.gguf_writer.add_rope_dimension_sections([head_dim // 2, 0, 0, 0])
+
+    def _loop_target_slots(self, loop: _LoopLayout, target_layer_ids: list[int]) -> list[int]:
+        # a looped target captures each layer input in its cache slot: one tap list for every number of visits
+        taps_by_depth = self.hparams.get("target_layer_ids_by_depth") or {str(loop.depth): target_layer_ids}
+        slots = None
+        for depth, taps in taps_by_depth.items():
+            depth_slots = [loop.slot_of_visit_layer(i + 1, int(depth)) for i in taps]
+            if slots is not None and depth_slots != slots:
+                raise ValueError(f"draft taps {taps} at {depth} visits use other cache slots than {slots}")
+            slots = depth_slots
+        assert slots is not None
+        logger.info(f"DFlash: looped target, taps in cache slots {slots}")
+        return slots
 
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         yield from super().generate_extra_tensors()

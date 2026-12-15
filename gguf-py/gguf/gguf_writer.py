@@ -1010,6 +1010,18 @@ class GGUFWriter:
     def add_loop_varying(self, value: bool) -> None:
         self.add_bool(Keys.Loop.VARYING.format(arch=self.arch), value)
 
+    def add_loop_length(self, value: int) -> None:
+        self.add_uint32(Keys.Loop.LENGTH.format(arch=self.arch), value)
+
+    def add_loop_depth(self, value: int) -> None:
+        self.add_uint32(Keys.Loop.DEPTH.format(arch=self.arch), value)
+
+    def add_loop_visits(self, value: int) -> None:
+        self.add_uint32(Keys.Loop.VISITS.format(arch=self.arch), value)
+
+    def add_loop_ortho_epsilon(self, value: float) -> None:
+        self.add_float32(Keys.Loop.ORTHO_EPS.format(arch=self.arch), value)
+
     def add_metis_pass_count(self, value: int) -> None:
         self.add_uint32(Keys.Metis.PASS_COUNT.format(arch=self.arch), value)
 
