@@ -69,6 +69,13 @@ struct llama_hparams {
     bool norm_before_fc       = false;
 
     uint32_t n_ctx_train; // context size the model was trained on
+    bool     n_ctx_train_is_max = false; // the model has no data for positions past n_ctx_train
+
+    // layers [layer_idle_beg, layer_idle_end) are loaded but never run: they need no cache
+    uint32_t layer_idle_beg = 0;
+    uint32_t layer_idle_end = 0;
+
+    bool is_layer_idle(uint32_t il) const { return il >= layer_idle_beg && il < layer_idle_end; }
     uint32_t n_embd;
     uint32_t n_layer_all;
     uint32_t n_layer_nextn = 0;

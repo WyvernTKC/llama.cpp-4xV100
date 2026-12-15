@@ -3142,11 +3142,33 @@ struct llama_model_qwen35 : public llama_model_base {
     llama_model_qwen35(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
-    uint32_t graph_nodes_per_tensor() const override { return 32; }
+    uint32_t graph_nodes_per_tensor() const override { return loop_depth > 0 ? 64 : 32; }
+
+    // looped core: the cache slots [loop_start, loop_start + loop_length*loop_depth) are loop_depth visits of the
+    //   loop_length layers stored at the first visit; the first loop_visits of them run
+    uint32_t loop_start     = 0;
+    uint32_t loop_length    = 0;
+    uint32_t loop_depth     = 0;
+    uint32_t loop_visits    = 0;
+    float    loop_ortho_eps = 0.0f;
+
+    ggml_tensor * loop_projection = nullptr; // [n_embd, n_embd]
+    ggml_tensor * loop_scale      = nullptr; // [n_embd]
+    ggml_tensor * loop_decay      = nullptr; // [n_embd]
+    ggml_tensor * loop_init_state = nullptr; // [n_embd, n_ctx_train]
+
+    // the layer whose weights the cache slot il uses
+    int loop_layer_phys(int il) const;
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
     private:
+        ggml_tensor * build_loop_boundary(
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                    ggml_tensor *& write,
+                            int   il);
+
         ggml_tensor * build_layer_attn(
         llm_graph_input_attn_kv * inp_attn,
                     ggml_tensor * cur,

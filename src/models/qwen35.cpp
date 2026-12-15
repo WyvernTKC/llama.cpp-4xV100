@@ -22,7 +22,35 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
         }
     }
 
-    switch (hparams.n_layer()) {
+    // looped core, absent in stock checkpoints
+    ml.get_key(LLM_KV_LOOP_DEPTH, loop_depth, false);
+    if (loop_depth > 0) {
+        ml.get_key(LLM_KV_LOOP_START,     loop_start);
+        ml.get_key(LLM_KV_LOOP_LENGTH,    loop_length);
+        ml.get_key(LLM_KV_LOOP_ORTHO_EPS, loop_ortho_eps, false);
+        // without the key: two visits, as the ACE Music V1 Flash checkpoints
+        loop_visits = std::min(loop_depth, 2u);
+        ml.get_key(LLM_KV_LOOP_VISITS, loop_visits, false);
+        if (!loop_start || !loop_length || !loop_visits || loop_visits > loop_depth ||
+            loop_start + loop_length*loop_depth > hparams.n_layer()) {
+            throw std::runtime_error(format("qwen35: invalid looped core: start %u, length %u, %u of %u visits for %u layers",
+                    loop_start, loop_length, loop_visits, loop_depth, hparams.n_layer()));
+        }
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            if (hparams.is_recr(il) != hparams.is_recr(loop_layer_phys(il))) {
+                throw std::runtime_error(format("qwen35: cache slot %u has another layer type than layer %d", il, loop_layer_phys(il)));
+            }
+        }
+        // the core starts from a table with one row per position
+        hparams.n_ctx_train_is_max = true;
+        // the cache slots of the visits that do not run
+        hparams.layer_idle_beg = loop_start + loop_length*loop_visits;
+        hparams.layer_idle_end = loop_start + loop_length*loop_depth;
+        LLAMA_LOG_INFO("%s: looped core: layers %u-%u, %u of %u visits\n", __func__,
+                loop_start, loop_start + loop_length - 1, loop_visits, loop_depth);
+    }
+
+    switch (hparams.n_layer() - (loop_depth > 0 ? loop_length*(loop_depth - 1) : 0)) {
         case 24: type = hparams.n_embd == 1024 ? LLM_TYPE_0_8B : LLM_TYPE_2B; break;
         case 32: type = hparams.n_embd == 2560 ? LLM_TYPE_4B : LLM_TYPE_9B; break;
         case 64: type = LLM_TYPE_27B; break;
@@ -141,11 +169,32 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     };
 
     for (int i = 0; i < n_layer; ++i) {
-        load_block_trunk(i, trunk_flags);
+        if (loop_layer_phys(i) == i) {
+            load_block_trunk(i, trunk_flags);
+        }
+    }
+    // later visits of the looped core use the weights of the first one
+    for (int i = 0; i < n_layer; ++i) {
+        if (loop_layer_phys(i) != i) {
+            layers[i] = layers[loop_layer_phys(i)];
+        }
     }
     for (int i = n_layer; i < n_layer_all; ++i) {
         load_block_mtp(i);
     }
+
+    if (loop_depth > 0) {
+        loop_projection = create_tensor(tn(LLM_TENSOR_LOOP_PROJECTION), { n_embd, n_embd },               trunk_flags);
+        loop_scale      = create_tensor(tn(LLM_TENSOR_LOOP_SCALE),      { n_embd },                       trunk_flags);
+        loop_decay      = create_tensor(tn(LLM_TENSOR_LOOP_DECAY),      { n_embd },                       trunk_flags);
+        loop_init_state = create_tensor(tn(LLM_TENSOR_LOOP_INIT_STATE), { n_embd, hparams.n_ctx_train }, trunk_flags);
+    }
+}
+
+int llama_model_qwen35::loop_layer_phys(int il) const {
+    const int beg = loop_start;
+    const int end = loop_start + loop_length*loop_depth;
+    return il >= beg + (int) loop_length && il < end ? beg + (il - beg) % (int) loop_length : il;
 }
 
 std::unique_ptr<llm_graph_context> llama_model_qwen35::build_arch_graph(const llm_graph_params & params) const {
@@ -173,9 +222,22 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    const auto & m = static_cast<const llama_model_qwen35 &>(model);
+
+    const int loop_skip_beg = m.loop_start + m.loop_length*m.loop_visits;
+    ggml_tensor * loop_write = nullptr;
+
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
     for (int il = 0; il < n_layer; ++il) {
+        if (hparams.is_layer_idle(il)) {
+            continue;
+        }
+
         build_layer_inp(il, inpL);
+
+        if (m.loop_depth > 0 && il >= (int) m.loop_start && il < loop_skip_beg && (il - m.loop_start) % m.loop_length == 0) {
+            inpL = build_loop_boundary(inpL, inp_pos, loop_write, il);
+        }
 
         ggml_tensor * inpSA = inpL;
 
@@ -252,6 +314,37 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
+}
+
+ggml_tensor * llama_model_qwen35::graph::build_loop_boundary(
+                ggml_tensor *  cur,
+                ggml_tensor *  inp_pos,
+                ggml_tensor *& write,
+                        int    il) {
+    const auto & m = static_cast<const llama_model_qwen35 &>(model);
+
+    if (write == nullptr) {
+        // first visit: the prelude output enters only through the write, the core starts from a fixed state per position
+        write = ggml_mul(ctx0, build_lora_mm(m.loop_projection, cur), m.loop_scale);
+        cb(write, "loop_write", il);
+
+        ggml_tensor * pos = ggml_view_1d(ctx0, inp_pos, n_tokens, 0);
+        cur = ggml_get_rows(ctx0, m.loop_init_state, pos);
+        cb(cur, "loop_init_state", il);
+    }
+
+    ggml_tensor * retained = ggml_mul(ctx0, cur, m.loop_decay);
+    if (m.loop_ortho_eps > 0.0f) {
+        // remove the part of the retained state along the write
+        ggml_tensor * dot  = ggml_sum_rows(ctx0, ggml_mul(ctx0, retained, write));
+        ggml_tensor * norm = ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, write)), 1.0f, m.loop_ortho_eps);
+        retained = ggml_sub(ctx0, retained, ggml_mul(ctx0, write, ggml_div(ctx0, dot, norm)));
+    }
+
+    cur = ggml_add(ctx0, retained, write);
+    cb(cur, "loop_boundary", il);
+
+    return cur;
 }
 
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(

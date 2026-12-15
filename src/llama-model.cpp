@@ -693,9 +693,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const size_t layer_index_start = tensor_name.find("_l", 6);
             GGML_ASSERT(layer_index_start != std::string::npos);
             il = std::stoull(tensor_name.substr(layer_index_start + 2));
-            // Inkling 2 loop: the cache slots after the stored layers are split like the layer whose weights they use
+            // Inkling 2 loop, qwen35 looped core: the cache slots of the later visits are split like the layer whose
+            //   weights they use
             if (is_inkling2) {
                 il = (uint32_t) static_cast<const llama_model_inkling2 *>(ud->model)->layer_phys((int) il);
+            } else if (ud->model->arch == LLM_ARCH_QWEN35) {
+                il = (uint32_t) static_cast<const llama_model_qwen35 *>(ud->model)->loop_layer_phys((int) il);
             }
             prefix = "blk." + std::to_string(il) + ".";
         } else {
@@ -2865,12 +2868,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 if (hparams.n_head_kv_arr[il] == 0 || (hparams.is_recr(il) && arch != LLM_ARCH_FALCON_H1)) {
                     continue;
                 }
+                // the cache slots of the later visits of a qwen35 looped core use the weights of the first visit
+                const int il_w = arch == LLM_ARCH_QWEN35 ? static_cast<const llama_model_qwen35 *>(this)->loop_layer_phys(il) : il;
                 // the loader expands the weights of separate Q/K/V projections in device buffers
-                const ggml_tensor * wq = ml.get_tensor_meta(tn(LLM_TENSOR_ATTN_Q,   "weight", il).str().c_str());
-                const ggml_tensor * wo = ml.get_tensor_meta(tn(LLM_TENSOR_ATTN_OUT, "weight", il).str().c_str());
+                const ggml_tensor * wq = ml.get_tensor_meta(tn(LLM_TENSOR_ATTN_Q,   "weight", il_w).str().c_str());
+                const ggml_tensor * wo = ml.get_tensor_meta(tn(LLM_TENSOR_ATTN_OUT, "weight", il_w).str().c_str());
                 if (pimpl->dev_layer[il].dev == cpu_dev || wq == nullptr || wo == nullptr ||
-                        ml.get_tensor_meta(tn(LLM_TENSOR_ATTN_K, "weight", il).str().c_str()) == nullptr ||
-                        ml.get_tensor_meta(tn(LLM_TENSOR_ATTN_V, "weight", il).str().c_str()) == nullptr ||
+                        ml.get_tensor_meta(tn(LLM_TENSOR_ATTN_K, "weight", il_w).str().c_str()) == nullptr ||
+                        ml.get_tensor_meta(tn(LLM_TENSOR_ATTN_V, "weight", il_w).str().c_str()) == nullptr ||
                         hparams.n_head(il) % n_dev != 0) {
                     return 1;
                 }
@@ -4557,10 +4562,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
                                arch == LLM_ARCH_ZONOS3) {
                         filter_attn = [&](uint32_t il) {
-                            return il < hparams.n_layer() && !hparams.is_recr(il);
+                            return il < hparams.n_layer() && !hparams.is_recr(il) && !hparams.is_layer_idle(il);
                         };
                         filter_recr = [&](uint32_t il) {
-                            return il < hparams.n_layer() && hparams.is_recr(il);
+                            return il < hparams.n_layer() && hparams.is_recr(il) && !hparams.is_layer_idle(il);
                         };
 
                         if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {

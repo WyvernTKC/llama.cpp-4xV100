@@ -499,6 +499,10 @@ llama_context::llama_context(
     }
 
     if (cparams.n_ctx_seq > hparams.n_ctx_train) {
+        if (hparams.n_ctx_train_is_max) {
+            throw std::runtime_error(format("n_ctx_seq (%u) > n_ctx_train (%u): this model has no data for later positions",
+                    cparams.n_ctx_seq, hparams.n_ctx_train));
+        }
         LLAMA_LOG_WARN("%s: n_ctx_seq (%u) > n_ctx_train (%u) -- possible training context overflow\n",
                 __func__, cparams.n_ctx_seq, hparams.n_ctx_train);
     }
