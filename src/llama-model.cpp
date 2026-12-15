@@ -29,6 +29,7 @@
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
@@ -2278,6 +2279,32 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
     return buft_list;
 }
 
+// LLAMA_TENSOR_PLACEMENT=<file>: append one line per weight, "name<TAB>buffer type<TAB>host|device<TAB>bytes", with the
+//   buffer type this load chose (also with no_alloc). host = system memory: CPU, pinned host and host accelerator buffers.
+static void llama_write_tensor_placement(const llama_model_loader & ml) {
+    const char * path = getenv("LLAMA_TENSOR_PLACEMENT");
+    if (path == nullptr || path[0] == '\0') {
+        return;
+    }
+    FILE * f = fopen(path, "ab");
+    if (f == nullptr) {
+        LLAMA_LOG_WARN("%s: cannot open %s\n", __func__, path);
+        return;
+    }
+    for (const auto & [key, ctx] : ml.ctx_map) {
+        ggml_backend_buffer_type_t buft = key.buft;
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        const auto dev_type = dev ? ggml_backend_dev_type(dev) : GGML_BACKEND_DEVICE_TYPE_CPU;
+        const bool host = ggml_backend_buft_is_host(buft) || dev_type == GGML_BACKEND_DEVICE_TYPE_CPU ||
+                          dev_type == GGML_BACKEND_DEVICE_TYPE_ACCEL;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+            fprintf(f, "%s\t%s\t%s\t%zu\n", ggml_get_name(t), ggml_backend_buft_name(buft), host ? "host" : "device",
+                    ggml_nbytes(t));
+        }
+    }
+    fclose(f);
+}
+
 struct llama_model::impl {
     impl() = default;
 
@@ -2966,6 +2993,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
+
+    llama_write_tensor_placement(ml);
 
     // create the backend buffers
     // note: the buffers are owned by pimpl->ctxs_bufs, this is a raw-pointer view used to load the data
