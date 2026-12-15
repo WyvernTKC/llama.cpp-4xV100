@@ -16,6 +16,10 @@ Inputs
 Per glu group and expert: gate/up use H = X_e^T X_e over the expert's calibration tokens, down uses the float
 act(gate x) * (up x) of those tokens. H += (dk / n) diag(H), dead columns get 1, damping 1% of the mean diagonal; GPTQ
 runs in column order with lazy 128-column blocks, choosing each 32-column block's scales on the current (error-fed) row.
+Calibration size is the main limit (Qwen4 r4, 12-15, `check --test-every 6` on layers 10 + 30, 32 experts; held-out
+error vs the arm's blocks): routed gate/up Q4_1 -33% / -24% with 40 chunks of 2048 tokens (r4's stage, ~1.2-1.7k
+tokens per expert), -42% / -36% with 137 chunks; the routed down -6% / -3% -> -13% / -12%; dk 4096 beats 1024 at 40
+chunks (-34% vs -33%), dk 256 is worse. A better solver of the same objective (refine_cd) gains nothing.
 Output: a copy of the arm with those tensors' blocks rewritten in place (same types, sizes, offsets; every other byte
 copied). Experts without calibration tokens, or whose Cholesky fails, keep the arm's blocks.
 Asymmetric calibration (--teacher-dump, --qep-alpha; QEP / GPTAQ): the arm's own inputs X carry the rounding error of
@@ -34,7 +38,7 @@ Runs on the CPU (numba kernels in ggml's float32 order + MKL for the Hessians, C
 on a GPU also works where the torch wheel has kernels for it (the cu128 wheels start at sm_75, so not on the V100).
 
   python gptq.py run   SRC FOLD_MAP DUMP IMATRIX --arm ARM=OUT [--arm ARM2=OUT2] [--dk 1024] [--device cpu]
-  python gptq.py check SRC FOLD_MAP DUMP IMATRIX --arm ARM --layer 20 --calib-tokens 14336 [--experts 32]
+  python gptq.py check SRC FOLD_MAP DUMP IMATRIX --arm ARM --layer 20 --calib-tokens 14336 [--experts 32] [--cd-sweeps 3]
 """
 import argparse
 import json
@@ -223,18 +227,63 @@ def unpack(qt, blocks, dev):
 # GPTQ
 
 
+def damp_hessian(H, n, dk):
+    """the matrix GPTQ minimizes over, float64 copy of H (E, K, K): + (dk / n) diag(H), dead diagonal -> 1,
+    + DAMP * mean diag"""
+    h = H.double().clone()
+    dg = torch.diagonal(h, dim1=1, dim2=2)
+    nn = n.double().clamp(min=1)
+    dg += dg * (dk / nn)[:, None]
+    dg.copy_(torch.where(dg <= 0, torch.ones_like(dg), dg))
+    dg += DAMP * dg.mean(-1, keepdim=True)
+    return h
+
+
+def refine_cd(W, H, q, d, m, qt, sweeps):
+    """coordinate descent on GPTQ's objective sum over rows of (w - v) H (w - v)^T, block scales fixed: each weight in
+    turn takes the grid level nearest its 1-D optimum v_j + g_j / H_jj (g = (w - v) H), which never raises the
+    objective. Rows are independent; columns go in lazy 128-column blocks like gptq(). W (E, R, K) float rows, H
+    (E, K, K) float32 damped Hessian, (q, d, m) the start blocks; returns new levels q.
+    Qwen4 r4, layers 10 and 30, 32 experts (`check --cd-sweeps 3`, 12-15): after GPTQ it lowers the calibration error
+    of the routed gate/up by 3-4 more points but leaves their held-out error within 0.6 points of GPTQ's (Q4_1 / Q5_0):
+    GPTQ is limited by the calibration tokens per expert (~1.9k for 2048 inputs), not by its solver."""
+    E, R, K = W.shape
+    lo, hi = {QT.Q4_1: (0, 15), QT.Q5_0: (-16, 15), QT.Q8_0: (-127, 127)}[qt]
+    q = q.clone()
+    df = d.repeat_interleave(QK, -1)
+    mf = m.repeat_interleave(QK, -1) if m is not None else torch.zeros_like(df)
+    live = df != 0
+    sd = torch.where(live, df, torch.ones_like(df))
+    hd = torch.diagonal(H, dim1=1, dim2=2)
+    V = dequant(q, d, m)
+    for _ in range(sweeps):
+        G = torch.bmm(W - V, H)                  # fresh each sweep: no drift from the rank-1 updates
+        for b0 in range(0, K, LAZY):
+            b1 = min(b0 + LAZY, K)
+            D = torch.zeros((E, R, b1 - b0), device=W.device)
+            Gb = G[:, :, b0:b1].clone()
+            for j in range(b0, b1):
+                t = Gb[:, :, j - b0] / hd[:, None, j]
+                qo = q[:, :, j].float()
+                qn = torch.clamp(torch.round((V[:, :, j] + t - mf[:, :, j]) / sd[:, :, j]), lo, hi)
+                qn = torch.where(live[:, :, j], qn, qo)
+                dv = (qn - qo) * df[:, :, j]
+                q[:, :, j] = qn.to(torch.int16)
+                V[:, :, j] += dv
+                D[:, :, j - b0] = dv
+                if j + 1 < b1:
+                    Gb[:, :, j + 1 - b0:] -= dv[:, :, None] * H[:, None, j, j + 1:b1]
+            G -= torch.bmm(D, H[:, b0:b1, :])
+    return q
+
+
 def hinv_upper(H, n, dk):
     """per expert: H + (dk / n) diag(H), dead diagonal -> 1, + DAMP * mean diag; returns (U f32 with H^-1 = U^T U, ok)"""
     E = H.shape[0]
     U = torch.empty_like(H)
     ok = torch.ones(E, dtype=torch.bool, device=H.device)
     for c in range(0, E, CHOL_CHUNK):
-        h = H[c:c + CHOL_CHUNK].double()
-        dg = torch.diagonal(h, dim1=1, dim2=2)
-        nn = n[c:c + CHOL_CHUNK].double().clamp(min=1)
-        dg += dg * (dk / nn)[:, None]
-        dg.copy_(torch.where(dg <= 0, torch.ones_like(dg), dg))
-        dg += DAMP * dg.mean(-1, keepdim=True)
+        h = damp_hessian(H[c:c + CHOL_CHUNK], n[c:c + CHOL_CHUNK], dk)
         # J H J = L L^T (J reverses the order) gives H = R R^T with R = J L J upper, so H^-1 = U^T U with
         # U = R^-1 = J L^-1 J: one Cholesky and one triangular inverse instead of Cholesky, inverse, Cholesky
         L, i1 = torch.linalg.cholesky_ex(h.flip(-1, -2))
@@ -927,8 +976,21 @@ def cmd_check(a):
     arms = [{t.name: t for t in GGUFReader(x, "r").tensors} for x in a.arm]
     imat = load_imatrix(a.imatrix)
     dump = Dump(a.dump)
-    cal = np.arange(a.calib_tokens)
-    test = np.arange(a.calib_tokens, dump.n_tok)
+    if a.test_every:
+        # held out: every test_every-th chunk over the whole text, the same set at any --calib-tokens; calibration:
+        # calib_tokens / n_ctx of the other chunks, spread over the text
+        nc = dump.n_ctx
+        ch = np.arange(dump.n_tok // nc)
+        held = ch % a.test_every == a.test_every - 1
+        rest = ch[~held]
+        n_cal = min(len(rest), max(1, a.calib_tokens // nc))
+        cch = rest[np.unique(np.linspace(0, len(rest) - 1, n_cal).round().astype(int))]
+        cal = (cch[:, None] * nc + np.arange(nc)).ravel()
+        test = (ch[held][:, None] * nc + np.arange(nc)).ravel()
+    else:
+        cal = np.arange(a.calib_tokens)
+        test = np.arange(a.calib_tokens, dump.n_tok)
+    log(f"layer {a.layer}: calibration {len(cal)} tokens, held out {len(test)}, dk {a.dk:g}")
     Xc, Xt = dump.x(a.layer, dev, cal), dump.x(a.layer, dev, test)
     res = {}
     for g in glu_groups(a.fold_map)[a.layer]:
@@ -945,8 +1007,12 @@ def cmd_check(a):
                 sel = sorted({int(ranked[i]) for i in np.linspace(0, E - 1, a.experts).round().astype(int)})
         Hx, Hh, n, Wg, Wu, _, _ = group_hessians(g, src, Xc, tc, dev)
         si = torch.tensor(sel, device=dev)
+        n_med = float(n[si].float().median())
+        log(f"{g.get('gate', 'group')}: {len(sel)} of {E} experts, calibration tokens per expert median {n_med:.0f}")
         Ux, okx = hinv_upper(Hx[si], n[si], a.dk)
         Uh, okh = hinv_upper(Hh[si], n[si], a.dk)
+        if a.cd_sweeps:
+            Hdx, Hdh = (damp_hessian(h[si], n[si], a.dk).float() for h in (Hx, Hh))
         del Hx, Hh
         act = ACT[g["act"]]
         for name, kind in group_tensors(g):
@@ -964,24 +1030,41 @@ def cmd_check(a):
                 qr, dr, mr = rtn_cpu(W.cpu(), imp.cpu(), qt) if dev.type == "cpu" else rtn(W, imp, qt)
                 same = float((pack(qt, qr, dr, mr) == ab).mean())
                 qg, dg, mg = gptq_on(dev)(W.clone(), U, imp, qt)
-                Va, Vg = dequant(qa, da, ma), dequant(qg, dg, mg)
-                num = {"arm": 0.0, "gptq": 0.0}
-                den = 0.0
-                for i, e in enumerate(sel):
-                    Xe = Xt if tt is None else Xt[tt[e]]
-                    if Xe.shape[0] == 0:
-                        continue
-                    if kind == "h":
-                        Xe = act(Xe @ Wg[e].T) * (Xe @ Wu[e].T)
-                    den += float((Xe @ W[i].T).double().square().sum())
-                    num["arm"] += float((Xe @ (W[i] - Va[i]).T).double().square().sum())
-                    num["gptq"] += float((Xe @ (W[i] - Vg[i]).T).double().square().sum())
+                qg, dg = qg.to(dev), dg.to(dev)
+                mg = mg.to(dev) if mg is not None else None
+                Vs = {"arm": dequant(qa, da, ma), "gptq": dequant(qg, dg, mg)}
+                if a.cd_sweeps:
+                    Hd = Hdx if kind == "x" else Hdh
+                    Vs["gptq+cd"] = dequant(refine_cd(W, Hd, qg, dg, mg, qt, a.cd_sweeps), dg, mg)
+                    Vs["arm+cd"] = dequant(refine_cd(W, Hd, qa, da, ma, qt, a.cd_sweeps), da, ma)
+                # relative output error on the held-out tokens and (with --cd-sweeps) on the calibration tokens
+                sets = [("test", Xt, tt)] + ([("calib", Xc, tc)] if a.cd_sweeps else [])
+                err = {}
+                for sname, X, toks in sets:
+                    num, den = dict.fromkeys(Vs, 0.0), 0.0
+                    for i, e in enumerate(sel):
+                        Xe = X if toks is None else X[toks[e]]
+                        if Xe.shape[0] == 0:
+                            continue
+                        if kind == "h":
+                            Xe = act(Xe @ Wg[e].T) * (Xe @ Wu[e].T)
+                        den += float((Xe @ W[i].T).double().square().sum())
+                        for k, V in Vs.items():
+                            num[k] += float((Xe @ (W[i] - V[i]).T).double().square().sum())
+                    err[sname] = {k: v / den for k, v in num.items()}
                 key = f"{name} {qt.name}"
-                res[key] = {"rtn_equals_arm": same, "arm": num["arm"] / den, "gptq": num["gptq"] / den,
-                            "change": num["gptq"] / num["arm"] - 1, "experts": len(sel),
-                            "chol_ok": int((okx if kind == "x" else okh).sum())}
-                log(f"{key}: llama-quantize blocks reproduced {100 * same:.2f}%, held-out err arm {res[key]['arm']:.3e}, "
-                    f"gptq {100 * res[key]['change']:+.1f}%")
+                ht = err["test"]
+                res[key] = {"rtn_equals_arm": same, "arm": ht["arm"], "gptq": ht["gptq"],
+                            "change": ht["gptq"] / ht["arm"] - 1, "experts": len(sel),
+                            "chol_ok": int((okx if kind == "x" else okh).sum()), "err": err,
+                            "calib_tokens": len(cal), "tokens_per_expert_median": n_med, "dk": a.dk}
+                extra = "".join(f", {k} {100 * (ht[k] / ht['arm'] - 1):+.1f}%" for k in Vs if k not in ("arm", "gptq"))
+                if "calib" in err:
+                    hc = err["calib"]
+                    extra += " (calibration tokens: " + ", ".join(f"{k} {100 * (hc[k] / hc['arm'] - 1):+.1f}%"
+                                                                  for k in Vs if k != "arm") + ")"
+                log(f"{key}: llama-quantize blocks reproduced {100 * same:.2f}%, held-out err arm {ht['arm']:.3e}, "
+                    f"gptq {100 * res[key]['change']:+.1f}%{extra}")
     if a.out:
         Path(a.out).write_text(json.dumps(res, indent=1))
 
@@ -1026,6 +1109,13 @@ def main():
     p.add_argument("--layer", type=int, required=True)
     p.add_argument("--calib-tokens", type=int, required=True)
     p.add_argument("--experts", type=int, default=0, help="test this many experts spread over usage (0 = all)")
+    p.add_argument("--test-every", type=int, default=0,
+                   help="hold out every Nth chunk of the dump (the same tokens at any --calib-tokens) and take the "
+                        "calibration chunks spread over the others; 0 = calibration is the first --calib-tokens tokens "
+                        "and the rest is held out")
+    p.add_argument("--cd-sweeps", type=int, default=0,
+                   help="also refine GPTQ's and the arm's levels by this many coordinate-descent sweeps on GPTQ's "
+                        "objective (block scales fixed) and report them, plus the errors on the calibration tokens")
     p.add_argument("--device", default="cpu")
     p.add_argument("--out")
     a = ap.parse_args()
