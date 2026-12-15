@@ -19,6 +19,16 @@
 // The macro on the following line shifts it by a factor of 2**3=8, as was needed to fix https://github.com/ggml-org/llama.cpp/issues/18606 .
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
 
+// ggml-cpu returns zero for the 0/0 of a fully masked query (all -inf mask row: zero softmax sum and zero VKQ)
+static __device__ __forceinline__ float fattn_normalize(float value, float rowsum) {
+    return value == 0.0f && rowsum == 0.0f ? 0.0f : value/rowsum;
+}
+
+// the same for kernels that scale by the reciprocal: zero for an empty row, 1/rowsum otherwise
+static __device__ __forceinline__ float fattn_rowsum_inv(float rowsum) {
+    return rowsum == 0.0f ? 0.0f : 1.0f/rowsum;
+}
+
 // the relative-position bias of ggml_flash_attn_ext_set_rel_pos, read by the MMA kernel only (ggml_cuda_flash_attn_ext
 //   materializes it into a mask per head for the others): key c of stream s for token i of head h gets
 //   table[d] - table[n_row - 1] of row (h*n_q + s*n_tps + i), d = q_pos[s*n_tps + i] - kv_pos[s*n_kv + c], 0 <= d < n_row - 1 and
@@ -1178,7 +1188,7 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
     }
 
     // Write back final result:
-    *dst = dst_val / rowsum;
+    *dst = fattn_normalize(dst_val, rowsum);
 }
 
 // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
@@ -1289,7 +1299,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
     }
 
     // Write back final result:
-    *dst = dst_val / rowsum;
+    *dst = fattn_normalize(dst_val, rowsum);
 }
 
 // The columns of a head go to D/DS blocks of DS threads, so that more SMs read the partial results; each block finds the
@@ -1410,7 +1420,7 @@ static __global__ void flash_attn_combine_results(
         VKQ_denominator += KQ_max_scale * meta[l].y;
     }
 
-    float val = VKQ_numerator / VKQ_denominator;
+    float val = fattn_normalize(VKQ_numerator, VKQ_denominator);
     if (lse) {
         // a share whose cells are all masked has no weight in the combination, and must not give NaN
         val = VKQ_denominator > 0.0f ? val : 0.0f;

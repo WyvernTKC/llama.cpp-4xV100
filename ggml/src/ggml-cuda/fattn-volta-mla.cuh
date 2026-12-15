@@ -338,7 +338,7 @@ static __global__ void flash_attn_volta_mla(
 
     // the share of this block: unnormalized O and (max, sum) of each head, or the normalized O for one block
     if (lane == 0) {
-        alpha_s[warp] = gridDim.y == 1 ? 1.0f/l_run : 1.0f;
+        alpha_s[warp] = gridDim.y == 1 ? fattn_rowsum_inv(l_run) : 1.0f;
         if (gridDim.y != 1) {
             const int j_dst = ((sequence*int(ne01.z))*ne02 + head0 + warp)*gridDim.y + blockIdx.y;
             dst_meta[j_dst] = make_float2(m_run, l_run);
