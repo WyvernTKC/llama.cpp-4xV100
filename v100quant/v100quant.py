@@ -102,6 +102,14 @@ more than that share of its gap is rejected. Results measured before the TV line
 With --indep-text the default score is tv + i_tv (the two domains weigh the same) and i_p999 joins the guards; a
 comparison scores on the terms all its measurements carry, and stored measurements without the i_ terms are measured
 again when a stage resumes (grow cache, probes, controls, arms).
+The eval chats and the tool-call slice score only the model's own turns (--kld-tokens assistant, default since 12-15):
+llama perplexity finds the assistant turns from the chat template (reply, thought, tool calls, end of turn) and skips the
+system / user / tool-result tokens, which the model never writes. On the Qwen4 r4 all-Q4_1 arm those were 63% of the
+tool slice and 97% of its KLD (tool results KLD 0.55, tool definitions 0.95, the model's turns 0.027), so t_tv measured
+mostly how the quantized model predicts the JSON it is given; on the eval chats the user turns were 19% of the tokens
+and 55% of the KLD. r4 rescored on assistant tokens: GPTQ vs the plain mix on the tool slice -0.113 [-0.184, -0.045]
+of the TV gap -> -0.047 [-0.114, +0.017], on the chats -0.084 -> -0.066 [-0.108, -0.028]; the mix vs the random-order
+control on the tool slice -0.159 -> -0.316. The --indep-text slice is plain text and scores every token.
 Every measurement also keeps its per-token values (LLAMA_KLD_DUMP of llama perplexity: KLD, TV, same top) and per-prompt
 chat values in <work>/tok/<tag>.npz; paired() compares two measurements over the same tokens and prompts with a 64-token
 block bootstrap (GPTQ accept log, report). A guard counts as broken only when its paired interval is above zero too.
@@ -887,7 +895,8 @@ def backfill_slice(args, st, env, part):
     ar = st["arms"]
     lacks = {"indep": lambda k: indep_on(args, st) and k.get("i_id") != indep_id(st["indepbase"]),
              "tool": lambda k: tool_on(args, st) and k.get("t_id") != tool_id(st["tools"])}[part]
-    todo = [t for t, r in ar["arms"].items() if lacks(r["kld"])]
+    # an arm that scored other tokens of the chat texts is measured whole again by stage arms, not backfilled
+    todo = [t for t, r in ar["arms"].items() if lacks(r["kld"]) and kld_tokens_of(r["kld"]) == args.kld_tokens]
     if not todo:
         return
     with GpuLock(f"v100quant-{part}base", not args.no_lock):
@@ -1032,14 +1041,15 @@ PPL_JOB_RE = re.compile(r"^ppl_job (\d+) begin: .*?^ppl_job \1 end$", re.M | re.
 
 def ppl_jobs(args, env, model, tasks, devs, log_file, tag):
     """one llama perplexity process on devs that loads model once and runs tasks in order (LLAMA_PPL_JOBS):
-    ("kld", base, dump) -> the log of that KLD run, ("chat", prompts) -> first-token distributions [{id: logprob}]
-    of the prompts, one prompt at a time (so a prompt's values do not depend on the others or on the slicing)"""
+    ("kld", base, dump[, tokens]) -> the log of that KLD run (tokens "assistant": the assistant turns only),
+    ("chat", prompts) -> first-token distributions [{id: logprob}] of the prompts, one prompt at a time (so a prompt's
+    values do not depend on the others or on the slicing)"""
     work = Path(args.work)
     jf = work / f"{tag}.jobs.txt"
     lines, files = [], []
     for i, t in enumerate(tasks):
         if t[0] == "kld":
-            lines.append(f"kld\t{t[1]}\t{t[2]}")
+            lines.append(f"kld\t{t[1]}\t{t[2]}" + (f"\t{t[3]}" if len(t) > 3 and t[3] != "all" else ""))
             files.append(None)
         else:
             pf, of = work / f"{tag}.chat{i}.json", work / f"{tag}.chat{i}.out.json"
@@ -1263,12 +1273,22 @@ def tool_id(tb):
     return f"{Path(tb['eval']['file']).name}:{tb['eval']['tokens']}"
 
 
+CHAT_PARTS = ("ppl", "tool")   # the KLD texts rendered with the chat template: --kld-tokens applies to them
+
+
+def kld_tokens_of(k):
+    """which tokens of the chat texts a measurement scored (measurements from before 12-15 scored all)"""
+    return (k or {}).get("kld_tokens", "all")
+
+
 def lacks_slices(args, st, k):
     """a stored measurement without the i_ / t_ terms of the current indep base / tool-call slice (taken before it
-    existed, or against another text): measure it again, or scores mix term sets"""
+    existed, or against another text), or one that scored other tokens of the chat texts (--kld-tokens): measure it
+    again, or scores mix term sets"""
     k = k or {}
     return (indep_on(args, st) and k.get("i_id") != indep_id(st["indepbase"])) or \
-        (tool_on(args, st) and k.get("t_id") != tool_id(st["tools"]))
+        (tool_on(args, st) and k.get("t_id") != tool_id(st["tools"])) or \
+        kld_tokens_of(k) != getattr(args, "kld_tokens", "all")
 
 
 def measure_many(args, st, env, items, on_done=None, what=("ppl", "chat", "indep", "tool")):
@@ -1287,6 +1307,7 @@ def measure_many(args, st, env, items, on_done=None, what=("ppl", "chat", "indep
         d = json.loads(Path(cb["file"]).read_text(encoding="utf-8"))
         prompts, ref = d["prompts"], [{int(k): v for k, v in x.items()} for x in d["probs"]]
     chat_ppl = cb.get("via") == "ppl"
+    toks = getattr(args, "kld_tokens", "all")
     ib = st["indepbase"] if "indep" in what and indep_on(args, st) else None
     tb = st["tools"] if "tool" in what and tool_on(args, st) else None
     texts = [(part, base, suffix) for part, base, suffix in
@@ -1322,6 +1343,8 @@ def measure_many(args, st, env, items, on_done=None, what=("ppl", "chat", "indep
                 res["i_id"] = indep_id(ib)
             if "tool" in parts[i]:
                 res["t_id"] = tool_id(tb)
+            if any(p in parts[i] for p in CHAT_PARTS):
+                res["kld_tokens"] = toks
             if n_chat:
                 chat = [p for k in sorted(k for k in parts[i] if isinstance(k, tuple)) for p in parts[i][k]]
                 kls, flips = chat_kl_each(ref, chat)
@@ -1347,7 +1370,7 @@ def measure_many(args, st, env, items, on_done=None, what=("ppl", "chat", "indep
                 if e[0] == "kld":
                     dump = tokdir / f"{tag}{e[3]}.kldtok"
                     dump.unlink(missing_ok=True)
-                    tasks.append(("kld", e[2], dump))
+                    tasks.append(("kld", e[2], dump, toks if e[1] in CHAT_PARTS else "all"))
                 else:
                     tasks.append(("chat", prompts[e[1]:e[2]]))
             res = ppl_jobs(args, env, model, tasks, devs, work / f"kld-{tag}.p{pn}.log", f"{tag}.p{pn}")
@@ -3120,7 +3143,9 @@ def report(args, st):
               f"(--indep-text: human-written, another domain than the self-generated eval chats).", ""]
     L += [f"Score: {' + '.join(score_keys(b['kld'], *(r['kld'] for r in arms.values())))} as fractions of the all-high.."
           f"all-low gap; guards (reported, GPTQ may not raise them by more than {args.guard_gap} of their gap): "
-          f"{', '.join(GUARD_KEYS)}. TV = mean total variation per token.", ""]
+          f"{', '.join(GUARD_KEYS)}. TV = mean total variation per token. The eval chats"
+          f"{' and the tool-call slice' if has_tool else ''} score "
+          f"{'the assistant turns only' if kld_tokens_of(b['kld']) == 'assistant' else 'every token'} (--kld-tokens).", ""]
     L += ["| file | size GB | KLD mean | TV | KLD 99.9% | same top % |" + (" chat KL | flips |" if has_chat else "") + ind_h +
           " tg t/s | pp t/s |", "|---|---|---|---|---|---|" + ("---|---|" if has_chat else "") + ind_s + "---|---|"]
     for tag, r in arms.items():
@@ -3339,6 +3364,13 @@ def main():
     r.add_argument("--tool-eval-tokens", type=int, default=32_000,
                    help="tokens of the held-out tool-call slice: every KLD also runs on it (terms t_mean, t_tv, ...), t_tv "
                         "joins the default score and t_p999 the guards (stage tools; 0 = off)")
+    r.add_argument("--kld-tokens", choices=["assistant", "all"], default=None,
+                   help="tokens of the eval chats and the tool-call slice that the text KLD terms score: assistant = the "
+                        "model's own turns (reply, thought, tool calls, end of turn), found from the chat template by "
+                        "llama perplexity; all = every token, prompts and tool results too (before 12-15; on the Qwen4 r4 "
+                        "tool slice those were 63%% of the tokens and 97%% of its KLD). Default assistant for a new work "
+                        "dir; one whose arms are measured keeps what they used (switch with --stage arms --redo, later "
+                        "stages then measure again what they reuse)")
     r.add_argument("--chat-prompts", type=int, default=512,
                    help="self-generated user turns (half of them one-sentence instructions) whose first reply token is scored "
                         "in every KLD (0 = text KLD only)")
@@ -3512,6 +3544,15 @@ def main():
         sys.exit(f"--score: unknown terms {bad}; use mean, tv, p99, p999, max, chat (i_mean, i_tv, ... with --indep-text, "
                  f"t_mean, t_tv, ... with the tool-call slice)")
     SCORE_KEYS = a.score
+    # KLD tokens: every score is a fraction of the arms' gap, so a work dir keeps what its arms scored; assistant if none
+    arms_done = st["arms"]["arms"] if st.done("arms") else {}
+    arms_part = st.d.get("arms_partial") or {}
+    used = kld_tokens_of(next(iter(arms_done.values()))["kld"]) if arms_done else None
+    if a.kld_tokens is None:
+        a.kld_tokens = used or (kld_tokens_of(next(iter(arms_part.values()))["kld"]) if arms_part else "assistant")
+    elif used and a.kld_tokens != used and not (a.stage == "arms" and a.redo):
+        sys.exit(f"--kld-tokens {a.kld_tokens}: the arms of this work dir scored {used} tokens of the chat texts; switch "
+                 f"with --stage arms --redo --kld-tokens {a.kld_tokens} first")
     # exact scales: on for a new work dir; a mix is spliced from its arms' stores, so it follows what they were built with
     built = (st.d.get("quantize") or {}).get("exact_scales")
     if built is None and (st.done("arms") or "arms_partial" in st.d or any(Path(a.work).glob("arm-*.gguf"))):
@@ -3522,7 +3563,8 @@ def main():
         log(f"warning: --{'' if a.exact_scales else 'no-'}exact-scales differs from the arms in this work dir (built "
             f"{'with' if built else 'without'}): new quantizations will not match the arm stores they are measured against")
     log(f"exact scales {'on' if a.exact_scales else 'off'}; GPTQ {'on' if a.gptq else 'off'}; indep text "
-        f"{a.indep_text + f' ({a.indep_chunks} chunks)' if a.indep_text else 'off'}; score {' + '.join(SCORE_KEYS)}")
+        f"{a.indep_text + f' ({a.indep_chunks} chunks)' if a.indep_text else 'off'}; score {' + '.join(SCORE_KEYS)}; "
+        f"chat texts score {a.kld_tokens} tokens")
     if not a.abliterate:
         stages = [x for x in stages if x != "ablate"]
     elif not (a.harmful and a.harmless) and not st.done("ablate"):
