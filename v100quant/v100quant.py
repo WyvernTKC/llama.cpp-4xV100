@@ -7,7 +7,11 @@ needed, F16 if required, F32 only if absolutely necessary (1-D vectors, kernels 
 type ends up in a file this script builds (check_types).
 
 Stages (each one records its result in <work>/state.json and is skipped on a rerun):
-  inspect  read the source header, classify tensors into tiers and decision units, lint for V100 traps
+  inspect  read the source header, classify tensors into tiers and decision units, lint for V100 traps. Only weights the
+           launcher keeps in device memory are units: llama fit-params loads the metadata with the launcher's placement
+           flags and env, and the loader writes where each weight goes (LLAMA_TENSOR_PLACEMENT). Host-resident weights
+           (-ot / --n-cpu-moe offloads, tables a model keeps on the host such as Qwen4's PLE table) cost no VRAM and keep
+           the high type; they still count in --max-size, which is the file size
   gen      generate English calibration and eval chats with the source model itself (llama-server)
   tools    tool-call sessions written by the source model itself (a user turn that needs some of 2-4 generic tools, the
            model's calls, results the model writes as the tools, its answer; rendered by the chat template with the tool
@@ -204,10 +208,13 @@ def n_elem(t):
     return n
 
 
-def classify(reader):
+def classify(reader, on_device=None):
     """tiers: keep (left as in source), A (always high), F (float control matrices), units (per layer gateup / down,
-    budget-driven)."""
+    budget-driven). on_device: the set of weights the launcher keeps in device memory (probe_placement), or None (all);
+    a weight in host memory costs no VRAM, so it is never a unit and keeps the high type, and so does the rest of its
+    unit (gate and up share one type)."""
     keep, tier_a, units, tier_f = [], [], {}, []
+    off_device = set()
     for t in reader.tensors:
         name = t.name
         if len(t.shape) < 2 or KEEP_RE.search(name):
@@ -223,8 +230,12 @@ def classify(reader):
             units.setdefault(key, {"layer": layer, "kind": "down" if kind == "down" else "gateup", "tensors": [], "n": 0})
             units[key]["tensors"].append(name)
             units[key]["n"] += n_elem(t)
+            if on_device is not None and name not in on_device:
+                off_device.add(key)
             continue
         tier_a.append(name)
+    for key in sorted(off_device):
+        tier_a += units.pop(key)["tensors"]
     return keep, tier_a, units, tier_f
 
 
@@ -344,6 +355,48 @@ def parse_launcher(path):
             # posix mode undoes the \" escapes of --chat-template-kwargs "{\"k\":\"v\"}" (posix=False kept only '{\')
             flags = shlex.split(tail, posix=True)
     return env, flags, affinity
+
+
+# launcher flags that decide where llama.cpp puts the weights: (names, takes a value)
+PLACEMENT_FLAGS = [(("-ngl", "--gpu-layers", "--n-gpu-layers"), True), (("-sm", "--split-mode"), True),
+                   (("-ts", "--tensor-split"), True), (("-mg", "--main-gpu"), True), (("-dev", "--device"), True),
+                   (("-ot", "--override-tensor"), True), (("-ncmoe", "--n-cpu-moe"), True), (("-cmoe", "--cpu-moe"), False),
+                   (("-lm", "--load-mode"), True), (("-lzm", "--lazy-mode"), True), (("--no-host",), False)]
+
+
+def placement_args(flags):
+    """the PLACEMENT_FLAGS of a launcher command line, every occurrence in order (-ot may repeat)"""
+    out = []
+    i = 0
+    while i < len(flags):
+        for names, val in PLACEMENT_FLAGS:
+            if flags[i] in names:
+                out += [flags[i]] + ([flags[i + 1].strip('"')] if val and i + 1 < len(flags) else [])
+                i += 1 if val else 0
+                break
+        i += 1
+    return out
+
+
+def probe_placement(args, env, flags, model):
+    """{weight name: "host" | "device"} as the launcher loads model: llama fit-params reads the model's metadata with the
+    launcher's placement flags and env and allocates nothing, and the loader writes the buffer of each weight
+    (LLAMA_TENSOR_PLACEMENT). Host = system memory (CPU, pinned host, lazy reads), so -ot / --n-cpu-moe offloads and
+    tables a model keeps on the host (Qwen4's PLE table) count as host without a rule of their own."""
+    work = Path(args.work)
+    out, lf = work / "placement.tsv", work / "placement.log"
+    out.unlink(missing_ok=True)
+    lf.unlink(missing_ok=True)
+    run([LLAMA, "fit-params", "-m", model, "--fit-print", "on", "-c", "4096", *placement_args(flags)],
+        {**common_env(env), "LLAMA_TENSOR_PLACEMENT": str(out)}, None, lf)
+    if not out.exists():
+        raise RuntimeError(f"placement probe: {LLAMA} wrote no {out.name} (a build without LLAMA_TENSOR_PLACEMENT?), see {lf}")
+    where = {}
+    for line in out.read_text(encoding="utf-8").splitlines():
+        f = line.split("\t")
+        if len(f) == 4:
+            where[f[0]] = f[2]
+    return where
 
 
 def pick_flags(flags, wanted):
@@ -2300,10 +2353,20 @@ def stage_ablate_ara(args, st, env, flags, affinity):
                       "n_eval": n_h, "pareto": front})
 
 
-def stage_inspect(args, st):
+def stage_inspect(args, st, env, flags, affinity):
     r = GGUFReader(args.src, "r")
-    keep, tier_a, units, tier_f = classify(r)
+    where = probe_placement(args, env, flags, args.src)
+    on_device = {n for n, w in where.items() if w == "device"}
+    if not on_device:
+        raise RuntimeError("placement probe: the launcher keeps no weight in device memory, so there is nothing to search")
+    keep, tier_a, units, tier_f = classify(r, on_device)
     sizes = {t.name: n_elem(t) for t in r.tensors}
+    host = sorted(n for n in tier_a if n not in on_device)
+    host_units = [n for n in host if UNIT_RE.match(n)]
+    log(f"placement under the launcher: {len(on_device)} weights in device memory, {len(where) - len(on_device)} in host "
+        f"memory; {len(host)} host-resident weights ({sum(sizes[n] for n in host) / 1e9:.2f} B) keep {HIGH}"
+        + (f", {len(host_units)} of them FFN weights left out of the units" if host_units else "")
+        + (f": {', '.join(host[:6])}{' ...' if len(host) > 6 else ''}" if host else ""))
     issues = lint(r, args.devices)
     n_units = sum(u["n"] for u in units.values())
     n_a = sum(sizes[n] for n in tier_a)
@@ -2316,7 +2379,8 @@ def stage_inspect(args, st):
     if odd:   # llama-quantize copies these unchanged; prep turns float ones into F16/F32, other types cannot be fixed
         log(f"{len(odd)} kept tensors are neither F16 nor F32 (e.g. {odd[:4]}): prep rewrites them")
     st.set("inspect", {"tier_a": tier_a, "tier_f": tier_f, "keep": keep, "units": units, "n_a": n_a, "n_f": n_f,
-                       "n_keep_bytes": 0, "arch": r.fields[gguf.Keys.General.ARCHITECTURE].contents(), "issues": issues})
+                       "n_keep_bytes": 0, "arch": r.fields[gguf.Keys.General.ARCHITECTURE].contents(), "issues": issues,
+                       "host": host})
 
 
 def size_of(st, low_units, low, mid_units=(), mid=None):
@@ -3591,9 +3655,7 @@ def main():
                 log("arm quantization: started in the background")
                 bg["arms"] = ex.submit(build_arms, a, st)
         log(f"stage {s}")
-        if s == "inspect":
-            stage_inspect(a, st)
-        elif s == "alloc":
+        if s == "alloc":
             stage_alloc(a, st)
         else:
             globals()[f"stage_{s}"](a, st, env, flags, affinity)

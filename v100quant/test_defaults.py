@@ -55,9 +55,9 @@ try:
     check("new dir runs", err is None, err)
     check("new dir: exact scales + GPTQ on", seen.get("exact") is True and seen.get("gptq") is True, seen)
     if has_wiki:
-        check("new dir: wiki text, 20 chunks, score tv + i_tv",
+        check("new dir: wiki text, 20 chunks, score tv + i_tv + t_tv",
               seen.get("indep") and Path(seen["indep"]).name == "wiki.test.raw" and seen.get("chunks") == 20
-              and tuple(seen.get("score")) == ("tv", "i_tv"), seen)
+              and tuple(seen.get("score")) == ("tv", "i_tv", "t_tv"), seen)
         check("new dir: indepbase and gptq run, refusals not", "indepbase" in calls and "gptq" in calls
               and "refusals" not in calls and "q8diag" not in calls, calls)
     else:
@@ -66,7 +66,7 @@ try:
     # 2. off switches
     err = run_main(tmp / "w2", "--no-exact-scales", "--no-gptq", "--indep-text", "none")
     check("off switches", err is None and seen.get("exact") is False and not seen.get("gptq") and seen.get("indep") is None
-          and tuple(seen.get("score")) == ("tv",) and "indepbase" not in calls and "gptq" not in calls, (err, seen, calls))
+          and tuple(seen.get("score")) == ("tv", "t_tv") and "indepbase" not in calls and "gptq" not in calls, (err, seen, calls))
 
     # 3. --abliterate adds the refusal stage after gptq
     pf = tmp / "p.txt"
@@ -235,6 +235,12 @@ try:
     finally:
         vq.Server, vq.GpuLock, ab.evaluate = keep8
     check("ablate split: 100 harmful, 300 harmless KL prompts", split8.get("h") == 100 and split8.get("s") == 300, split8)
+
+    # 9. placement probe flags: every placement flag of a launcher line, -ot each time, server-only flags left out
+    pa = vq.placement_args(["-m", "x.gguf", "--port", "8080", "-ngl", "999", "-sm", "tensor", "--jinja", "-ot", "a=CPU",
+                            "-cmoe", "--n-cpu-moe", "4", "-ot", '"b=CPU"', "--no-host"])
+    check("placement flags", pa == ["-ngl", "999", "-sm", "tensor", "-ot", "a=CPU", "-cmoe", "--n-cpu-moe", "4", "-ot", "b=CPU",
+                                    "--no-host"], pa)
 finally:
     for s, f in keep.items():
         setattr(vq, f"stage_{s}", f)
