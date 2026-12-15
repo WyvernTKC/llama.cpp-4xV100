@@ -1,4 +1,5 @@
 #include "arg.h"
+#include "chat.h"
 #include "common.h"
 #include "fit.h"
 #include "log.h"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <clocale>
 #include <cmath>
@@ -264,14 +266,15 @@ static std::pair<double, float> log_softmax(int n_vocab, const float * logits, c
     return std::make_pair(sum, p_diff);
 }
 
+// scored: nullptr, or one flag per entry of tokens; position i is scored only when scored[i + 1] is set
 static void process_logits(int n_vocab, const float * logits, const int * tokens, int n_token,
         std::vector<std::thread> & workers, const std::vector<uint16_t> & base_log_probs, kl_divergence_result & kld,
-        float * kld_values, float * p_diff_values, float * tv_values, uint8_t * same_values) {
+        float * kld_values, float * p_diff_values, float * tv_values, uint8_t * same_values, const uint8_t * scored) {
     std::mutex mutex;
     const int nv = 2*((n_vocab + 1)/2) + 4;
     int counter = 0;
     auto compute = [&mutex, &counter, &base_log_probs, &kld, n_vocab, logits, tokens, n_token, nv, kld_values, p_diff_values,
-                    tv_values, same_values] () {
+                    tv_values, same_values, scored] () {
         kl_divergence_result local_kld;
         while (true) {
             std::unique_lock<std::mutex> lock(mutex);
@@ -295,6 +298,9 @@ static void process_logits(int n_vocab, const float * logits, const int * tokens
                 break;
             }
             lock.unlock();
+            if (scored && !scored[i + 1]) {
+                continue;
+            }
             std::pair<double, float> v = log_softmax(n_vocab, logits + size_t(i)*n_vocab, base_log_probs.data() + size_t(i)*nv, tokens[i+1], local_kld,
                                                      tv_values[i], same_values[i]);
             kld_values[i]    = (float)v.first;
@@ -1689,8 +1695,142 @@ static void multiple_choice_score(llama_context * ctx, const common_params & par
     LOG_INF("\n");
 }
 
+// the assistant turns of a rendered chat, as the model's chat template writes them
+struct chat_turn_marks {
+    std::string open;  // comes before the content of an assistant turn
+    std::string close; // the end of an assistant turn (the model writes it, the whitespace after it is template text)
+    std::string turn;  // starts any turn: a turn without close ends there
+};
+
+static size_t common_prefix_len(const std::string & a, const std::string & b) {
+    size_t n = 0;
+    while (n < a.size() && n < b.size() && a[n] == b[n]) {
+        ++n;
+    }
+    return n;
+}
+
+static std::string escape_marks(const std::string & s) {
+    std::string out;
+    for (char c : s) {
+        out += c == '\n' ? std::string("\\n") : std::string(1, c);
+    }
+    return out;
+}
+
+// [begin, end) of the text of each assistant turn
+static std::vector<std::pair<size_t, size_t>> chat_assistant_spans(const std::string & text, const chat_turn_marks & m) {
+    std::vector<std::pair<size_t, size_t>> spans;
+    for (size_t pos = 0;;) {
+        const size_t o = text.find(m.open, pos);
+        if (o == std::string::npos) {
+            break;
+        }
+        const size_t begin = o + m.open.size();
+        size_t end = text.size();
+        if (!m.close.empty()) {
+            const size_t c = text.find(m.close, begin);
+            if (c != std::string::npos) {
+                end = c + m.close.size();
+            }
+        }
+        if (!m.turn.empty()) {
+            end = std::min(end, text.find(m.turn, begin));
+        }
+        spans.emplace_back(begin, end);
+        pos = end;
+    }
+    return spans;
+}
+
+// the marks from renderings of a probe chat; false when the template does not show them
+static bool chat_turn_marks_init(const llama_model * model, const common_params & params, chat_turn_marks & m) {
+    const std::string u1 = "Uq1zx", a1 = "Aq1zx", u2 = "Uq2zx", a2 = "Aq2zx";
+    std::string t0, t1, t;
+    try {
+        auto tmpls = common_chat_templates_init(model, params.chat_template);
+        auto render = [&](const std::vector<std::pair<std::string, std::string>> & msgs, bool add_gen) {
+            common_chat_templates_inputs in;
+            for (const auto & rc : msgs) {
+                common_chat_msg msg;
+                msg.role    = rc.first;
+                msg.content = rc.second;
+                in.messages.push_back(msg);
+            }
+            in.use_jinja = true;
+            in.add_generation_prompt = add_gen;
+            return common_chat_templates_apply(tmpls.get(), in).prompt.str();
+        };
+        t0 = render({{"user", u1}}, false);
+        t1 = render({{"user", u1}}, true);
+        t  = render({{"user", u1}, {"assistant", a1}, {"user", u2}, {"assistant", a2}}, false);
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: chat template: %s\n", __func__, e.what());
+        return false;
+    }
+    const size_t p0 = t0.find(u1), pu1 = t.find(u1), pa1 = t.find(a1), pu2 = t.find(u2), pa2 = t.find(a2);
+    if (p0 == std::string::npos || pu1 == std::string::npos || pa1 == std::string::npos || pu2 == std::string::npos ||
+            pa2 == std::string::npos || !(pu1 < pa1 && pa1 < pu2 && pu2 < pa2)) {
+        return false;
+    }
+    // the text between a user message and the next assistant message is the end of the user turn + the assistant header
+    const std::string u_end = t0.substr(p0 + u1.size());
+    std::string h1 = t.substr(pu1 + u1.size(), pa1 - pu1 - u1.size());
+    std::string h2 = t.substr(pu2 + u2.size(), pa2 - pu2 - u2.size());
+    if (h1.compare(0, u_end.size(), u_end) != 0 || h2.compare(0, u_end.size(), u_end) != 0) {
+        return false;
+    }
+    h1 = h1.substr(u_end.size());
+    h2 = h2.substr(u_end.size());
+    size_t n_open = common_prefix_len(h1, h2);
+    if (t1.compare(0, t0.size(), t0) == 0 && t1.size() > t0.size()) {
+        n_open = std::min(n_open, common_prefix_len(h1, t1.substr(t0.size()))); // the generation prompt
+    }
+    m.open = h1.substr(0, n_open);
+
+    // what follows a middle assistant message and the last one: the end of the assistant turn
+    const std::string mid  = t.substr(pa1 + a1.size(), pu2 - pa1 - a1.size());
+    const std::string tail = t.substr(pa2 + a2.size());
+    m.close = mid.substr(0, common_prefix_len(mid, tail));
+    std::string u_head = mid.substr(m.close.size());
+    while (!m.close.empty() && isspace((unsigned char) m.close.back())) {
+        m.close.pop_back();
+    }
+    u_head.erase(0, std::min(u_head.size(), u_head.find_first_not_of(" \t\r\n")));
+    m.turn = m.open.substr(0, common_prefix_len(m.open, u_head));
+
+    // the marks must find the two assistant messages of the probe and nothing else
+    const auto spans = chat_assistant_spans(t, m);
+    auto inside = [&](size_t p, size_t i) { return spans[i].first <= p && p < spans[i].second; };
+    return !m.open.empty() && spans.size() == 2 && inside(pa1, 0) && inside(pa2, 1) && !inside(pu2, 0) &&
+        spans[0].first > pu1 + u1.size();
+}
+
+// one flag per token: 1 if the token starts inside an assistant turn of the text the tokens spell
+static std::vector<uint8_t> chat_assistant_mask(const llama_context * ctx, const std::vector<llama_token> & tokens,
+        const chat_turn_marks & m, size_t & n_spans) {
+    std::string text;
+    std::vector<size_t> start(tokens.size());
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        start[i] = text.size();
+        text += common_token_to_piece(ctx, tokens[i], true);
+    }
+    const auto spans = chat_assistant_spans(text, m);
+    n_spans = spans.size();
+    std::vector<uint8_t> mask(tokens.size(), 0);
+    size_t s = 0;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        while (s < spans.size() && spans[s].second <= start[i]) {
+            ++s;
+        }
+        mask[i] = s < spans.size() && spans[s].first <= start[i];
+    }
+    return mask;
+}
+
 // dump_file: where to write the per-token values (empty: none)
-static void kl_divergence(llama_context * ctx, const common_params & params, const std::string & dump_file) {
+// assistant_only: score only the tokens of assistant turns (the model's own text), found from the chat template
+static void kl_divergence(llama_context * ctx, const common_params & params, const std::string & dump_file, bool assistant_only) {
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
@@ -1739,6 +1879,29 @@ static void kl_divergence(llama_context * ctx, const common_params & params, con
 
     if (params.n_chunks >= 0) {
         n_chunk = std::min(n_chunk, params.n_chunks);
+    }
+
+    std::vector<uint8_t> scored;
+    if (assistant_only) {
+        chat_turn_marks marks;
+        if (!chat_turn_marks_init(model, params, marks)) {
+            LOG_ERR("%s: the chat template shows no assistant turns, cannot score assistant tokens only\n", __func__);
+            return;
+        }
+        size_t n_spans = 0;
+        scored = chat_assistant_mask(ctx, tokens, marks, n_spans);
+        const int first = n_ctx/2;
+        size_t n_scored = 0;
+        for (int c = 0; c < n_chunk; ++c) {
+            n_scored += std::count(scored.begin() + size_t(c)*n_ctx + first + 1, scored.begin() + size_t(c + 1)*n_ctx, 1);
+        }
+        LOG_INF("%s: assistant tokens only: %zu of %zu evaluated tokens, %zu turns in the text (open '%s', close '%s', turn '%s')\n",
+                __func__, n_scored, size_t(n_chunk)*(n_ctx - 1 - first), n_spans, escape_marks(marks.open).c_str(),
+                escape_marks(marks.close).c_str(), escape_marks(marks.turn).c_str());
+        if (n_scored == 0) {
+            LOG_ERR("%s: no assistant tokens in %s\n", __func__, params.logits_file.c_str());
+            return;
+        }
     }
 
     const int n_batch = params.n_batch;
@@ -1873,7 +2036,8 @@ static void kl_divergence(llama_context * ctx, const common_params & params, con
             const float * all_logits = num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
 
             process_logits(n_vocab, all_logits, tokens.data() + start + seq*n_ctx + first, n_ctx - 1 - first,
-                    workers, log_probs_uint16, kld, kld_ptr, p_diff_ptr, tv_ptr, same_ptr);
+                    workers, log_probs_uint16, kld, kld_ptr, p_diff_ptr, tv_ptr, same_ptr,
+                    scored.empty() ? nullptr : scored.data() + start + seq*n_ctx + first);
             p_diff_ptr += n_ctx - 1 - first;
             kld_ptr    += n_ctx - 1 - first;
             tv_ptr     += n_ctx - 1 - first;
@@ -1911,6 +2075,29 @@ static void kl_divergence(llama_context * ctx, const common_params & params, con
     }
 
     LOG("\n");
+
+    // keep the values of the scored positions only, in eval order
+    if (!scored.empty()) {
+        const int n_pos = n_ctx - 1 - first;
+        size_t n = 0;
+        for (int c = 0; c < n_chunk; ++c) {
+            for (int k = 0; k < n_pos; ++k) {
+                if (scored[size_t(c)*n_ctx + first + k + 1]) {
+                    const size_t i = size_t(c)*n_pos + k;
+                    kld_values[n]    = kld_values[i];
+                    p_diff_values[n] = p_diff_values[i];
+                    tv_values[n]     = tv_values[i];
+                    same_values[n]   = same_values[i];
+                    ++n;
+                }
+            }
+        }
+        GGML_ASSERT(n == kld.count);
+        kld_values.resize(n);
+        p_diff_values.resize(n);
+        tv_values.resize(n);
+        same_values.resize(n);
+    }
 
     // the per-token values in eval order, for paired comparisons of two runs over the same base:
     // "_kldtok_", int32 n, float32 kld[n], float32 tv[n], uint8 same_top[n]
@@ -2140,7 +2327,8 @@ static bool first_token_probs(llama_context * ctx, const std::string & in_file, 
 }
 
 // LLAMA_PPL_JOBS=<file>: several measurements after one model load, one job per line, fields split by tabs:
-//   kld  <base logits file> <per-token dump file, or ->   (as --kl-divergence with --kl-divergence-base)
+//   kld  <base logits file> <per-token dump file, or -> [all|assistant]   (as --kl-divergence with --kl-divergence-base;
+//                                                       assistant: as LLAMA_KLD_TOKENS=assistant)
 //   chat <prompts JSON> <output JSON> [n_probs]           (first_token_probs, 64 tokens by default)
 // the log of job i sits between the lines "ppl_job i begin" and "ppl_job i end"
 static bool run_jobs(llama_context * ctx, const common_params & params, const char * jobs_file) {
@@ -2162,7 +2350,8 @@ static bool run_jobs(llama_context * ctx, const common_params & params, const ch
         for (std::string x; std::getline(ss, x, '\t');) {
             f.push_back(x);
         }
-        const bool ok = (f[0] == "kld" && f.size() == 3) || (f[0] == "chat" && (f.size() == 3 || f.size() == 4));
+        const bool ok = (f[0] == "kld" && (f.size() == 3 || (f.size() == 4 && (f[3] == "all" || f[3] == "assistant")))) ||
+                        (f[0] == "chat" && (f.size() == 3 || f.size() == 4));
         if (!ok) {
             LOG_ERR("%s: bad job line in %s: '%s'\n", __func__, jobs_file, line.c_str());
             return false;
@@ -2176,7 +2365,7 @@ static bool run_jobs(llama_context * ctx, const common_params & params, const ch
         if (f[0] == "kld") {
             common_params p = params;
             p.logits_file = f[1];
-            kl_divergence(ctx, p, f[2] == "-" ? std::string() : f[2]);
+            kl_divergence(ctx, p, f[2] == "-" ? std::string() : f[2], f.size() > 3 && f[3] == "assistant");
         } else if (!first_token_probs(ctx, f[1], f[2], f.size() > 3 ? std::stoi(f[3]) : 64)) {
             return false;
         }
@@ -2266,8 +2455,10 @@ int llama_perplexity(int argc, char ** argv) {
     } else if (params.multiple_choice) {
         multiple_choice_score(ctx, params);
     } else if (params.kl_divergence) {
-        const char * dump = getenv("LLAMA_KLD_DUMP");
-        kl_divergence(ctx, params, dump ? dump : "");
+        // LLAMA_KLD_TOKENS=assistant: score only the tokens of the assistant turns of a text rendered with the chat template
+        const char * dump   = getenv("LLAMA_KLD_DUMP");
+        const char * tokens = getenv("LLAMA_KLD_TOKENS");
+        kl_divergence(ctx, params, dump ? dump : "", tokens && strcmp(tokens, "assistant") == 0);
     } else {
         results = perplexity(ctx, params, n_ctx);
     }
