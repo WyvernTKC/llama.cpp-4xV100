@@ -3345,11 +3345,19 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_derive_split_state
             case GGML_OP_CLAMP: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ false);
             } break;
+            // kernel [KW, KH, IC, OC], input [W, H, IC, N]: images split over the devices (dim 3) with a replicated kernel
+            //   stay split, the rest is not implemented
+            case GGML_OP_CONV_2D: {
+                if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_3) {
+                    split_state = src_ss[1];
+                } else {
+                    split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+                }
+            } break;
             case GGML_OP_CONV_TRANSPOSE_1D:
             case GGML_OP_IM2COL:
             case GGML_OP_IM2COL_BACK:
             case GGML_OP_IM2COL_3D:
-            case GGML_OP_CONV_2D:
             case GGML_OP_CONV_3D:
             case GGML_OP_CONV_2D_DW:
             // pools dims 0 and 1 of each matrix: a split of dims 2 and 3 carries through, and one of dim 1 when its window
@@ -3364,10 +3372,18 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_derive_split_state
                     split_state = handle_generic(src_ss, /*scalar_only =*/ true);
                 }
             } break;
+            // a dim that keeps its size is not resampled, a split along it carries through
+            case GGML_OP_UPSCALE: {
+                const int axis = src_ss[0].axis;
+                if (axis >= 0 && axis < GGML_MAX_DIMS && tensor->ne[axis] == tensor->src[0]->ne[axis]) {
+                    split_state = src_ss[0];
+                } else {
+                    split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+                }
+            } break;
             case GGML_OP_CONV_TRANSPOSE_2D:
             case GGML_OP_COL2IM_1D:
-            case GGML_OP_POOL_2D_BACK:
-            case GGML_OP_UPSCALE: {
+            case GGML_OP_POOL_2D_BACK: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
             // reduces dim 0 only, so a split along any other axis carries through unchanged
@@ -4741,8 +4757,12 @@ static std::vector<ggml_backend_meta_copy_part> ggml_backend_meta_copy_parts(
     }
 
     // Exploit that tensors are contiguous to splice it with simple tensors as "chunks".
-    GGML_ASSERT(split_state.axis >= GGML_BACKEND_SPLIT_AXIS_0 && split_state.axis <= GGML_BACKEND_SPLIT_AXIS_2);
-    const size_t chunk_size_full = tensor->nb[split_state.axis + 1];
+    GGML_ASSERT(split_state.axis >= GGML_BACKEND_SPLIT_AXIS_0 && split_state.axis <= GGML_BACKEND_SPLIT_AXIS_3);
+    // a split of the outermost dim is one chunk, the whole tensor
+    auto nb_next = [&](const ggml_tensor * t) {
+        return split_state.axis + 1 < GGML_MAX_DIMS ? t->nb[split_state.axis + 1] : t->nb[GGML_MAX_DIMS - 1]*t->ne[GGML_MAX_DIMS - 1];
+    };
+    const size_t chunk_size_full = nb_next(tensor);
     GGML_ASSERT(offset % chunk_size_full == 0);
     GGML_ASSERT(size   % chunk_size_full == 0);
     const int64_t i_start =  offset        /chunk_size_full;
@@ -4750,7 +4770,7 @@ static std::vector<ggml_backend_meta_copy_part> ggml_backend_meta_copy_parts(
     size_t offset_j = 0;
     for (size_t j = 0; j < n_bufs; j++) {
         const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-        const size_t chunk_size_j = simple_tensor->nb[split_state.axis + 1];
+        const size_t chunk_size_j = nb_next(simple_tensor);
         if (chunk_size_j == 0) {
             continue;
         }
@@ -4845,7 +4865,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
         }
         return;
     }
-    if (segmented || (split_state.axis >= GGML_BACKEND_SPLIT_AXIS_0 && split_state.axis <= GGML_BACKEND_SPLIT_AXIS_2)) {
+    if (segmented || (split_state.axis >= GGML_BACKEND_SPLIT_AXIS_0 && split_state.axis <= GGML_BACKEND_SPLIT_AXIS_3)) {
         ggml_backend_meta_buffer_copy_run(buffer, n_bufs, size, ggml_backend_meta_copy_parts(tensor, split_state, n_bufs, offset, size),
                 [&](const ggml_backend_meta_copy_part & p) {
             ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, p.j);
@@ -4925,7 +4945,7 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
 
     const bool segmented = split_state.n_segments != 1 || split_state.nr[0] != 1;
-    if (segmented || (split_state.axis >= GGML_BACKEND_SPLIT_AXIS_0 && split_state.axis <= GGML_BACKEND_SPLIT_AXIS_2)) {
+    if (segmented || (split_state.axis >= GGML_BACKEND_SPLIT_AXIS_0 && split_state.axis <= GGML_BACKEND_SPLIT_AXIS_3)) {
         ggml_backend_meta_buffer_copy_run(buffer, n_bufs, size, ggml_backend_meta_copy_parts(tensor, split_state, n_bufs, offset, size),
                 [&](const ggml_backend_meta_copy_part & p) {
             const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, p.j);
@@ -5911,7 +5931,7 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
 
     // the same parts as the buffer's get_tensor: any range of whole rows, also of a segmented split (a state save)
     const bool segmented = split_state.n_segments != 1 || split_state.nr[0] != 1;
-    if (segmented || (split_state.axis >= GGML_BACKEND_SPLIT_AXIS_0 && split_state.axis <= GGML_BACKEND_SPLIT_AXIS_2)) {
+    if (segmented || (split_state.axis >= GGML_BACKEND_SPLIT_AXIS_0 && split_state.axis <= GGML_BACKEND_SPLIT_AXIS_3)) {
         for (const auto & p : ggml_backend_meta_copy_parts(tensor, split_state, n_backends, offset, size)) {
             // a device with an empty slice may have no allocation
             if (p.nbytes == 0 || p.n_rows == 0) {
