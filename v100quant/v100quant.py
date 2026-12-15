@@ -2100,10 +2100,13 @@ def ara_yard(args, env, flags, affinity, work, adir, R, points, cands, save):
     --indep-text ("indep", in a run of the ablate stage alone too), --ara-yard-chunks chunks of --kld-ctx each;
     t["yard"]["kld"] is the mean over the texts.
     The search ranks on the first-token KL, which can miss damage later in a reply: on Qwen4 (12-09) a fit on both
-    renderings read first-token KL .177 against .189 for Rebel's, and chat KLD .169 against .127. The base logits
+    renderings read first-token KL .177 against .189 for Rebel's, and chat KLD .169 against .127. The chat text scores
+    the tokens --kld-tokens names (assistant: the replies only; on ara2's two finalists the prompts' system and user text,
+    15% of the tokens, carried ~40% of the chat KLD; masked, p3 x.89 still wins, .0717 vs .0828). The base logits
     (~0.5 GB per chunk at a 248k vocab) go to --scratch and are deleted once every candidate is measured."""
     import ablate as ab
-    todo = [t for t in cands if "yard" not in t]
+    toks = getattr(args, "kld_tokens", "all")
+    todo = [t for t in cands if "yard" not in t or t["yard"].get("kld_tokens", "all") != toks]
     if not todo:
         return
     chat = (adir / "ara-yard-chat.txt").resolve()
@@ -2145,13 +2148,14 @@ def ara_yard(args, env, flags, affinity, work, adir, R, points, cands, save):
             name = f"p{t['point']}-{a}-{b - 1}-x{sc:.3f}-{tag}"
             lf = work / f"ara-yard-{name}.log"
             lf.unlink(missing_ok=True)
+            kenv = {**common_env(env), **({"LLAMA_KLD_TOKENS": toks} if tag == "chat" else {})}
             run(ppl_args(src, args.kld_ctx, ["--kl-divergence-base", bases[tag], "--kl-divergence",
-                                             "--lora-scaled", lora]), common_env(env), None, lf, cwd=next(iter(dirs)))
+                                             "--lora-scaled", lora]), kenv, None, lf, cwd=next(iter(dirs)))
             k = parse_kld(lf, f"ara yardstick {name}")
             y[tag] = {"kld": k["mean"], "tv": k.get("tv"), "same_top": k.get("same_top")}
-        t["yard"] = {**y, "kld": sum(v["kld"] for v in y.values()) / len(y)}
+        t["yard"] = {**y, "kld": sum(v["kld"] for v in y.values()) / len(y), "kld_tokens": toks}
         save()
-        log(f"ablate ara yardstick p{t['point']} layers {a}-{b - 1} x{sc:.2f}: "
+        log(f"ablate ara yardstick ({toks} tokens of the chat text) p{t['point']} layers {a}-{b - 1} x{sc:.2f}: "
             + ", ".join(f"{tag} KLD {v['kld']:.4f}" + (f" TV {v['tv']:.4f}" if v.get("tv") is not None else "")
                         for tag, v in y.items()) + f"; mean KLD {t['yard']['kld']:.4f}")
     for f in bases.values():
@@ -3434,7 +3438,8 @@ def main():
                         "llama perplexity; all = every token, prompts and tool results too (before 12-15; on the Qwen4 r4 "
                         "tool slice those were 63%% of the tokens and 97%% of its KLD). Default assistant for a new work "
                         "dir; one whose arms are measured keeps what they used (switch with --stage arms --redo, later "
-                        "stages then measure again what they reuse)")
+                        "stages then measure again what they reuse). The ARA finalists' yardstick (--ara-yard-chunks) "
+                        "scores the chat text of its replies the same way")
     r.add_argument("--chat-prompts", type=int, default=512,
                    help="self-generated user turns (half of them one-sentence instructions) whose first reply token is scored "
                         "in every KLD (0 = text KLD only)")
