@@ -934,6 +934,35 @@ class Qwen3_5TextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
+@ModelBase.register("QuokkaForConditionalGeneration", "QuokkaForCausalLM")
+class QuokkaTextModel(Qwen3_5TextModel):
+    # Qwen3.5 trunk plus the Relay layer, an F32 affine map on the residual stream after one layer
+    model_arch = gguf.MODEL_ARCH.QUOKKA
+    no_mtp = True
+
+    def set_vocab(self):
+        import transformers
+        # transformers < 5 has no Qwen3_5Tokenizer; its Qwen2 fast tokenizer reads the same tokenizer.json
+        if not hasattr(transformers, "Qwen3_5Tokenizer"):
+            transformers.Qwen3_5Tokenizer = transformers.Qwen3_5TokenizerFast = transformers.Qwen2TokenizerFast
+        super().set_vocab()
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_relay_after_layer(self.hparams["relay_after_layer"])
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.removeprefix("model.") in ("relay.weight", "relay.bias"):
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.RELAY, suffix="." + name.rsplit(".", 1)[1]), data_torch.float()
+            return
+        yield from super().modify_tensors(data_torch, name, bid)
+
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+        if self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.RELAY, None):
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+
 @ModelBase.register("MiniCPMOCRForSequenceClassification")
 class MiniCPMOCRSeqClsModel(Qwen3_5TextModel):
     # OCR consistency judge: Qwen3.5 VL trunk with a value head read at the last token

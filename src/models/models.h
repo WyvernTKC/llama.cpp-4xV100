@@ -3444,6 +3444,15 @@ struct llama_model_qwen4exp : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+// Matilda Quokka: the Qwen3.5 model plus the Relay layer (W x + b on the residual stream after one layer)
+struct llama_model_quokka : public llama_model_qwen35 {
+    llama_model_quokka(const struct llama_model_params & params) : llama_model_qwen35(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    uint32_t relay_after_layer = 0;
+};
+
 struct llama_model_qwen35moe : public llama_model_base {
     llama_model_qwen35moe(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;

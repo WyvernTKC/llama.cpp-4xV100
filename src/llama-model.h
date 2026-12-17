@@ -445,6 +445,10 @@ struct llama_layer {
     struct ggml_tensor * ssm_dt  = nullptr;
     struct ggml_tensor * ssm_out = nullptr;
 
+    // Relay layer: affine map on the residual stream after this layer
+    struct ggml_tensor * relay   = nullptr;
+    struct ggml_tensor * relay_b = nullptr;
+
     // mamba
     struct ggml_tensor * ssm_conv1d = nullptr;
     struct ggml_tensor * ssm_a      = nullptr;

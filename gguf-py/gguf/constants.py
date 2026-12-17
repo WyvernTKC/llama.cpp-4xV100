@@ -157,6 +157,7 @@ class Keys:
         TOKEN_SHIFT_COUNT                 = "{arch}.token_shift_count"
         INTERLEAVE_MOE_LAYER_STEP         = "{arch}.interleave_moe_layer_step"
         FULL_ATTENTION_INTERVAL           = "{arch}.full_attention_interval"
+        RELAY_AFTER_LAYER                 = "{arch}.relay_after_layer"
         NUM_LOOPS                         = "{arch}.num_loops"
         SKIP_LOOP_FINAL_NORM              = "{arch}.skip_loop_final_norm"
         HASH_LAYER_COUNT                  = "{arch}.hash_layer_count"
@@ -688,6 +689,7 @@ class MODEL_ARCH(IntEnum):
     QWEN3VLMOE       = auto()
     QWEN35           = auto()
     QWEN35MOE        = auto()
+    QUOKKA           = auto()
     CLEF             = auto()
     VLLM_DECISION2   = auto()
     CLEF_OMNI        = auto()
@@ -1158,6 +1160,7 @@ class MODEL_TENSOR(IntEnum):
     ENC_OUTPUT_NORM      = auto()
     CLS                  = auto() # classifier
     CLS_OUT              = auto() # classifier output projection
+    RELAY                = auto() # Relay layer: affine map on the residual stream
     CLS_NORM             = auto()
     DECISION_HIDDEN_NORM          = auto()
     DECISION_PROJ_MEMORY          = auto()
@@ -1744,6 +1747,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.QWEN3VLMOE:       "qwen3vlmoe",
     MODEL_ARCH.QWEN35:           "qwen35",
     MODEL_ARCH.QWEN35MOE:        "qwen35moe",
+    MODEL_ARCH.QUOKKA:           "quokka",
     MODEL_ARCH.CLEF:             "clef",
     MODEL_ARCH.VLLM_DECISION2:   "vllm-decision2",
     MODEL_ARCH.CLEF_OMNI:        "clef-omni",
@@ -2213,6 +2217,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.ENC_OUTPUT_NORM:           "enc.output_norm",
     MODEL_TENSOR.CLS:                       "cls",
     MODEL_TENSOR.CLS_OUT:                   "cls.output",
+    MODEL_TENSOR.RELAY:                     "relay",
     MODEL_TENSOR.CLS_NORM:                  "cls.norm",
     MODEL_TENSOR.DECISION_HIDDEN_NORM:          "decision.hidden_norm",
     MODEL_TENSOR.DECISION_PROJ_MEMORY:          "decision.proj_memory",
@@ -7717,6 +7722,8 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.OUTPUT_NORM,
     ],
 }
+
+MODEL_TENSORS[MODEL_ARCH.QUOKKA] = MODEL_TENSORS[MODEL_ARCH.QWEN35] + [MODEL_TENSOR.RELAY]
 
 # tensors that will not be serialized
 MODEL_TENSOR_SKIP: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {

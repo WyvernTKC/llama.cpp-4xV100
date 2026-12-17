@@ -282,6 +282,11 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
 
+        if (model.layers[il].relay) {
+            cur = ggml_add(ctx0, ggml_mul_mat(ctx0, model.layers[il].relay, cur), model.layers[il].relay_b);
+            cb(cur, "relay_out", il);
+        }
+
         // Input for next layer
         inpL = cur;
     }

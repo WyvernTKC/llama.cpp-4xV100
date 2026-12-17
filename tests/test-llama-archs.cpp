@@ -506,6 +506,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_TIME_MIX_EXTRA_DIM,      uint32_t(64));
     ms.add_kv(LLM_KV_TIME_DECAY_EXTRA_DIM,    uint32_t(128));
     ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, uint32_t(2));
+    ms.add_kv(LLM_KV_RELAY_AFTER_LAYER,       uint32_t(0));
 
     if (arch == LLM_ARCH_PLAMO2 || arch == LLM_ARCH_JAMBA || arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE ||
             arch == LLM_ARCH_GRANITE_HYBRID || arch == LLM_ARCH_LFM2 || arch == LLM_ARCH_LFM2MOE || arch == LLM_ARCH_LFM3 ||
@@ -1047,7 +1048,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     // the Qwen 3.5 gated delta nets: 4 key heads and twice as many value heads, as in the real models, so that
     //   the head ratio split rules see a ratio above 1 and each of 4 devices gets a key head
     // TODO: Qwen 3 Next too, its [q|k|v] split of two segment sizes cannot take a weighted split at ratio 2 yet
-    const bool gdn_qwen = arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP;
+    const bool gdn_qwen = arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QUOKKA || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP;
     ms.add_kv(LLM_KV_SSM_INNER_SIZE,            gdn_qwen ? 1024 :
                                                     arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_ZONOS3 ? 256 : 2*n_embd);
     ms.add_kv(LLM_KV_ROUTER_HIDDEN_SIZE,        n_embd);
