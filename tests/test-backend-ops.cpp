@@ -22778,6 +22778,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_causal(128, 1, { 8, 1}, 4096, 2048, ranges));
         test_cases.emplace_back(new test_flash_attn_ext_causal(128, 1, { 8, 1}, 4096, 2048, ranges, 2048));
     }
+    // Volta verify kernel (fattn-volta-verify.cuh): 2-8 tokens, head size 256, 6 Q heads per K/V head, keys x tokens >= 12288.
+    //     Random masks with 0 and -inf blocks, one and two K/V heads, two sequences, Q in the cache layout, large logits,
+    //     a ring window (end of the keys before the cache end) and a causal mask, with and without the KV ranges
+    for (int64_t nb : {2, 5, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, { 6, 1}, 4096, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, { 6, 1}, 12288, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 6, 1}, 4096, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, { 6, 2}, 4096, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    // as many K/V heads as SMs on a V100: one block per K/V head, which writes the output itself
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 80, { 6, 1}, 4096, 5, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, { 6, 1}, 8192, 5, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256, 1, { 6, 1}, 4096, 6, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    for (bool ranges : { false, true }) {
+        for (int64_t offset : { 0, 7001 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_window(256, 256, 1, { 6, 1}, 8192, 5, 1500, offset, GGML_TYPE_F16, ranges, ranges ? 1500 : 0));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_causal(256, 1, { 6, 1}, 8192, 5, ranges));
+        test_cases.emplace_back(new test_flash_attn_ext_causal(256, 1, { 6, 2}, 4096, 7, ranges));
+    }
     // head size 128 at each group size
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, { 8, 1}, 1024, 700, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, { 6, 1}, 1024, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
@@ -24485,6 +24505,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t kv : {256, 4096, 16384}) {
         for (int64_t gqa : {8, 4}) {
             test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {gqa, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
+    }
+    // decode (1 token) and MTP verify (2, 5, 6 tokens) at depth on one of 4 devices, F16 cache: Quokka and Qwen3.8-27B (head size
+    //     256, 6 q heads on 1 kv head), Sage-A1.5 (256, 4 on 1), gemma-4-31B full attention (512, 8 on 1), Muse-Glimmer-30B
+    //     (128, 8 on 1)
+    for (int64_t kv : {1024, 2048, 4096, 8192, 32768, 131072}) {
+        for (int64_t nb : {1, 2, 5, 6}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {4, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
         }
     }
     // Qwen QSA prefill on one of 4 devices: 6 q heads on 1 kv head, ubatch 1024, q8_0 cache
