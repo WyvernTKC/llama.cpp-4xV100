@@ -4,6 +4,8 @@
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
 
+#include <type_traits>
+
 
 static __global__ void dsv4_hc_comb_f32(
         const float * mixes,
@@ -596,9 +598,9 @@ static __device__ __forceinline__ void dsv4_hc_reduce_half(float * v, const int 
 //   over 8 warps), each lane the same 8 columns of each row, against the F32 SILU output (not rounded, as the unfused
 //   matmul reads it); a transposed shuffle tree sums the 16 rows in 16 shuffles. Not bitwise that of the three launches
 //   (summation order); a token's result does not depend on the other tokens.
-// nparts > 0 (one token, the second launch of dsv4_hc_boundary): lo holds nparts partial sums of each row of the down +
-//   inject projection, slo1 apart, summed here in order; block 0 also stores the lo_rows sums to lo_out (the projection's
-//   output, which later nodes read).
+// nparts > 0 (the second launch of dsv4_hc_boundary): lo holds nparts partial sums of each row of the down + inject
+//   projection, slo1 apart, those of token t from t*nparts*slo1, summed here in order; block 0 also stores the lo_rows
+//   sums of each token to lo_out (the projection's output, lo_rows a token, which later nodes read).
 template <typename T, int hc, int k, int ntok, int nparts = 0>
 __launch_bounds__(WARP_SIZE*hc*WARP_SIZE/16, 1)
 static __global__ void dsv4_hc_up_pre_f16(
@@ -606,7 +608,6 @@ static __global__ void dsv4_hc_up_pre_f16(
         const float lo_bias, const int n_embd, const int64_t sx1, const float scale, const int slo1, const int sx2,
         const int sd1, const int q8_row_blocks, const int64_t nbw1, float * lo_out, const int lo_rows) {
     static_assert(ntok >= 1 && ntok <= hc, "a warp writes each token");
-    static_assert(nparts == 0 || ntok == 1, "the partial sums are of one token");
     constexpr int rpw = 16;                            // rows of a warp
     constexpr int ne  = (int) (sizeof(int4)/sizeof(T)); // weights of a lane in a row
     static_assert(k*(int) sizeof(T) == WARP_SIZE*(int) sizeof(int4), "a lane loads one int4 of each row");
@@ -647,24 +648,73 @@ static __global__ void dsv4_hc_up_pre_f16(
         }
     }
     float y[ntok][ne];
-    if constexpr (nparts > 0) {
+    if constexpr (nparts > 0 && ntok > 1) {
+        // the sums of the partials go through shared memory, each loaded and summed once a block instead of by every
+        //   warp; block 0 also stores them, and those of the rows past k, to lo_out. Same sums as at one token.
+        constexpr int nthreads = hc*WARP_SIZE*WARP_SIZE/16;
+        static_assert((ntok*k) % nthreads == 0, "whole rounds");
+        __shared__ float y_s[ntok][k];
+        const int tid = w*WARP_SIZE + lane;
 #pragma unroll
-        for (int e = 0; e < ne; ++e) {
+        for (int i0 = 0; i0 < ntok*k; i0 += nthreads) {
+            const int t = (i0 + tid) / k;
+            const int r = (i0 + tid) % k;
+            const float * lt = lo + t*nparts*slo1;
             float v = 0.0f;
 #pragma unroll
             for (int p = 0; p < nparts; ++p) {
-                v += lo[p*slo1 + lane*ne + e];
+                v += lt[p*slo1 + r];
             }
-            y[0][e] = ggml_cuda_op_silu_single(lo_scale*v + lo_bias);
+            y_s[t][r] = ggml_cuda_op_silu_single(lo_scale*v + lo_bias);
+            if (blockIdx.x == 0) {
+                lo_out[t*lo_rows + r] = v;
+            }
         }
-        if (blockIdx.x == 0) {
-            for (int r = w*WARP_SIZE + lane; r < lo_rows; r += blockDim.x*blockDim.y) {
+        for (int i = tid; blockIdx.x == 0 && i < ntok*(lo_rows - k); i += nthreads) {
+            const int t = i / (lo_rows - k);
+            const int r = k + i % (lo_rows - k);
+            const float * lt = lo + t*nparts*slo1;
+            float v = 0.0f;
+#pragma unroll
+            for (int p = 0; p < nparts; ++p) {
+                v += lt[p*slo1 + r];
+            }
+            lo_out[t*lo_rows + r] = v;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < ntok; ++t) {
+#pragma unroll
+            for (int e = 0; e < ne; ++e) {
+                y[t][e] = y_s[t][lane*ne + e];
+            }
+        }
+    } else if constexpr (nparts > 0) {
+#pragma unroll
+        for (int t = 0; t < ntok; ++t) {
+            const float * lt = lo + t*nparts*slo1;
+#pragma unroll
+            for (int e = 0; e < ne; ++e) {
                 float v = 0.0f;
 #pragma unroll
                 for (int p = 0; p < nparts; ++p) {
-                    v += lo[p*slo1 + r];
+                    v += lt[p*slo1 + lane*ne + e];
                 }
-                lo_out[r] = v;
+                y[t][e] = ggml_cuda_op_silu_single(lo_scale*v + lo_bias);
+            }
+        }
+        if (blockIdx.x == 0) {
+#pragma unroll
+            for (int t = 0; t < ntok; ++t) {
+                const float * lt = lo + t*nparts*slo1;
+                for (int r = w*WARP_SIZE + lane; r < lo_rows; r += blockDim.x*blockDim.y) {
+                    float v = 0.0f;
+#pragma unroll
+                    for (int p = 0; p < nparts; ++p) {
+                        v += lt[p*slo1 + r];
+                    }
+                    lo_out[t*lo_rows + r] = v;
+                }
             }
         }
     } else {
@@ -871,27 +921,30 @@ static __device__ __forceinline__ float dsv4_hc_down_warp_rows(float * v, const 
     return sum;
 }
 
-// qwen4exp, one token, the first of the two launches of the boundary between two blocks (dsv4_hc_boundary): the
+// qwen4exp, 1 to 4 tokens, the first of the two launches of the boundary between two blocks (dsv4_hc_boundary): the
 //   identity-comb combine (DSV4_HC_POST gated, y_s = x * 2*sigmoid(raw_s/hc) + r_s), the grouped norm of the next mix
 //   (RMS_NORM -> MUL of each stream) and its F16 down + inject projection split by stream. Block (row block, stream): it
-//   loads the weights of its rows for its stream's columns first, forms that stream's combine and norm (8 contiguous
-//   columns a thread) and writes the dot of its rows with them to part[stream*pstride + row]; the second launch sums the
-//   streams. The blocks of row block 0 store the combine to y and the norm to xn, a scratch buffer: nothing but the two
-//   launches reads the norm. No block stores over an input of another, so the blocks never wait for each other. The
-//   combine is bitwise that of the ops apart; the norm and the matmul sum in another order (F32 accumulation).
-template <int block_size, int rows>
-__launch_bounds__(block_size, 2)
+//   loads the weights of its rows for its stream's columns first, forms that stream's combine and norm of each token (8
+//   contiguous columns a thread) and writes the dot of its rows with them to part[(token*hc + stream)*pstride + row]; the
+//   second launch sums the streams. The weights load once for all the tokens. The blocks of row block 0 store the combine
+//   to y and the norm to xn, a scratch buffer: nothing but the two launches reads the norm. No block stores over an input
+//   of another, so the blocks never wait for each other. The combine is bitwise that of the ops apart; the norm and the
+//   matmul sum in another order (F32 accumulation), the same for each token as at one token.
+template <int block_size, int rows, int ntok>
+__launch_bounds__(block_size, ntok > 1 ? 1 : 2) // more than one token: one block an SM, fewer and wider blocks
 static __global__ void dsv4_hc_post_norm_down_f16(
         const float * x, const float * residual, const float * raw, const float * gamma, const char * w, float * y,
         float * xn, float * part, const int nrows, const int pstride, const int64_t sr1, const int64_t sg1,
-        const int64_t nbw1, const float ps_in, const float pb_in, const float ps_out, const float pb_out, const float eps) {
+        const int64_t nbw1, const float ps_in, const float pb_in, const float ps_out, const float pb_out, const float eps,
+        const int64_t sx1, const int64_t sr2, const int sraw1) {
     constexpr int ne     = (int) (sizeof(int4)/sizeof(half)); // columns of a thread: one int4 of each weight row
     constexpr int n_embd = block_size*ne;
     constexpr int nwarps = block_size/WARP_SIZE;
     constexpr int lpr    = WARP_SIZE/rows; // lanes per row after dsv4_hc_down_warp_rows
+    constexpr int hc     = DSV4_HC;
 
-    __shared__ float ss_s[nwarps];
-    __shared__ float acc_s[nwarps][rows];
+    __shared__ float ss_s[ntok][nwarps];
+    __shared__ float acc_s[ntok][nwarps][rows];
 
     ggml_cuda_pdl_lc();
     const int rb   = blockIdx.x;
@@ -914,69 +967,79 @@ static __global__ void dsv4_hc_post_norm_down_f16(
     *(float4 *) &gv[4] = *(const float4 *) (gamma + s*sg1 + c0 + 4);
 
     ggml_cuda_pdl_sync();
-    const float p = dsv4_hc_post_weight<true>(raw[s], ps_in, pb_in, ps_out, pb_out);
-    float xv[ne];
-    float yv[ne];
-    *(float4 *) &xv[0] = *(const float4 *) (x + c0);
-    *(float4 *) &xv[4] = *(const float4 *) (x + c0 + 4);
-    *(float4 *) &yv[0] = *(const float4 *) (residual + s*sr1 + c0);
-    *(float4 *) &yv[4] = *(const float4 *) (residual + s*sr1 + c0 + 4);
-    float ss = 0.0f;
+    float yv[ntok][ne];
 #pragma unroll
-    for (int e = 0; e < ne; ++e) {
-        yv[e] = dsv4_hc_post_identity(xv[e], p, yv[e]);
-        ss += yv[e]*yv[e];
-    }
-    ss = warp_reduce_sum(ss);
-    if (lane == 0) {
-        ss_s[warp] = ss;
+    for (int t = 0; t < ntok; ++t) {
+        const float p = dsv4_hc_post_weight<true>(raw[t*sraw1 + s], ps_in, pb_in, ps_out, pb_out);
+        float xv[ne];
+        *(float4 *) &xv[0]    = *(const float4 *) (x + t*sx1 + c0);
+        *(float4 *) &xv[4]    = *(const float4 *) (x + t*sx1 + c0 + 4);
+        *(float4 *) &yv[t][0] = *(const float4 *) (residual + s*sr1 + t*sr2 + c0);
+        *(float4 *) &yv[t][4] = *(const float4 *) (residual + s*sr1 + t*sr2 + c0 + 4);
+        float ss = 0.0f;
+#pragma unroll
+        for (int e = 0; e < ne; ++e) {
+            yv[t][e] = dsv4_hc_post_identity(xv[e], p, yv[t][e]);
+            ss += yv[t][e]*yv[t][e];
+        }
+        ss = warp_reduce_sum(ss);
+        if (lane == 0) {
+            ss_s[t][warp] = ss;
+        }
     }
     __syncthreads();
-    float sum_sq = 0.0f;
-#pragma unroll
-    for (int i = 0; i < nwarps; ++i) {
-        sum_sq += ss_s[i];
-    }
-    const float scale = rsqrtf(sum_sq/n_embd + eps);
-    float nv[ne];
-#pragma unroll
-    for (int e = 0; e < ne; ++e) {
-        nv[e] = scale*yv[e]*gv[e];
-    }
-    if (rb == 0) {
-        float * yr = y  + (int64_t) s*n_embd + c0;
-        float * nr = xn + (int64_t) s*n_embd + c0;
-        *(float4 *) (yr + 0) = *(const float4 *) &yv[0];
-        *(float4 *) (yr + 4) = *(const float4 *) &yv[4];
-        *(float4 *) (nr + 0) = *(const float4 *) &nv[0];
-        *(float4 *) (nr + 4) = *(const float4 *) &nv[4];
-    }
 
-    float acc[rows];
 #pragma unroll
-    for (int r = 0; r < rows; ++r) {
-        const half2 * wh = (const half2 *) &wv[r];
-        float a = 0.0f;
+    for (int t = 0; t < ntok; ++t) {
+        float sum_sq = 0.0f;
 #pragma unroll
-        for (int k = 0; k < ne/2; ++k) {
-            const float2 wf = __half22float2(wh[k]);
-            a = fmaf(wf.x, nv[2*k + 0], a);
-            a = fmaf(wf.y, nv[2*k + 1], a);
+        for (int i = 0; i < nwarps; ++i) {
+            sum_sq += ss_s[t][i];
         }
-        acc[r] = a;
-    }
-    const float v = dsv4_hc_down_warp_rows<rows>(acc, lane);
-    if (lane % lpr == 0) {
-        acc_s[warp][lane/lpr] = v;
+        const float scale = rsqrtf(sum_sq/n_embd + eps);
+        float nv[ne];
+#pragma unroll
+        for (int e = 0; e < ne; ++e) {
+            nv[e] = scale*yv[t][e]*gv[e];
+        }
+        if (rb == 0) {
+            float * yr = y  + ((int64_t) t*hc + s)*n_embd + c0;
+            float * nr = xn + ((int64_t) t*hc + s)*n_embd + c0;
+            *(float4 *) (yr + 0) = *(const float4 *) &yv[t][0];
+            *(float4 *) (yr + 4) = *(const float4 *) &yv[t][4];
+            *(float4 *) (nr + 0) = *(const float4 *) &nv[0];
+            *(float4 *) (nr + 4) = *(const float4 *) &nv[4];
+        }
+
+        float acc[rows];
+#pragma unroll
+        for (int r = 0; r < rows; ++r) {
+            const half2 * wh = (const half2 *) &wv[r];
+            float a = 0.0f;
+#pragma unroll
+            for (int k = 0; k < ne/2; ++k) {
+                const float2 wf = __half22float2(wh[k]);
+                a = fmaf(wf.x, nv[2*k + 0], a);
+                a = fmaf(wf.y, nv[2*k + 1], a);
+            }
+            acc[r] = a;
+        }
+        const float v = dsv4_hc_down_warp_rows<rows>(acc, lane);
+        if (lane % lpr == 0) {
+            acc_s[t][warp][lane/lpr] = v;
+        }
     }
     __syncthreads();
     if (tid < rows && row0 + tid < nrows) {
-        float sum = 0.0f;
 #pragma unroll
-        for (int i = 0; i < nwarps; ++i) {
-            sum += acc_s[i][tid];
+        for (int t = 0; t < ntok; ++t) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int i = 0; i < nwarps; ++i) {
+                sum += acc_s[t][i][tid];
+            }
+            part[(t*hc + s)*pstride + row0 + tid] = sum;
         }
-        part[s*pstride + row0 + tid] = sum;
     }
 }
 
@@ -985,11 +1048,11 @@ static __global__ void dsv4_hc_post_norm_down_f16(
 static constexpr int DSV4_HC_BOUNDARY_ROWS = 8;
 
 bool ggml_cuda_should_fuse_dsv4_hc_boundary(const ggml_tensor * post, const ggml_tensor * rms_norm, const ggml_tensor * mul,
-        const ggml_tensor * mm, const ggml_tensor * raw, const ggml_tensor * scale_lo, const ggml_tensor * silu,
-        const ggml_tensor * mm_up, const ggml_tensor * pre) {
-    // GGML_CUDA_HC_BOUNDARY=0 keeps three launches
-    static const bool disabled = [] { const char * e = getenv("GGML_CUDA_HC_BOUNDARY"); return e != nullptr && atoi(e) == 0; }();
-    if (disabled || mm->op != GGML_OP_MUL_MAT || post->op != GGML_OP_DSV4_HC_POST || rms_norm->op != GGML_OP_RMS_NORM ||
+        const ggml_tensor * mm, const ggml_tensor * raw, const ggml_tensor * lo_cont, const ggml_tensor * scale_lo,
+        const ggml_tensor * silu, const ggml_tensor * mm_up, const ggml_tensor * pre) {
+    // GGML_CUDA_HC_BOUNDARY=0 keeps three launches, =1 fuses only one token
+    static const int mode = [] { const char * e = getenv("GGML_CUDA_HC_BOUNDARY"); return e != nullptr ? atoi(e) : 2; }();
+    if (mode == 0 || mm->op != GGML_OP_MUL_MAT || post->op != GGML_OP_DSV4_HC_POST || rms_norm->op != GGML_OP_RMS_NORM ||
             mul->op != GGML_OP_MUL || rms_norm->src[0] != post || post->src[3] != nullptr ||
             !ggml_cuda_should_fuse_dsv4_hc_up_pre(scale_lo, silu, mm_up, pre)) {
         return false;
@@ -1007,19 +1070,22 @@ bool ggml_cuda_should_fuse_dsv4_hc_boundary(const ggml_tensor * post, const ggml
     }
     const int64_t n_embd = post->ne[0];
     const int64_t hc     = post->ne[1];
+    const int64_t ntok   = post->ne[2];
     const auto al16 = [](const ggml_tensor * t) { return (uintptr_t) t->data % 16 == 0; };
     for (const ggml_tensor * t : { x, r, raw, g, post, rms_norm, mul, b, mm }) {
         if (t->type != GGML_TYPE_F32) {
             return false;
         }
     }
-    // one token; n_embd = 8 columns per thread of a block of 128, 256 or 512 (see the launch)
-    if (!(hc == DSV4_HC && hc == DSV4_HC_UP_PRE_HC && post->ne[2] == 1 && post->ne[3] == 1 &&
-            (n_embd == 1024 || n_embd == 2048 || n_embd == 4096))) {
+    // 1 to 4 tokens; n_embd = 8 columns per thread of a block of 128, 256 or 512 (see the launch)
+    if (!(hc == DSV4_HC && hc == DSV4_HC_UP_PRE_HC && ntok >= 1 && ntok <= DSV4_HC_UP_PRE_HC && (ntok == 1 || mode != 1) &&
+            post->ne[3] == 1 && (n_embd == 1024 || n_embd == 2048 || n_embd == 4096))) {
         return false;
     }
-    if (!(x->nb[0] == sizeof(float) && al16(x) && r->nb[0] == sizeof(float) && r->nb[1] % 16 == 0 && al16(r) &&
-            ggml_is_contiguous(raw) && ggml_nelements(raw) == hc)) {
+    if (!(x->nb[0] == sizeof(float) && x->ne[0] == n_embd && x->ne[1] == ntok && al16(x) && (ntok == 1 || x->nb[1] % 16 == 0) &&
+            r->nb[0] == sizeof(float) && r->nb[1] % 16 == 0 && (ntok == 1 || r->nb[2] % 16 == 0) && al16(r) &&
+            ggml_nelements(raw) == hc*ntok && (ntok == 1 ? ggml_is_contiguous(raw) :
+                raw->nb[0] == sizeof(float) && raw->ne[0] == hc && raw->ne[1] == ntok && raw->nb[1] % sizeof(float) == 0))) {
         return false;
     }
     if (!(ggml_is_contiguous(g) && al16(g) && g->ne[0] == n_embd && (ggml_nelements(g) == n_embd || ggml_nelements(g) == n_embd*hc))) {
@@ -1028,19 +1094,29 @@ bool ggml_cuda_should_fuse_dsv4_hc_boundary(const ggml_tensor * post, const ggml
     if (!(ggml_is_contiguous(post) && al16(post) && ggml_is_contiguous(mul) && ggml_are_same_shape(mul, post))) {
         return false;
     }
-    // the F16 down + inject projection of the whole norm output
+    // the F16 down + inject projection of the whole norm output of each token
     if (!(w->type == GGML_TYPE_F16 && ggml_is_contiguous(w) && al16(w) && w->nb[1] % 16 == 0 && w->ne[0] == n_embd*hc &&
             w->ne[2] == 1 && w->ne[3] == 1 && (b == mul || b->view_src == mul) && b->view_offs == 0 &&
-            ggml_is_contiguous(b) && b->ne[0] == n_embd*hc && ggml_nrows(b) == 1 &&
-            ggml_is_contiguous(mm) && ggml_nrows(mm) == 1 && mm->ne[0] == w->ne[1])) {
+            ggml_is_contiguous(b) && b->ne[0] == n_embd*hc && b->ne[1] == ntok && ggml_nrows(b) == ntok &&
+            ggml_is_contiguous(mm) && mm->ne[0] == w->ne[1] && mm->ne[1] == ntok && ggml_nrows(mm) == ntok)) {
         return false;
     }
-    // the second launch: its F16 or BF16 up projection of the first rows of the down + inject output, gating the norm
-    //   output (read whole, as n_embd x hc)
-    if (!((w_up->type == GGML_TYPE_F16 || w_up->type == GGML_TYPE_BF16) && mm_up->ne[1] == 1 &&
-            lo->view_src == mm && lo->view_offs == 0 && lo->ne[0] <= mm->ne[0] &&
+    // the second launch: its F16 or BF16 up projection of the first rows of the down + inject output of each token (more
+    //   than one token: through the CONT of their strided view, which nothing else reads), gating the norm output (read
+    //   whole, as n_embd x hc x ntok)
+    const ggml_tensor * lo_view = lo;
+    if (lo_cont != nullptr) {
+        if (!(lo == lo_cont && lo_cont->op == GGML_OP_CONT && lo_cont->type == GGML_TYPE_F32 &&
+                lo_cont->src[0] != nullptr && ggml_are_same_shape(lo_cont, lo_cont->src[0]))) {
+            return false;
+        }
+        lo_view = lo_cont->src[0];
+    }
+    if (!((w_up->type == GGML_TYPE_F16 || w_up->type == GGML_TYPE_BF16) && mm_up->ne[1] == ntok &&
+            lo_view->view_src == mm && lo_view->view_offs == 0 && lo_view->ne[0] <= mm->ne[0] && lo_view->ne[1] == ntok &&
+            lo_view->nb[0] == mm->nb[0] && (ntok == 1 || lo_view->nb[1] == mm->nb[1]) &&
             (xp == mul || xp->view_src == mul) && xp->view_offs == 0 && ggml_is_contiguous(xp) &&
-            xp->ne[0] == n_embd && xp->ne[1] == hc && xp->ne[2] == 1)) {
+            xp->ne[0] == n_embd && xp->ne[1] == hc && xp->ne[2] == ntok)) {
         return false;
     }
     // the first launch stores y while other blocks read x, the residual and raw; the second stores the down + inject
@@ -1076,16 +1152,18 @@ void ggml_cuda_op_dsv4_hc_boundary(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     constexpr int hc = DSV4_HC;
     const int     n_embd  = (int) post->ne[0];
+    const int     ntok    = (int) post->ne[2];
     const int     nrows   = (int) w->ne[1];
-    constexpr int rows    = DSV4_HC_BOUNDARY_ROWS;
+    // more than one token: twice the rows a block, so that half as many blocks form the combine and norm of the tokens
+    const int     rows    = ntok > 1 && n_embd <= 2048 ? 2*DSV4_HC_BOUNDARY_ROWS : DSV4_HC_BOUNDARY_ROWS;
     const int     nrb     = (nrows + rows - 1)/rows;
     const int     pstride = nrb*rows; // a multiple of 4: the norm after the partials stays 16-byte aligned
     const int64_t sg1     = ggml_nelements(g) == n_embd ? 0 : n_embd;
 
-    // the partial sums of the streams, then the norm output
-    ggml_cuda_pool_alloc<float> buf(ctx.pool(), (size_t) hc*pstride + (size_t) hc*n_embd);
+    // the partial sums of the streams of each token, then the norm output
+    ggml_cuda_pool_alloc<float> buf(ctx.pool(), (size_t) ntok*hc*pstride + (size_t) ntok*hc*n_embd);
     float * part = buf.get();
-    float * xn   = buf.get() + (size_t) hc*pstride;
+    float * xn   = buf.get() + (size_t) ntok*hc*pstride;
 
     {
         const dim3 grid_dims(nrb, hc, 1);
@@ -1095,19 +1173,32 @@ void ggml_cuda_op_dsv4_hc_boundary(ggml_backend_cuda_context & ctx, ggml_tensor 
             ggml_cuda_kernel_launch(kernel, launch_params,
                     (const float *) x->data, (const float *) r->data, (const float *) raw->data, (const float *) g->data,
                     (const char *) w->data, (float *) post->data, xn, part, nrows, pstride, (int64_t) (r->nb[1]/sizeof(float)),
-                    sg1, (int64_t) w->nb[1], ps_in, pb_in, ps_out, pb_out, eps);
+                    sg1, (int64_t) w->nb[1], ps_in, pb_in, ps_out, pb_out, eps, (int64_t) (x->nb[1]/sizeof(float)),
+                    (int64_t) (r->nb[2]/sizeof(float)), (int) (raw->nb[1]/sizeof(float)));
+        };
+        const auto launch_ntok = [&](auto bs) {
+            constexpr int block_size = decltype(bs)::value;
+            constexpr int r1 = DSV4_HC_BOUNDARY_ROWS;
+            constexpr int rn = block_size <= 256 ? 2*DSV4_HC_BOUNDARY_ROWS : DSV4_HC_BOUNDARY_ROWS;
+            switch (ntok) {
+                case 1: launch(dsv4_hc_post_norm_down_f16<block_size, r1, 1>); break;
+                case 2: launch(dsv4_hc_post_norm_down_f16<block_size, rn, 2>); break;
+                case 3: launch(dsv4_hc_post_norm_down_f16<block_size, rn, 3>); break;
+                case 4: launch(dsv4_hc_post_norm_down_f16<block_size, rn, 4>); break;
+                default: GGML_ABORT("dsv4_hc_boundary: %d tokens", ntok);
+            }
         };
         switch (n_embd) {
-            case 1024: launch(dsv4_hc_post_norm_down_f16<128, rows>); break;
-            case 2048: launch(dsv4_hc_post_norm_down_f16<256, rows>); break;
-            case 4096: launch(dsv4_hc_post_norm_down_f16<512, rows>); break;
+            case 1024: launch_ntok(std::integral_constant<int, 128>()); break;
+            case 2048: launch_ntok(std::integral_constant<int, 256>()); break;
+            case 4096: launch_ntok(std::integral_constant<int, 512>()); break;
             default: GGML_ABORT("dsv4_hc_boundary: n_embd %d", n_embd);
         }
     }
 
-    // the second launch: the F16 or BF16 up_pre of one token (ggml_cuda_op_dsv4_hc_up_pre) on the partial sums
+    // the second launch: the F16 or BF16 up_pre of the tokens (ggml_cuda_op_dsv4_hc_up_pre) on the partial sums
     int64_t      ne_padded = 0;
-    block_q8_1 * q8        = (block_q8_1 *) ctx.q8_1_emit_alloc(pre, ne_padded, 1);
+    block_q8_1 * q8        = (block_q8_1 *) ctx.q8_1_emit_alloc(pre, ne_padded, ntok);
     const dim3 grid_dims(std::max<int64_t>(n_embd, ne_padded)/WARP_SIZE, 1, 1);
     const dim3 block_dims(WARP_SIZE, DSV4_HC_UP_PRE_HC*WARP_SIZE/16, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
@@ -1117,10 +1208,20 @@ void ggml_cuda_op_dsv4_hc_boundary(ggml_backend_cuda_context & ctx, ggml_tensor 
                 lo_scale, lo_bias, n_embd, (int64_t) n_embd, ggml_get_op_params_f32(pre, 0), pstride, n_embd*hc,
                 (int) (pre->nb[1] / sizeof(float)), (int) (ne_padded / QK8_1), (int64_t) w_up->nb[1], (float *) mm->data, nrows);
     };
-    constexpr int k = DSV4_HC_UP_PRE_K_F16;
+    const auto launch_ntok = [&](auto tag) {
+        using T = std::remove_pointer_t<decltype(tag)>;
+        constexpr int k = DSV4_HC_UP_PRE_K_F16;
+        switch (ntok) {
+            case 1: launch(dsv4_hc_up_pre_f16<T, hc, k, 1, hc>); break;
+            case 2: launch(dsv4_hc_up_pre_f16<T, hc, k, 2, hc>); break;
+            case 3: launch(dsv4_hc_up_pre_f16<T, hc, k, 3, hc>); break;
+            case 4: launch(dsv4_hc_up_pre_f16<T, hc, k, 4, hc>); break;
+            default: GGML_ABORT("dsv4_hc_boundary: %d tokens", ntok);
+        }
+    };
     if (w_up->type == GGML_TYPE_F16) {
-        launch(dsv4_hc_up_pre_f16<half, hc, k, 1, hc>);
+        launch_ntok((half *) nullptr);
     } else {
-        launch(dsv4_hc_up_pre_f16<nv_bfloat16, hc, k, 1, hc>);
+        launch_ntok((nv_bfloat16 *) nullptr);
     }
 }

@@ -11537,7 +11537,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     return k;
                 };
                 const int j  = next_op(i + 6);                        // the down + inject MUL_MAT
-                const int i2 = j < n ? next_op(j + 1) : n;            // the SCALE -> SILU -> up MUL_MAT of its mix rows
+                int       i2 = j < n ? next_op(j + 1) : n;            // the SCALE -> SILU -> up MUL_MAT of its mix rows
+                // more than one token: the CONT of the strided view of its mix rows comes first, read only by the SCALE
+                int c = -1;
+                if (i2 < n && cgraph->nodes[i2]->op == GGML_OP_CONT && post->ne[2] > 1) {
+                    c  = i2;
+                    i2 = next_op(i2 + 1);
+                }
                 const int j2 = i2 + 3 < n ? next_op(i2 + 3) : n;      // the DSV4_HC_PRE
                 bool ok = j2 < n;
                 for (const int k : { j, i2, i2 + 1, i2 + 2, j2 }) {
@@ -11546,9 +11552,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 for (int k = i2; ok && k < i2 + 3; k++) {
                     ok = ggml_node_has_n_uses(cgraph, k, 1) && !(cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_OUTPUT);
                 }
+                ok = ok && (c < 0 || (ggml_node_has_n_uses(cgraph, c, 1) && (cgraph->nodes[c]->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                    !(cgraph->nodes[c]->flags & GGML_TENSOR_FLAG_OUTPUT) && cgraph->nodes[i2]->src[0] == cgraph->nodes[c]));
                 ok = ok && !ggml_cuda_mm_is_ext(cgraph->nodes[j]) && !ggml_cuda_mm_is_ext(cgraph->nodes[i2 + 2]) &&
                     ggml_cuda_should_fuse_dsv4_hc_boundary(post, cgraph->nodes[i + 4], cgraph->nodes[i + 5], cgraph->nodes[j], raw,
-                        cgraph->nodes[i2], cgraph->nodes[i2 + 1], cgraph->nodes[i2 + 2], cgraph->nodes[j2]) &&
+                        c < 0 ? nullptr : cgraph->nodes[c], cgraph->nodes[i2], cgraph->nodes[i2 + 1], cgraph->nodes[i2 + 2],
+                        cgraph->nodes[j2]) &&
                     ggml_cuda_only_read_by(cgraph, i + 5, j2, cgraph->nodes[j], cgraph->nodes[j2]);
                 if (ok) {
                     ggml_cuda_q8_1_request(cuda_ctx, cgraph, j2);

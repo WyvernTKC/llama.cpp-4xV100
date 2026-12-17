@@ -18379,11 +18379,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(2048, 5, true, true, true, false, hc_post_norm::rms_mul));
     test_cases.emplace_back(new test_dsv4_hc_post(512,  3, true, true, true, false, hc_post_norm::rms_mm));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 4, true, true, true, false, hc_post_norm::rms_mm));
-    // and the rest of the boundary, two launches at one token (GGML_CUDA_HC_BOUNDARY=0: three); two tokens take the ops apart
+    // and the rest of the boundary, two launches at 1 to 4 tokens (GGML_CUDA_HC_BOUNDARY=0: three, =1: one token only);
+    //   five tokens, or scatter weights in a strided view (merged; qwen4exp makes them contiguous), take the ops apart
     test_cases.emplace_back(new test_dsv4_hc_post(2048, 1, true, true, true, false, hc_post_norm::boundary));
     test_cases.emplace_back(new test_dsv4_hc_post(1024, 1, true, true, true, false, hc_post_norm::boundary));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1, true, true, true, false, hc_post_norm::boundary));
     test_cases.emplace_back(new test_dsv4_hc_post(2048, 2, true, true, true, false, hc_post_norm::boundary));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 3, true, true, true, false, hc_post_norm::boundary));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 4, true, true, true, false, hc_post_norm::boundary));
+    test_cases.emplace_back(new test_dsv4_hc_post(1024, 4, true, true, true, false, hc_post_norm::boundary));
+    test_cases.emplace_back(new test_dsv4_hc_post(4096, 3, true, true, true, false, hc_post_norm::boundary));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 3, true, true, true, true,  hc_post_norm::boundary));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 5, true, true, true, false, hc_post_norm::boundary));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 2, true, true, true, false, hc_post_norm::rms_mul));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
