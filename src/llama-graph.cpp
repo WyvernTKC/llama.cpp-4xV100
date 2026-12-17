@@ -3894,8 +3894,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
                                            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         } else {
-            // a device-built mask of kq_mask_inline: the positions it is made from in its place
+            // a device-built mask of kq_mask_inline: the positions it is made from in its place. Only when K and V have one
+            //   head size: the CUDA kernels for the others (MLA 576/512) read a stored mask, which is then made at load time
+            //   in the compute buffer and not at run time in the pool
             const bool mask_pos = kq_mask != nullptr && res->kq_mask_is_deferred(kq_mask) && kq_mask->op == GGML_OP_KQ_MASK &&
+                q->ne[0] == v->ne[0] &&
                 kq_mask->type == GGML_TYPE_F16 && kq_mask->op_params[2] == 0 && kq_mask->op_params[3] == 0 &&
                 kq_mask->ne[0] == k->ne[1] && kq_mask->ne[1] == q->ne[1] && kq_mask->ne[2] == 1 && q->ne[3] % kq_mask->ne[3] == 0 &&
                 hparams.f_max_alibi_bias == 0.0f && bias == nullptr &&
