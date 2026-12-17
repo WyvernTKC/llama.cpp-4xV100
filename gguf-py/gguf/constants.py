@@ -173,6 +173,7 @@ class Keys:
         TARGET_LAYERS                     = "{arch}.target_layers"
         TARGET_HIDDEN_SIZE                = "{arch}.target_hidden_size"
         TARGET_FEATURE                    = "{arch}.target_feature"
+        TARGET_FEATURE_TAP                = "{arch}.target_feature_tap"
         BLOCK_SIZE                        = "{arch}.block_size"
         CONV_KERNEL_SIZE                  = "{arch}.conv_kernel_size"
         CONV_GROUP_SIZE                   = "{arch}.conv_group_size"
@@ -427,6 +428,7 @@ class Keys:
         LABELS             = "{arch}.decision.labels"  # the text of the token read for each option, in order
         TEMPERATURE        = "{arch}.decision.temperature.{name}"  # name: "<type>" or "<type>.<n_opt bucket>"
         SCORE_BIAS         = "{arch}.decision.score_bias.{n}.{i}"  # added to the logit of level i of a score question with n levels
+        CALIBRATION        = "{arch}.decision.calibration.{name}"  # [raw, calibrated, raw, calibrated, ...], the knots of a monotone map
 
     class Tokenizer:
         MODEL                = "tokenizer.ggml.model"
@@ -8013,6 +8015,7 @@ class VisionProjectorType:
     INTERNVL = "internvl"
     QWEN2A = "qwen2a" # audio
     QWEN3A = "qwen3a" # audio
+    FISH_RT_A = "fish_rt_a" # audio: Fish Realtime1 thinker, causal Qwen3-Omni audio tower
     GLMA = "glma" # audio
     HIGGS_AUDIO = "higgs_audio" # audio
     VIBEVOICE_ASR = "vibevoice_asr" # audio

@@ -1,6 +1,10 @@
 #include "gated_delta_net.cuh"
 #include "gated-delta-net-mma.cuh"
-#include "ggml-cuda/common.cuh"
+#include "ggml-cuda/common-context.cuh"
+#include "ggml-cuda/common-launch.cuh"
+#include "ggml-cuda/common-reduce.cuh"
+#include "ggml-cuda/common-fastdiv.cuh"
+#include "ggml-cuda/convert.cuh"
 
 #include <cstdint>
 
@@ -394,7 +398,7 @@ static void launch_gated_delta_net(
     }
 }
 
-static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tensor * dst) {
+static ggml_cuda_gdn_mma_args<float> ggml_cuda_gdn_mma_args_from_tensor(const ggml_tensor * dst) {
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
@@ -622,7 +626,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     //   write the fused cache rows at their slot stride. It does not replay: the pending tokens run first into its state
     //   output, which it then updates in place, as upstream
     if (!l2 && !gather && !keep_rs && cache == nullptr && !(src_pend && rep.keep)) {
-        ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
+        ggml_cuda_gdn_mma_args<float> args = ggml_cuda_gdn_mma_args_from_tensor(dst);
         if (!src_pend) {
             args.state_out = state_d;
             if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {

@@ -7,6 +7,7 @@
 		ChatFormContextGauge,
 		ChatMessages,
 		ChatScreenAgentStatus,
+		ChatScreenDeepLinkPrompt,
 		ChatScreenDragOverlay,
 		ChatScreenForm,
 		ChatScreenServerError,
@@ -53,8 +54,19 @@
 	let emptyFileNames = $state<string[]>([]);
 	let showDeleteDialog = $state(false);
 	let showEmptyFileDialog = $state(false);
+	// a `?q=` link opens on its conversation: the prompt shows as sent until the sent message and its reply replace it
+	// (on a chat route, only once that conversation is loaded, so its history doesn't pop in above it)
+	let deepLinkPrompt = $derived(
+		!conversationsStore.activeMessages.some((m) => m.role === MessageRole.ASSISTANT) &&
+			(!page.params.id || conversationsStore.activeConversation?.id === page.params.id)
+			? uiStore.deepLinkPrompt
+			: null
+	);
 	let isEmpty = $derived(
-		showCenteredEmpty && conversationsStore.activeMessages.length === 0 && !chatStore.isLoading
+		showCenteredEmpty &&
+			!deepLinkPrompt &&
+			conversationsStore.activeMessages.length === 0 &&
+			!chatStore.isLoading
 	);
 	// where the form is drawn: follows `isEmpty` once the form has faded out
 	let isFormCentered = $state(untrack(() => isEmpty));
@@ -368,9 +380,13 @@
 
 	{#if !isEmpty}
 		<ChatMessages
-			messages={conversationsStore.activeMessages}
+			messages={deepLinkPrompt ? [] : conversationsStore.activeMessages}
 			onMessagesReady={handleMessagesReady}
 		/>
+
+		{#if deepLinkPrompt}
+			<ChatScreenDeepLinkPrompt prompt={deepLinkPrompt} />
+		{/if}
 	{/if}
 
 	<!-- the scroll anchor that keeps the page at its bottom, see createStickToBottom -->

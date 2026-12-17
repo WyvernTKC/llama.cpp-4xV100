@@ -851,6 +851,9 @@ struct llama_model {
     std::vector<std::string> classifier_labels;
     std::vector<std::string> decision_labels;
 
+    // "<arch>.decision.calibration.<name>" -> raw, calibrated, raw, calibrated, ...
+    std::map<std::string, std::vector<float>> decision_calibration;
+
     // hy_v4_flash Engram: token id -> id of its normalized form, hashed into the n-grams
     //   (llama_model_deepseek41 keeps its own engram_token_map / engram_multipliers, which hide these two)
     std::vector<int32_t> engram_token_map;

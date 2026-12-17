@@ -1,5 +1,13 @@
+#pragma once
+
 #include "common.cuh"
+#include "common-float.cuh"
 #include "convert.cuh"
+
+typedef void (*dequantize_kernel_t)(const void * vx, const int64_t ib, const int iqs, float2 & v);
+
+template<typename dst_t>
+using dequantize_kq_t = void (*)(const void * vx, const int64_t ib, dst_t * y, const int tid);
 
 static __device__ __forceinline__ uint32_t dequantize_bits(const half        v) { return __half_as_ushort(v); }
 static __device__ __forceinline__ uint32_t dequantize_bits(const nv_bfloat16 v) { return __bfloat16_as_ushort(v); }

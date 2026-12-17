@@ -1,4 +1,6 @@
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "convert.cuh"
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 

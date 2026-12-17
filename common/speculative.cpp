@@ -1358,16 +1358,32 @@ protected:
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
 
-        // hyper-connection targets: the draft names the stream reduction it was trained on (default: the stream mean)
+        // the hidden state the draft was trained on: the layer input (default) or the input of the layer's first block,
+        //   which only the hyper-connection targets expose. Upstream drafts name it in dflash.target_feature_tap, ours
+        //   in dflash.target_feature
         {
-            char buf[32] = {};
-            if (llama_model_meta_val_str(model_dft, "dflash.target_feature", buf, sizeof(buf)) >= 0) {
-                if (std::strcmp(buf, "hc_block_input") == 0) {
-                    llama_set_embeddings_layer_inp_block(ctx_tgt, true);
-                } else if (std::strcmp(buf, "hc_mean") != 0) {
-                    LOG_WRN("%s: unknown dflash.target_feature '%s', using the stream mean\n", __func__, buf);
+            int block = -1;
+            for (const char * key : { "dflash.target_feature_tap", "dflash.target_feature" }) {
+                char buf[32] = {};
+                if (llama_model_meta_val_str(model_dft, key, buf, sizeof(buf)) < 0) {
+                    continue;
                 }
-                LOG_INF("%s: - target_feature=%s\n", __func__, buf);
+                int b = -1;
+                if (std::strcmp(buf, "attn_input") == 0 || std::strcmp(buf, "hc_block_input") == 0) {
+                    b = 1;
+                } else if (std::strcmp(buf, "layer_input") == 0 || std::strcmp(buf, "hc_mean") == 0) {
+                    b = 0;
+                } else {
+                    throw std::runtime_error(std::string("DFlash: unknown ") + key + ": " + buf);
+                }
+                if (block >= 0 && b != block) {
+                    throw std::runtime_error("DFlash: dflash.target_feature_tap and dflash.target_feature disagree");
+                }
+                block = b;
+                LOG_INF("%s: - %s=%s\n", __func__, key, buf);
+            }
+            if (block == 1 && !llama_set_embeddings_layer_inp_attn(ctx_tgt, true)) {
+                throw std::runtime_error("DFlash: the draft reads the input of the layer's first block, which this target does not expose");
             }
         }
 
@@ -1726,9 +1742,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
         // anchor-first DSpark yields a full block_size draft tokens
         // the context state is read back from h_nextn at every injected row
+        // the markov context head returns its draft tokens in h_nextn, so its block logits are not sampled
         init({
             /* .n_draft_max      = */ sample_from_anchor ? block_size : block_size - 1,
-            /* .backend_sampling = */ true,
+            /* .backend_sampling = */ !has_markov_context,
             /* .nextn_masked     = */ !has_markov_context,
         });
     }
@@ -1779,7 +1796,7 @@ public:
             }
 
             // the graph draws the block at the target's temperature, the verifier then does rejection sampling with q
-            sampled[seq_id] = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f;
+            sampled[seq_id] = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f && std::isfinite(dp.temp);
             if (sampled[seq_id] && draw_seed[seq_id] != dp.seed) {
                 draw_seed[seq_id] = dp.seed;
                 // the default seed means random; mixed so it differs from the target's, as in spec_retune
@@ -1801,7 +1818,7 @@ public:
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
+                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, !has_markov_context);
                 if (state) {
                     // reserved up front, so the views of the earlier tokens stay valid
                     GGML_ASSERT(block_state.size() + n_embd_dec <= block_state.capacity());
@@ -1868,6 +1885,17 @@ public:
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
                     dp.result_q->clear();
+                }
+                continue;
+            } else if (has_markov_context) {
+                // greedy drafts: the tokens the graph drew (argmax), read from h_nextn
+                const float * draws = llama_get_embeddings_nextn(ctx_dft);
+                GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
+                for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+                    result.push_back((llama_token) draws[(size_t) (beg + i) * n_embd_dec]);
+                }
+                if (result.size() < (size_t) params.n_min) {
+                    result.clear();
                 }
                 continue;
             }

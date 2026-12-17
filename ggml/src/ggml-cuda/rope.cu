@@ -1,7 +1,11 @@
 #include "convert.cuh"
 #include "cpy-utils.cuh"
 #include "fwht.cuh"
-#include "ggml-cuda/common.cuh"
+#include "ggml-cuda/common-context.cuh"
+#include "ggml-cuda/common-launch.cuh"
+#include "ggml-cuda/common-reduce.cuh"
+#include "ggml-cuda/common-fastdiv.cuh"
+#include "ggml-cuda/common-math.cuh"
 #include "ggml.h"
 #include "rope.cuh"
 

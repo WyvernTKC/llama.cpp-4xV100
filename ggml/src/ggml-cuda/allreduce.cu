@@ -1,3 +1,5 @@
+#include "common-context.cuh"
+#include "common-math.cuh"
 #include "allreduce.cuh"
 #include "spin.cuh"
 

@@ -351,10 +351,17 @@ struct llm_u64_table {
 };
 
 struct llm_tokenizer_bpe : llm_tokenizer {
-    llm_tokenizer_bpe(const llama_vocab & vocab) {
+    llm_tokenizer_bpe(const llama_vocab & vocab) : pre(get_pre(vocab.get_pre_type())) {
         GGML_ASSERT(vocab.get_type() == LLAMA_VOCAB_TYPE_BPE);
+        build_merge_tables(vocab);
+    }
+
+    static llama_vocab_bpe_pre get_pre(enum llama_vocab_pre_type type) {
+        llama_vocab_bpe_pre res;
+        auto & regex_exprs = res.regex_exprs;
+        auto & byte_encode = res.byte_encode;
         // regex_exprs handled by unicode_regex_split_custom() must match its dispatch keys byte for byte
-        switch (vocab.get_pre_type()) {
+        switch (type) {
             case LLAMA_VOCAB_PRE_TYPE_FLINT:
                 regex_exprs = {
                     "\\p{N}{1,3}",
@@ -716,12 +723,10 @@ struct llm_tokenizer_bpe : llm_tokenizer {
                 };
                 break;
         }
-
-        build_merge_tables(vocab);
+        return res;
     }
 
-    std::vector<std::string> regex_exprs;
-    bool byte_encode = true; // GPT-2 byte encoding; false for SPM-style BPE (raw UTF-8)
+    const llama_vocab_bpe_pre pre;
 
     // The merges by the tokens of their two sides, and the token of each text of 1-4 bytes, so that the merge loop
     //   tracks the token of each symbol and looks merges up by two integers: by strings it built and hashed a
@@ -874,6 +879,10 @@ struct llm_word_cache {
     }
 };
 
+llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
+    return llm_tokenizer_bpe::get_pre(type);
+}
+
 struct llm_tokenizer_bpe_session {
     llm_tokenizer_bpe_session(const llama_vocab & vocab, const llm_tokenizer_bpe & tokenizer) : vocab(vocab), tokenizer(tokenizer) {}
 
@@ -925,7 +934,7 @@ struct llm_tokenizer_bpe_session {
             std::string normalized_text = text;
             replace_all(normalized_text, "[" + zwnj, "[");
             replace_all(normalized_text, "<" + zwnj, "<");
-            word_collection = unicode_regex_split(normalized_text, tokenizer.regex_exprs, tokenizer.byte_encode);
+            word_collection = unicode_regex_split(normalized_text, tokenizer.pre.regex_exprs, tokenizer.pre.byte_encode);
         } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_SOPRANO) {
             std::string normalized_text;
             bool space = false;
@@ -941,7 +950,7 @@ struct llm_tokenizer_bpe_session {
                     space = false;
                 }
             }
-            word_collection = unicode_regex_split(normalized_text, tokenizer.regex_exprs, tokenizer.byte_encode);
+            word_collection = unicode_regex_split(normalized_text, tokenizer.pre.regex_exprs, tokenizer.pre.byte_encode);
         } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_RAON) {
             // Raon-1 mini's HF tokenizer applies an NFC normalizer before pre-tokenization.
             // TODO: the converter also writes tokenizer.ggml.normalizer.nfc (read for UGM only); gate BPE on that flag once #30708 lands
@@ -949,9 +958,9 @@ struct llm_tokenizer_bpe_session {
             for (const uint32_t cpt : unicode_cpts_normalize_nfc(unicode_cpts_from_utf8(text))) {
                 normalized_text += unicode_cpt_to_utf8(cpt);
             }
-            word_collection = unicode_regex_split(normalized_text, tokenizer.regex_exprs, tokenizer.byte_encode);
+            word_collection = unicode_regex_split(normalized_text, tokenizer.pre.regex_exprs, tokenizer.pre.byte_encode);
         } else {
-            word_collection = unicode_regex_split(text, tokenizer.regex_exprs, tokenizer.byte_encode);
+            word_collection = unicode_regex_split(text, tokenizer.pre.regex_exprs, tokenizer.pre.byte_encode);
         }
 
         // a word's tokens depend on its text only, and most words of a text come again
@@ -1077,7 +1086,7 @@ struct llm_tokenizer_bpe_session {
                 } else if (token == LLAMA_TOKEN_NULL) {
                     for (auto j = str.begin(); j != str.end(); ++j) {
                         llama_token token_multibyte = LLAMA_TOKEN_NULL;
-                        if (tokenizer.byte_encode) {
+                        if (tokenizer.pre.byte_encode) {
                             std::string byte_str(1, *j);
                             token_multibyte = vocab.text_to_token(byte_str);
                         } else {

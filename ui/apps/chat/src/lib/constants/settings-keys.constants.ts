@@ -95,8 +95,6 @@ export const SETTINGS_KEYS = {
 	TRANSCRIPTION_MODEL: 'transcriptionModel',
 	TRANSCRIPTION_URL: 'transcriptionUrl',
 	TYP_P: 'typ_p',
-	// General
-	USE_HUGGING_FACE_HUB: 'useHuggingFaceHub',
 	// Voice
 	VOICE_AUTO_GAIN: 'voiceAutoGain',
 	VOICE_BOOST: 'voiceBoost',

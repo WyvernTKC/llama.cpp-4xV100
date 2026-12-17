@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 #include "unary.cuh"
 
 // one channel of one token: silu(window . w + b), as ssm_conv_state_f32 and the epilogue of mul_mat_vec_q compute it

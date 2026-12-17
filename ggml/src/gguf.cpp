@@ -1540,7 +1540,12 @@ struct gguf_writer_base {
     void write_tensor_meta(const struct gguf_tensor_info & info) {
         write(info.t.name);
 
-        const uint32_t n_dims = ggml_n_dims(&info.t);
+        // ggml_n_dims() also drops dims with ne == 0, which would change the tensor shape: write all dims then
+        bool has_zero_dim = false;
+        for (int j = 0; j < GGML_MAX_DIMS; ++j) {
+            has_zero_dim = has_zero_dim || info.t.ne[j] == 0;
+        }
+        const uint32_t n_dims = has_zero_dim ? GGML_MAX_DIMS : ggml_n_dims(&info.t);
         write(n_dims);
 
         for (uint32_t j = 0; j < n_dims; ++j) {

@@ -30,6 +30,7 @@ public:
     // write a block of size bytes that the 2-D copies fill; only if has_tensor_2d()
     virtual bool has_tensor_2d() const { return false; }
     virtual void write_tensor_2d(size_t size, const std::vector<llama_io_tensor_2d> & parts);
+    virtual bool layout_only() const { return false; }
 
     // bytes written so far
     virtual size_t n_bytes() = 0;

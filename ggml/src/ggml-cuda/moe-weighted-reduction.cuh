@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 // copy_weights: dst overlaps the weights or expert scales of a ubatch of several tokens, so the kernel reads a copy
 // add_x (n_embd floats, one token): dst = sum + sigmoid(add_g)*add_x
