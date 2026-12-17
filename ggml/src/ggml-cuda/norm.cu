@@ -1643,6 +1643,173 @@ static __global__ void __launch_bounds__(block_size) rms_norm_pre_add_ar_lean_f3
     }
 }
 
+// rms_norm_pre_add_ar_lean_f32 of the rows of a batch of up to GGML_CUDA_ROW_SPLIT_MT_ROWS tokens (a draft's verify batch of
+//   a qwen35 model: the residual add and the next norm after each all-reduce), row blockIdx.y with its own epoch and slots
+//   in block_flags and the last row to finish polling moving the sequence numbers of the call on, as in
+//   rms_norm_add_rms_norm_ar_rows_f32. A row's q8_1 blocks start at row*nq8 (padded rows). Each row gets the values
+//   rms_norm_pre_add_ar_lean_f32 gives it. Every block must be resident at once.
+template <int row_threads, int cols_per_thread, int nsplit, int block_size>
+static __global__ void __launch_bounds__(block_size) rms_norm_pre_add_ar_rows_f32(const ggml_cuda_ar_fold_args ar,
+        const float * b, float * sum, float * dst, float * t, const int ncols, const float eps, const float * mul,
+        block_q8_1 * q8_dst, const int nq8, unsigned int * flags) {
+    constexpr int row_block  = row_threads/nsplit;
+    constexpr int row_warps  = row_block/WARP_SIZE;
+    constexpr int nwarps_row = row_threads/WARP_SIZE;
+    constexpr int ncb        = cols_per_thread*row_block;
+    constexpr int nlines     = ncb/2;
+    constexpr int nload      = (ncb + block_size - 1)/block_size;
+    static_assert(row_block % WARP_SIZE == 0 && nlines <= block_size, "one line per thread");
+    __shared__ float xs[ncb];
+    __shared__ float bs[ncb];
+    __shared__ float ms[ncb];
+    __shared__ float scale_s;
+    __shared__ bool  last_row;
+    ggml_cuda_pdl_lc();
+    const int tx    = threadIdx.x;
+    const int lane  = tx % WARP_SIZE;
+    const int row   = blockIdx.y;
+    const int nrows = gridDim.y;
+    const int64_t ro = (int64_t) row*ncols;
+
+    unsigned int * epoch = flags + GGML_CUDA_ROW_SPLIT_MT_EPOCH + row;
+    uint4 * slots = (uint4 *) (flags + GGML_CUDA_ROW_SPLIT_MT_SLOTS) + row*64;
+    const unsigned int tag = *(volatile unsigned int *) epoch + 1;
+
+    const auto row_col = [](const int c) {
+        return (c/row_block)*row_threads + blockIdx.x*row_block + c % row_block;
+    };
+
+    ggml_cuda_pdl_sync();
+    float bv[nload];
+    float mv[nload];
+#pragma unroll
+    for (int i = 0; i < nload; ++i) {
+        const int  c  = (tx + block_size - nlines) % block_size + i*block_size;
+        const bool ok = c < ncb && row_col(c) < ncols;
+        bv[i] = ok ? b[ro + row_col(c)] : 0.0f;
+        mv[i] = ok ? mul[row_col(c)]    : 0.0f;
+    }
+
+    if (tx < nlines) {
+        const int  slot = tx/(row_block/2);
+        const int  k    = (tx/(row_block/4)) % 2;
+        const int  f    = tx % (row_block/4);
+        const int  fi   = slot*(row_threads/4) + blockIdx.x*(row_block/4) + f;
+        const bool ok   = 4*fi < ncols;
+        const int64_t gi = ro/4 + fi; // the float4 of the call
+        const uint32_t seq  = ok ? ar.ll_seq[gi/GGML_CUDA_P2P_AR_LL_NTHREADS] + 1 : 0;
+        const uint32_t flag = seq | 1u;
+        const uint4 * p = ar.own + (int64_t) ((seq % GGML_CUDA_P2P_AR_NSLOTS)*ar.n_devs)*ar.ll_stride + ggml_cuda_ar_ll_line(gi, k);
+        uint4 rl[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (ok && j < ar.n_devs) {
+                rl[j] = ggml_cuda_ar_ld_ll(p + j*ar.ll_stride);
+            }
+        }
+        const bool arrived = ggml_cuda_spin_until([&]() {
+            bool done = true;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (ok && j < ar.n_devs && (rl[j].y != flag || rl[j].w != flag)) {
+                    rl[j] = ggml_cuda_ar_ld_ll(p + j*ar.ll_stride);
+                    done = false;
+                }
+            }
+            return done;
+        });
+        if (!arrived) {
+            ggml_cuda_spin_trap(GGML_CUDA_SPIN_SITE_FOLD_NORM_SPLIT, ar.rank, GGML_CUDA_SPIN_PEER_DEVICE);
+        }
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j < ar.n_devs) {
+                a0 += __uint_as_float(rl[j].x);
+                a1 += __uint_as_float(rl[j].z);
+            }
+        }
+        xs[slot*row_block + 4*f + 2*k + 0] = ok ? a0 : 0.0f;
+        xs[slot*row_block + 4*f + 2*k + 1] = ok ? a1 : 0.0f;
+    }
+#pragma unroll
+    for (int i = 0; i < nload; ++i) {
+        const int c = (tx + block_size - nlines) % block_size + i*block_size;
+        if (c < ncb) {
+            bs[c] = bv[i];
+            ms[c] = mv[i];
+        }
+    }
+    if (tx == 0) {
+        last_row = false;
+    }
+    __syncthreads();
+
+    if (tx < row_block) {
+        const int tid = blockIdx.x*row_block + tx;
+        float tmp = 0.0f;
+#pragma unroll
+        for (int i = 0; i < cols_per_thread; ++i) {
+            if (tid + i*row_threads < ncols) {
+                const float x = xs[i*row_block + tx] + bs[i*row_block + tx];
+                tmp += x * x;
+            }
+        }
+        tmp = row_split_reduce_lead<row_warps>(tmp, slots, tag, nwarps_row);
+        if (tx == 0) {
+            const float mean = tmp / ncols;
+            scale_s = rsqrtf(mean + eps);
+            // every block of the row has polled its lines and read its epoch
+            if (blockIdx.x == 0) {
+                *(volatile unsigned int *) epoch = tag;
+                __threadfence();
+                last_row = atomicAdd(flags + GGML_CUDA_ROW_SPLIT_MT_COUNT, 1u) == (unsigned int) nrows - 1;
+            }
+        }
+    }
+    __syncthreads();
+    const float scale = scale_s;
+
+    // the last row: every row has polled its lines, the call's sequence numbers move on
+    if (last_row) {
+        const int64_t nb = ((int64_t) nrows*ncols/4 + GGML_CUDA_P2P_AR_LL_NTHREADS - 1) / GGML_CUDA_P2P_AR_LL_NTHREADS;
+        for (int64_t i = tx; i < nb; i += block_size) {
+            ar.ll_seq[i] = ar.ll_seq[i] + 1;
+        }
+        if (tx == 0) {
+            flags[GGML_CUDA_ROW_SPLIT_MT_COUNT] = 0;
+        }
+    }
+
+    if (q8_dst != nullptr) {
+        block_q8_1 * q8_row = q8_dst + (int64_t) row*nq8;
+        for (int g = tx/WARP_SIZE; g < row_warps*cols_per_thread; g += block_size/WARP_SIZE) {
+            const int i  = g/row_warps;
+            const int w  = g % row_warps;
+            const int ib = i*nwarps_row + blockIdx.x*row_warps + w;
+            const int c  = i*row_block + w*WARP_SIZE + lane;
+            if (ib < nq8) {
+                const float v = row_col(c) < ncols ? scale * (xs[c] + bs[c]) * ms[c] : 0.0f;
+                quantize_q8_1_lane(v, q8_row + ib, lane);
+            }
+        }
+    }
+
+    for (int c = (tx + block_size/2) % block_size; c < ncb; c += block_size) {
+        const int col = row_col(c);
+        if (col < ncols) {
+            const float s = xs[c];
+            const float x = s + bs[c];
+            if (t != nullptr) {
+                t[ro + col] = s;
+            }
+            sum[ro + col] = x;
+            dst[ro + col] = scale * x * ms[c];
+        }
+    }
+}
+
 // dst = op(gate) * (rms_norm(x) * mul): the gated output norm of a gated delta net layer (build_norm_gated) in one launch
 //   instead of two. The norm reduces exactly like rms_norm_f32 with the same block size and the gate is applied like in
 //   unary_gated_op_kernel, so the values are those of the separate kernels. x and gate have contiguous rows, dst is
@@ -2567,15 +2734,19 @@ static void rms_norm_pre_add_ar_cols(const int ncols, F && launch) {
 
 bool ggml_cuda_rms_norm_pre_add_ar_supported(const ggml_tensor * add, const ggml_tensor * rms_norm, const ggml_tensor * mul,
         const ggml_tensor * t) {
-    if (!ggml_cuda_should_fuse_rms_norm_pre_add(add, rms_norm, mul) || ggml_nrows(add) != 1 || add->ne[0] % 4 != 0) {
+    const int ncols      = add->ne[0];
+    const int block_size = ncols < 1024 ? 256 : 1024;
+    // up to GGML_CUDA_ROW_SPLIT_MT_ROWS rows of the 1024-thread layout (rms_norm_pre_add_ar_rows_f32, the rows of a draft's
+    //   verify batch; GGML_CUDA_NO_AR_FOLD_MT=1 keeps one)
+    static const bool no_mt = getenv("GGML_CUDA_NO_AR_FOLD_MT") != nullptr;
+    const int64_t max_rows = no_mt || block_size != 1024 ? 1 : GGML_CUDA_ROW_SPLIT_MT_ROWS;
+    if (!ggml_cuda_should_fuse_rms_norm_pre_add(add, rms_norm, mul) || ggml_nrows(add) > max_rows || add->ne[0] % 4 != 0) {
         return false;
     }
     const auto is_t = [&](const ggml_tensor * x) {
         return x->data == t->data && ggml_are_same_shape(x, t) && ggml_is_contiguous(x);
     };
     const ggml_tensor * w = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
-    const int ncols      = add->ne[0];
-    const int block_size = ncols < 1024 ? 256 : 1024;
     // the row in registers: up to 4 columns per thread of one block of 256, 8 per thread of the 1024-thread layout split
     //   over blocks
     return (is_t(add->src[0]) != is_t(add->src[1])) && ggml_is_contiguous(w) && ggml_nelements(w) == ncols &&
@@ -2592,18 +2763,35 @@ void ggml_cuda_op_rms_norm_pre_add_ar(ggml_backend_cuda_context & ctx, ggml_tens
     GGML_ASSERT(eps >= 0.0f);
 
     const int ncols      = add->ne[0];
+    const int nrows      = (int) ggml_nrows(add);
     const int block_size = ncols < 1024 ? 256 : 1024;
 
     // the sum is written into t too unless an output sits on it (t is then dead after the add)
     float * t_d = ggml_cuda_tensors_overlap(t, add) || ggml_cuda_tensors_overlap(t, mul) ? nullptr : (float *) t->data;
 
-    // the q8_1 copy for the matmul that reads the output, as rms_norm_pre_add_cuda writes it
+    // the q8_1 copy for the matmul that reads the output, as rms_norm_pre_add_cuda writes it; rows at the padded stride
     block_q8_1 * q8_d = nullptr;
     int          nq8  = 0;
     if (ctx.q8_1_emit == mul && ggml_is_contiguous(mul)) {
         int64_t ne_padded = 0;
-        q8_d = (block_q8_1 *) ctx.q8_1_emit_alloc(mul, ne_padded);
+        q8_d = (block_q8_1 *) ctx.q8_1_emit_alloc(mul, ne_padded, nrows);
         nq8  = (int) (ne_padded / QK8_1);
+    }
+
+    // the rows of a batch, each in its own 16 blocks as rms_norm_pre_add_ar_lean_f32 runs one
+    if (nrows > 1) {
+        constexpr int nsplit     = 16;
+        constexpr int lean_block = 256;
+        GGML_ASSERT(block_size == 1024 && ncols <= 8*block_size && nrows <= GGML_CUDA_ROW_SPLIT_MT_ROWS);
+        const ggml_cuda_kernel_launch_params launch_params{dim3(nsplit, nrows, 1), dim3(lean_block, 1, 1), 0, ctx.stream()};
+        rms_norm_pre_add_ar_cols<1024, 8>(ncols, [&](auto cols) {
+            constexpr int n = decltype(cols)::value;
+            GGML_ASSERT(nq8 <= n*1024/QK8_1);
+            ggml_cuda_kernel_launch(rms_norm_pre_add_ar_rows_f32<1024, n, nsplit, lean_block>, launch_params, ar,
+                (const float *) b->data, (float *) add->data, (float *) mul->data, t_d, ncols, eps, (const float *) w->data,
+                q8_d, nq8, ctx.block_flags_get());
+        });
+        return;
     }
 
     // the 1024-thread layout over 16 blocks of 64 threads: one block (and each q8_1 block) polling the whole row was bound

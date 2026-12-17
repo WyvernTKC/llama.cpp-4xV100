@@ -20071,6 +20071,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_add_rms_norm_mul({n, 1, 1, 1}, 1e-6f, false, 256));
         }
     }
+    // the same fold over the 2-8 rows of a draft's verify batch (rms_norm_pre_add_ar_rows_f32), with and without the q8_1
+    //   copy at the padded row stride
+    for (int64_t n : {1024, 1028, 2560, 4100, 5120, 5376, 8192}) {
+        for (int64_t rows : {2, 5, 8}) {
+            test_cases.emplace_back(new test_add_rms_norm_mul({n, rows, 1, 1}, 1e-6f));
+            if (n % ggml_blck_size(GGML_TYPE_Q8_0) == 0) {
+                test_cases.emplace_back(new test_add_rms_norm_mul({n, rows, 1, 1}, 1e-6f, false, 256));
+            }
+        }
+    }
     test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { 1025, 2, 3, 2 }, 1e-5f, false, true));
     test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { 8192, 1, 1, 1 }, 1e-5f, false, true));
     for (uint32_t n : { 768, 1024, 1280 }) {

@@ -11691,7 +11691,8 @@ static int ggml_cuda_ar_fold_consume(ggml_backend_cuda_context * cuda_ctx, ggml_
             if (t_dry != nullptr) {
                 return 3;
             }
-            ggml_cuda_q8_1_request(cuda_ctx, cgraph, i + 2);
+            // the rows of a batch at the padded stride, as rms_norm_pre_add_ar_rows_f32 writes them
+            ggml_cuda_q8_1_request(cuda_ctx, cgraph, i + 2, false, ggml_nrows(add) > 1);
             ggml_cuda_l2_prefetch_args pf;
             if (f.l2pf) {
                 ggml_cuda_ar_fold_l2_prefetch(cgraph, i + 2, pf);
