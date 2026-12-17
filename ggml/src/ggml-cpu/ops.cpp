@@ -9195,6 +9195,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
     const int64_t n_bins = bias ? bias->ne[0] : 0;
 
+    const bool mask_pos     = ggml_flash_attn_ext_has_mask_pos(dst);
+    const int  pos_swa_type = ggml_get_op_params_i32(dst, 10);
+    const int  pos_n_swa    = ggml_get_op_params_i32(dst, 11);
+
     // parallelize by q rows using ggml_vec_dot_f32
 
     float scale         = 1.0f;
@@ -9245,8 +9249,18 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
 
+        // a mask from positions (ggml_flash_attn_ext_set_mask_pos): the cell positions of the stream and the window of the query
+        const int32_t * pkv = nullptr;
+        int32_t         plo = 0;
+        int32_t         phi = -1;
+        if (mask_pos) {
+            const int64_t s = iq3 % dst->src[8]->ne[3];
+            pkv = (const int32_t *) dst->src[8]->data + s*dst->src[8]->ne[0];
+            ggml_kq_mask_window(((const int32_t *) dst->src[9]->data)[s*dst->src[9]->ne[0] + iq1], pos_swa_type, pos_n_swa, &plo, &phi);
+        }
+
         // the relative-position bias of the head and token (ggml_flash_attn_ext_set_rel_pos), added to the mask
-        const ggml_tensor * rel_table = dst->src[8];
+        const ggml_tensor * rel_table = ggml_flash_attn_ext_has_rel_pos(dst) ? dst->src[8] : nullptr;
         const ggml_tensor * rel_pos   = dst->src[9];
         const float   * rtab   = nullptr;
         const int32_t * rkv    = nullptr;
@@ -9288,7 +9302,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
-            float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
+            float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : pkv ? (pkv[ic] >= plo && pkv[ic] <= phi ? 0.0f : -INFINITY) : 0.0f;
             if (bias_row) {
                 GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
                 mv += bias_row[bins[ic]];
@@ -9488,6 +9502,11 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     const ggml_tensor * bias_idxs = has_bias ? dst->src[7] : nullptr;
     const int64_t n_bins = bias ? bias->ne[0] : 0;
 
+    // a mask from positions (ggml_flash_attn_ext_set_mask_pos)
+    const bool mask_pos     = ggml_flash_attn_ext_has_mask_pos(dst);
+    const int  pos_swa_type = ggml_get_op_params_i32(dst, 10);
+    const int  pos_n_swa    = ggml_get_op_params_i32(dst, 11);
+
     int ir = ir0;
     while (ir < ir1) {
         // q indices for the start of this tile
@@ -9563,15 +9582,24 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             bool has_neg_inf = false;
 
             // skip the tile entirely if all the masks are -inf
-            if (mask) {
+            if (mask || mask_pos) {
                 bool can_skip = true;
                 has_neg_inf = (kv_tile < KV_TILE_SZ);
                 for (int tq = 0; tq < tile_rows; tq++) {
-                    const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
+                    const ggml_fp16_t * mp_row = mask ? (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : nullptr;
                     const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
                     const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) : nullptr;
+                    const int32_t * pkv = nullptr;
+                    int32_t         plo = 0;
+                    int32_t         phi = -1;
+                    if (mask_pos) {
+                        const int64_t s = iq3 % dst->src[8]->ne[3];
+                        pkv = (const int32_t *) dst->src[8]->data + s*dst->src[8]->ne[0];
+                        ggml_kq_mask_window(((const int32_t *) dst->src[9]->data)[s*dst->src[9]->ne[0] + iq1 + tq], pos_swa_type, pos_n_swa, &plo, &phi);
+                    }
                     for (int tk = 0; tk < kv_tile; tk++) {
-                        float m = GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
+                        float m = mp_row ? GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]) :
+                            (pkv[ic + tk] >= plo && pkv[ic + tk] <= phi ? 0.0f : -INFINITY);
                         if (bias_row) {
                             GGML_ASSERT(bins[ic + tk] >= 0 && bins[ic + tk] < n_bins);
                             m += bias_row[bins[ic + tk]];
@@ -9633,7 +9661,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
             }
 
-            if (mask) {
+            if (mask || mask_pos) {
                 const int n_kq = tile_rows * KV_TILE_SZ;
                 if (has_neg_inf) {
                     for (int i = 0; i < n_kq; i++) {
@@ -9921,7 +9949,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                                      ggml_get_type_traits(k->type)->to_float != nullptr);
         const bool v_can_to_float = (v->type == GGML_TYPE_F32 || v->type == GGML_TYPE_F16 ||
                                      ggml_get_type_traits(v->type)->to_float != nullptr);
-        bool use_tiled = !use_ref && !has_chunk_list && !dst->src[8] &&
+        bool use_tiled = !use_ref && !has_chunk_list && !ggml_flash_attn_ext_has_rel_pos(dst) &&
                                (q->type == GGML_TYPE_F32 &&
                                 k_can_to_float &&
                                 v_can_to_float &&

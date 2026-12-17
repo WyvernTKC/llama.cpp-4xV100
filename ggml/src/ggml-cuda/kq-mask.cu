@@ -114,6 +114,15 @@ void ggml_cuda_op_kq_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 }
 
+void ggml_cuda_kq_mask_f16(const int32_t * kv_pos, const int32_t * q_pos, half * dst, int64_t n_kv, int64_t n_q, int64_t n_s,
+        int swa_type, int n_swa, cudaStream_t stream) {
+    GGML_ASSERT(n_q <= 65535 && n_s <= 65535);
+    const dim3 block_dims(CUDA_KQ_MASK_BLOCK_SIZE, 1, 1);
+    const dim3 block_nums((n_kv + CUDA_KQ_MASK_BLOCK_SIZE - 1)/CUDA_KQ_MASK_BLOCK_SIZE, n_q, n_s);
+    kq_mask<<<block_nums, block_dims, 0, stream>>>(kv_pos, q_pos, dst, n_kv, n_q, swa_type, n_swa);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 bool ggml_cuda_kq_mask_supported(const ggml_tensor * op) {
     if (ggml_get_op_params_i32(op, 3) == 1) {
         return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) && op->src[0]->type == GGML_TYPE_I32 &&

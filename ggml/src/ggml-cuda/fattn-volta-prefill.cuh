@@ -25,7 +25,9 @@
 //
 // Masking: per tile each warp reads its tokens' mask over the 64 keys (one 16-byte load per lane per 4 tokens) and
 // votes: all 0 -> the unmasked path, all -inf -> the warp skips the tile, else the mask is added to each score. Tiles
-// past the end or inside the hole of the KV ranges are skipped by the whole block.
+// past the end or inside the hole of the KV ranges are skipped by the whole block. With the positions of
+// ggml_flash_attn_ext_set_mask_pos the mask is the position pack of fattn_mask_pos_pack: a lane reads the positions of
+// its 8 keys and the window of its token instead, the votes and the mask values are the same.
 
 namespace fattn_volta_prefill {
 
@@ -106,7 +108,8 @@ static __device__ __forceinline__ void hmma(float (&c)[8], unsigned a0, unsigned
 }
 
 // D = head size of Q/K/V, G = q heads per K/V head
-template <int D, int G>
+// MP: the mask is a position pack (fattn_mask_pos_pack), m_nb3 its stride
+template <int D, int G, bool MP>
 static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefill(const params p) {
 #ifdef VOLTA_MMA_AVAILABLE
     static_assert(D == 128 || D == 256, "head size");
@@ -244,7 +247,19 @@ static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefil
 #pragma unroll
         for (int rnd = 0; rnd < MASK_ROUNDS; ++rnd) {
             const int tl = 4 * rnd + (lane >> 3);
-            if (tl < wntok) {
+            if (MP && tl < wntok) {
+                const int  * kv = reinterpret_cast<const int *>(mask);
+                const int2   w  = __ldg(reinterpret_cast<const int2 *>(kv + p.n_kv) + wtok0 + tl);
+                const int4   c0 = __ldg(reinterpret_cast<const int4 *>(kv + k0) + 2 * (lane & 7) + 0);
+                const int4   c1 = __ldg(reinterpret_cast<const int4 *>(kv + k0) + 2 * (lane & 7) + 1);
+                const int    c[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const bool seen = c[e] >= w.x && c[e] <= w.y;
+                    zero = zero && seen;
+                    ninf = ninf && !seen;
+                }
+            } else if (tl < wntok) {
                 const uint4 m4 = __ldg(reinterpret_cast<const uint4 *>(mask + int64_t(wtok0 + tl) * p.m_nb1) + (k0 >> 3) + (lane & 7));
                 zero = zero && ((m4.x | m4.y | m4.z | m4.w) & 0x7FFF7FFFu) == 0;
                 ninf = ninf && m4.x == NINF2 && m4.y == NINF2 && m4.z == NINF2 && m4.w == NINF2;
@@ -359,8 +374,17 @@ static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefil
                     const int ra = base_row + m * 8;
                     const int rb = ra + 2;
                     // rows past the queries read the last mask row and are masked out below
-                    const half * mra = reinterpret_cast<const half *>(mask + int64_t(min(ra, rows - 1) / G) * p.m_nb1);
-                    const half * mrb = reinterpret_cast<const half *>(mask + int64_t(min(rb, rows - 1) / G) * p.m_nb1);
+                    const int    ta  = min(ra, rows - 1) / G;
+                    const int    tb  = min(rb, rows - 1) / G;
+                    const half * mra = reinterpret_cast<const half *>(mask + int64_t(ta) * p.m_nb1);
+                    const half * mrb = reinterpret_cast<const half *>(mask + int64_t(tb) * p.m_nb1);
+                    const int  * kv  = reinterpret_cast<const int *>(mask);
+                    int2 wa = make_int2(0, 0);
+                    int2 wb = make_int2(0, 0);
+                    if (MP) {
+                        wa = __ldg(reinterpret_cast<const int2 *>(kv + p.n_kv) + ta);
+                        wb = __ldg(reinterpret_cast<const int2 *>(kv + p.n_kv) + tb);
+                    }
                     float bm_a = -INFINITY, bm_b = -INFINITY;
 #pragma unroll
                     for (int pi = 0; pi < 2; ++pi)
@@ -369,7 +393,15 @@ static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefil
                             const int ky     = k0 + pi * 32 + qp * 8 + (i & 4) + (lane & 2);
                             const bool upper = (i & 2) != 0;
                             const bool live  = (upper ? rb : ra) < rows;
-                            const float2 mv  = __half22float2(__ldg(reinterpret_cast<const half2 *>((upper ? mrb : mra) + ky)));
+                            float2 mv;
+                            if (MP) {
+                                const int2 c = __ldg(reinterpret_cast<const int2 *>(kv + ky));
+                                const int2 w = upper ? wb : wa;
+                                mv.x = c.x >= w.x && c.x <= w.y ? 0.0f : -INFINITY;
+                                mv.y = c.y >= w.x && c.y <= w.y ? 0.0f : -INFINITY;
+                            } else {
+                                mv = __half22float2(__ldg(reinterpret_cast<const half2 *>((upper ? mrb : mra) + ky)));
+                            }
                             s[m][pi][i]     = live ? (s[m][pi][i]     + mv.x) * LOG2E : -INFINITY;
                             s[m][pi][i + 1] = live ? (s[m][pi][i + 1] + mv.y) * LOG2E : -INFINITY;
                             if (upper) {
@@ -510,26 +542,26 @@ static __global__ void __launch_bounds__(THREADS, 1) flash_attn_ext_volta_prefil
 #endif // VOLTA_MMA_AVAILABLE
 }
 
-template <int D, int G>
+template <int D, int G, bool MP>
 static void launch(const params & p, int n_head_kv, int n_seq, cudaStream_t stream) {
     const int id = ggml_cuda_get_device();
     static bool smem_raised[GGML_CUDA_MAX_DEVICES] = {false};
     if (!smem_raised[id]) {
-        CUDA_CHECK(cudaFuncSetAttribute(flash_attn_ext_volta_prefill<D, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<D>));
+        CUDA_CHECK(cudaFuncSetAttribute(flash_attn_ext_volta_prefill<D, G, MP>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<D>));
         smem_raised[id] = true;
     }
     const dim3 grid((p.n_q * G + ROWS - 1) / ROWS, n_head_kv, n_seq);
-    flash_attn_ext_volta_prefill<D, G><<<grid, THREADS, smem_bytes<D>, stream>>>(p);
+    flash_attn_ext_volta_prefill<D, G, MP><<<grid, THREADS, smem_bytes<D>, stream>>>(p);
 }
 
-template <int D>
+template <int D, bool MP>
 static void launch_group(const params & p, int G, int n_head_kv, int n_seq, cudaStream_t stream) {
     switch (G) {
-        case  2: launch<D,  2>(p, n_head_kv, n_seq, stream); break;
-        case  4: launch<D,  4>(p, n_head_kv, n_seq, stream); break;
-        case  6: launch<D,  6>(p, n_head_kv, n_seq, stream); break;
-        case  8: launch<D,  8>(p, n_head_kv, n_seq, stream); break;
-        case 16: launch<D, 16>(p, n_head_kv, n_seq, stream); break;
+        case  2: launch<D,  2, MP>(p, n_head_kv, n_seq, stream); break;
+        case  4: launch<D,  4, MP>(p, n_head_kv, n_seq, stream); break;
+        case  6: launch<D,  6, MP>(p, n_head_kv, n_seq, stream); break;
+        case  8: launch<D,  8, MP>(p, n_head_kv, n_seq, stream); break;
+        case 16: launch<D, 16, MP>(p, n_head_kv, n_seq, stream); break;
         default: GGML_ABORT("fatal error");
     }
 }
@@ -560,7 +592,8 @@ static bool ggml_cuda_fattn_volta_prefill_applies(const int cc, const int nsm, c
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
-    // src[4] sinks, src[5] kv_rows, src[6] KV ranges (fine), src[7] chunk list, src[8]/src[9] relative positions
+    // src[4] sinks, src[5] kv_rows, src[6] KV ranges (fine), src[7] chunk list, src[8]/src[9] relative positions (the
+    //   positions of ggml_flash_attn_ext_set_mask_pos come here as the mask they stand for, see ggml_cuda_flash_attn_ext)
     if (!mask || dst->src[4] || dst->src[5] || dst->src[7] || dst->src[8] || ggml_flash_attn_ext_has_bias(dst)) {
         return false;
     }
@@ -638,9 +671,12 @@ static void ggml_cuda_flash_attn_ext_volta_prefill(ggml_backend_cuda_context & c
     const int n_seq     = Q->ne[3];
     cudaStream_t stream = ctx.stream();
     const int G         = Q->ne[2] / K->ne[2];
+    const bool mp       = ggml_flash_attn_ext_has_mask_pos(dst);
     switch (Q->ne[0]) {
-        case 128: fattn_volta_prefill::launch_group<128>(p, G, n_head_kv, n_seq, stream); break;
-        case 256: fattn_volta_prefill::launch_group<256>(p, G, n_head_kv, n_seq, stream); break;
+        case 128: mp ? fattn_volta_prefill::launch_group<128, true>(p, G, n_head_kv, n_seq, stream) :
+                       fattn_volta_prefill::launch_group<128, false>(p, G, n_head_kv, n_seq, stream); break;
+        case 256: mp ? fattn_volta_prefill::launch_group<256, true>(p, G, n_head_kv, n_seq, stream) :
+                       fattn_volta_prefill::launch_group<256, false>(p, G, n_head_kv, n_seq, stream); break;
         default: GGML_ABORT("fatal error");
     }
     CUDA_CHECK(cudaGetLastError());

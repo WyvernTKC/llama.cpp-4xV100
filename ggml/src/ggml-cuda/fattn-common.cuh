@@ -48,7 +48,45 @@ struct fattn_rel_pos {
     int32_t n_row;          // n_ext + 1, the last row is the sink logit of the token
     int32_t n_q;            // the tokens of all streams
     int32_t n_kv;           // the cells of a stream
+    int32_t mask_pos;       // not 0: the mask is the position pack of ggml_flash_attn_ext_set_mask_pos (fattn_mask_pos_pack)
 };
+
+// ggml_flash_attn_ext_set_mask_pos: the window [lo, hi] of the cell positions that a query at position p sees, as
+//   ggml_kq_mask_window gives it. lo is never negative, so a cell at a negative position is not seen.
+static __device__ __forceinline__ int2 fattn_mask_pos_window(const int p, const int swa_type, const int n_swa) {
+    int64_t lo = 0;
+    switch (swa_type) {
+        case GGML_KQ_MASK_SWA_STANDARD:  lo = (int64_t) p - n_swa + 1;   break;
+        case GGML_KQ_MASK_SWA_CHUNKED:   lo = (int64_t) (p/n_swa)*n_swa; break;
+        case GGML_KQ_MASK_SWA_SYMMETRIC: lo = (int64_t) p - n_swa/2;     break;
+        default: break;
+    }
+    return make_int2(lo > 0 ? (int) lo : 0, p);
+}
+
+// The position pack of ggml_flash_attn_ext_set_mask_pos, which the MMA and Volta prefill kernels read in place of the
+//   mask: per stream the n_kv cell positions, then the window (lo, hi) of each of the n_tps queries, padded to 4 ints.
+//   A cell c is seen by query j iff lo_j <= pos_c <= hi_j: the mask of ggml_kq_mask is 0 there and -inf elsewhere.
+static int64_t fattn_mask_pos_stride(const int64_t n_kv, const int64_t n_tps) {
+    return (n_kv + 2*n_tps + 3) / 4 * 4;
+}
+
+static __global__ void fattn_mask_pos_pack(const int32_t * __restrict__ kv_pos, const int32_t * __restrict__ q_pos,
+        int32_t * __restrict__ pack, const int n_kv, const int n_tps, const int64_t stride, const int swa_type, const int n_swa) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    const int s = blockIdx.y;
+    int32_t * dst = pack + s*stride;
+    if (i < n_kv) {
+        dst[i] = kv_pos[int64_t(s)*n_kv + i];
+    } else if (i < n_kv + n_tps) {
+        const int  t = i - n_kv;
+        const int2 w = fattn_mask_pos_window(q_pos[int64_t(s)*n_tps + t], swa_type, n_swa);
+        dst[n_kv + 2*t + 0] = w.x;
+        dst[n_kv + 2*t + 1] = w.y;
+    } else if (i >= n_kv + 2*n_tps && i < stride) {
+        dst[i] = 0; // the windows end at n_kv + 2*n_tps
+    }
+}
 
 // near[s] of fattn_rel_pos: the smallest range of the cells of stream s that holds every seen cell within the extent of a
 //   token of the stream, kv_pos in (q_min - n_ext, q_max], one block per stream
@@ -1447,6 +1485,9 @@ static __global__ void flash_attn_combine_results(
 template <int ncols1>
 void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33);
 
+template <int ncols1>
+void launch_fattn_mask_pos_to_KV_max(const ggml_cuda_kernel_launch_params & params, const int32_t * pack, int * KV_max, int iter_k, uint3 ne33, int64_t s33);
+
 template <int DV, int ncols1, int ncols2>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
@@ -1468,6 +1509,11 @@ void launch_fattn(
     // with kv_rows the kernel iterates over the mask columns and reads K/V rows through kv_rows
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : K->ne[1];
     GGML_ASSERT(!kv_rows || !use_sparse);
+
+    // ggml_flash_attn_ext_set_mask_pos: the mask is the position pack (fattn_mask_pos_pack) of the shape of the mask it
+    //   stands for, with the strides of the pack, read by the stream-k MMA kernel only (ggml_cuda_flash_attn_ext)
+    const bool mask_pos = ggml_flash_attn_ext_has_mask_pos(dst);
+    GGML_ASSERT(!mask_pos || (mask != nullptr && stream_k && !use_sparse && !kv_rows && !paged));
 
     ggml_tensor * KQV = dst;
 
@@ -1743,8 +1789,13 @@ void launch_fattn(
 
         KV_max.alloc(ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
-        launch_fattn_mask_to_KV_max<ncols1>(launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);
+        if (mask_pos) {
+            launch_fattn_mask_pos_to_KV_max<ncols1>(launch_params,
+                (const int32_t *) mask->data, KV_max.ptr, iter_k, init_fastdiv_values(mask->ne[3]), int64_t(mask->nb[3]/sizeof(int32_t)));
+        } else {
+            launch_fattn_mask_to_KV_max<ncols1>(launch_params,
+                (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);
+        }
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1898,10 +1949,11 @@ void launch_fattn(
 
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
-    fattn_rel_pos rel_pos = {nullptr, nullptr, nullptr, nullptr, 0, 0, 0};
+    fattn_rel_pos rel_pos = {nullptr, nullptr, nullptr, nullptr, 0, 0, 0, mask_pos ? 1 : 0};
     ggml_cuda_pool_alloc<int2> rel_near(pool);
-    if (const ggml_tensor * rel_table = dst->src[8]) {
-        const ggml_tensor * rel_p = dst->src[9];
+    if (ggml_flash_attn_ext_has_rel_pos(dst)) {
+        const ggml_tensor * rel_table = dst->src[8];
+        const ggml_tensor * rel_p     = dst->src[9];
         GGML_ASSERT(!kv_rows && !use_sparse && !chunk_list);
         rel_pos.table  = (const float *) rel_table->data;
         rel_pos.kv_pos = (const int32_t *) rel_p->data;

@@ -3061,6 +3061,188 @@ struct test_flash_attn_ext_rel_pos : public test_case {
     }
 };
 
+// GGML_OP_FLASH_ATTN_EXT with the mask applied from the cell and query positions (ggml_flash_attn_ext_set_mask_pos) next to
+//   the same op with the mask of ggml_kq_mask from those positions: the output holds both along dim 3, which must be the
+//   same bits on each backend. Cells in position order (a tail not seen) or shuffled with unseen ones, the tokens at the
+//   end or some anywhere, the KV ranges of the rows or none.
+struct test_flash_attn_ext_mask_pos : public test_case {
+    const int64_t hs;
+    const int64_t n_head;
+    const int64_t n_head_kv;
+    const int64_t n_kv;
+    const int64_t n_tps;
+    const int64_t n_stream;
+    const ggml_type type_KV;
+    const int swa_type;
+    const int n_swa;
+    const bool ordered;
+    const bool with_ranges;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FLASH_ATTN_EXT";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR11(hs, n_head, n_head_kv, n_kv, n_tps, n_stream, type_KV, swa_type, n_swa, ordered, with_ranges);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        // per backend the two halves must be the same bits: print the count of values that differ and the first of them
+        const size_t h = n/2;
+        bool same = true;
+        for (int side = 0; side < 2; ++side) {
+            const float * x = side == 0 ? a : b;
+            size_t n_diff = 0;
+            size_t first  = 0;
+            for (size_t i = 0; i < h; ++i) {
+                if (memcmp(x + i, x + h + i, sizeof(float)) != 0) {
+                    first = n_diff == 0 ? i : first;
+                    ++n_diff;
+                }
+            }
+            if (n_diff > 0) {
+                const size_t nd = (size_t) hs;
+                const size_t nh = (size_t) n_head;
+                const size_t nt = (size_t) n_tps;
+                printf("[backend %d: %zu values differ, the first at d=%zu head=%zu token=%zu stream=%zu] ", side + 1, n_diff,
+                    first % nd, (first/nd) % nh, (first/(nd*nh)) % nt, first/(nd*nh*nt));
+                same = false;
+            }
+        }
+        if (!same) {
+            printf("[mask from positions differs from the mask] ");
+            return INFINITY;
+        }
+        return test_case::err(a, b, n);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2*2*n_head*n_tps*n_stream*2*hs*n_kv;
+    }
+
+    test_flash_attn_ext_mask_pos(int64_t hs = 128, int64_t n_head = 32, int64_t n_head_kv = 8, int64_t n_kv = 1024,
+            int64_t n_tps = 256, int64_t n_stream = 1, ggml_type type_KV = GGML_TYPE_F16, int swa_type = GGML_KQ_MASK_SWA_NONE,
+            int n_swa = 0, bool ordered = true, bool with_ranges = true)
+        : hs(hs), n_head(n_head), n_head_kv(n_head_kv), n_kv(n_kv), n_tps(n_tps), n_stream(n_stream), type_KV(type_KV),
+          swa_type(swa_type), n_swa(n_swa), ordered(ordered), with_ranges(with_ranges) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, n_tps, n_head, n_stream);
+        ggml_set_name(q, "q");
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, hs, n_kv, n_head_kv, n_stream);
+        ggml_set_name(k, "k");
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, hs, n_kv, n_head_kv, n_stream);
+        ggml_set_name(v, "v");
+        ggml_tensor * kv_pos = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_kv, 1, 1, n_stream);
+        ggml_set_name(kv_pos, "kv_pos");
+        ggml_tensor * q_pos = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_tps, 1, 1, n_stream);
+        ggml_set_name(q_pos, "q_pos");
+        ggml_tensor * ranges = nullptr;
+        if (with_ranges) {
+            ranges = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 3, n_tps, 1, n_stream);
+            ggml_set_name(ranges, "ranges");
+        }
+
+        const float scale = 1.0f/sqrtf((float) hs);
+
+        ggml_tensor * out_pos = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_mask_pos(out_pos, kv_pos, q_pos, swa_type, n_swa);
+        ggml_prec_set_acc(out_pos, GGML_PREC_F32);
+        if (ranges) {
+            ggml_flash_attn_ext_set_kv_ranges(out_pos, ranges, 0);
+        }
+        ggml_set_name(out_pos, "out_pos");
+
+        ggml_tensor * m = ggml_kq_mask(ctx, kv_pos, q_pos, swa_type, n_swa, GGML_TYPE_F16);
+        ggml_set_name(m, "m");
+        ggml_tensor * out_mask = ggml_flash_attn_ext(ctx, q, k, v, m, scale, 0.0f, 0.0f);
+        ggml_prec_set_acc(out_mask, GGML_PREC_F32);
+        if (ranges) {
+            ggml_flash_attn_ext_set_kv_ranges(out_mask, ranges, 0);
+        }
+        ggml_set_name(out_mask, "out_mask");
+
+        ggml_tensor * out = ggml_concat(ctx, out_pos, out_mask, 3);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    // the window [lo, hi] of the positions a query at p sees, see ggml_kq_mask
+    void window(int32_t p, int32_t & lo, int32_t & hi) const {
+        int64_t l = 0;
+        switch (swa_type) {
+            case GGML_KQ_MASK_SWA_STANDARD:  l = (int64_t) p - n_swa + 1;   break;
+            case GGML_KQ_MASK_SWA_CHUNKED:   l = (int64_t) (p/n_swa)*n_swa; break;
+            case GGML_KQ_MASK_SWA_SYMMETRIC: l = (int64_t) p - n_swa/2;     break;
+            default: break;
+        }
+        lo = l > 0 ? (int32_t) l : 0;
+        hi = p;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(11);
+        std::vector<int32_t> kvp(n_kv*n_stream);
+        std::vector<int32_t> qp(n_tps*n_stream);
+        // the cells in position order with the last quarter not seen, or shuffled with every 8th not seen
+        const int64_t n_used = ordered ? n_kv - n_kv/4 : n_kv;
+        for (int64_t s = 0; s < n_stream; ++s) {
+            int32_t * row = kvp.data() + s*n_kv;
+            for (int64_t j = 0; j < n_kv; ++j) {
+                row[j] = j < n_used ? (int32_t) j : -1;
+            }
+            if (!ordered) {
+                std::shuffle(row, row + n_kv, rng);
+                for (int64_t j = 0; j < n_kv; j += 8) {
+                    row[(j + s) % n_kv] = -1;
+                }
+            }
+            for (int64_t i = 0; i < n_tps; ++i) {
+                qp[s*n_tps + i] = !ordered && i % 3 == 0 ? (int32_t) (rng() % n_kv) : (int32_t) (n_used - n_tps + i);
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "kv_pos") == 0) {
+                ggml_backend_tensor_set(t, kvp.data(), 0, kvp.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "q_pos") == 0) {
+                ggml_backend_tensor_set(t, qp.data(), 0, qp.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "ranges") == 0) {
+                // per row the end of the last chunk with a seen cell, no hole
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    for (int64_t i = 0; i < n_tps; ++i) {
+                        int32_t lo, hi;
+                        window(qp[s*n_tps + i], lo, hi);
+                        int64_t end = 0;
+                        for (int64_t j = 0; j < n_kv; ++j) {
+                            const int32_t c = kvp[s*n_kv + j];
+                            if (c >= lo && c <= hi) {
+                                end = j + 1;
+                            }
+                        }
+                        end = std::min<int64_t>(n_kv, GGML_PAD(end, GGML_KQ_RANGE_CHUNK));
+                        int32_t * r = data.data() + 3*(s*n_tps + i);
+                        r[0] = (int32_t) end;
+                        r[1] = 0;
+                        r[2] = 0;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_KQ_MASK of ggml_kq_mask_prefix
 struct test_kq_mask_prefix : public test_case {
     const ggml_type type;
@@ -18610,6 +18792,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_kq_mask_prefix(type, 1000,  6, 1));
         test_cases.emplace_back(new test_kq_mask_prefix(type, 777,  16, 3, 8));
         test_cases.emplace_back(new test_kq_mask_prefix(type, 70000, 3, 1));
+    }
+    // the mask from the positions (ggml_flash_attn_ext_set_mask_pos) against the mask of ggml_kq_mask: the MMA and Volta
+    //   prefill kernels read the positions, the others get the mask
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos(128, 32, 8,  1024, 512, 1, type_KV));
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos(128, 32, 8,  1024, 512, 1, type_KV, GGML_KQ_MASK_SWA_NONE, 0, true, false));
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos(128, 32, 8,  2048, 256, 2, type_KV, GGML_KQ_MASK_SWA_NONE, 0, true, false)); // 2 streams, scan
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos(128, 32, 8,  2048, 1024, 1, type_KV, GGML_KQ_MASK_SWA_NONE, 0, true, false)); // scan
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos(128, 32, 8,  1024, 333, 1, type_KV, GGML_KQ_MASK_SWA_NONE, 0, false, true)); // shuffled
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos(256, 32, 16, 1024, 256, 1, type_KV));
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos(256, 32, 16, 2048, 512, 1, type_KV, GGML_KQ_MASK_SWA_STANDARD, 300));
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos(256, 32, 16, 1024, 256, 2, type_KV, GGML_KQ_MASK_SWA_CHUNKED, 128, false, false));
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos(512, 32, 4,  1024, 256, 1, type_KV));
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos(128, 16, 4,  1024, 128, 1, type_KV, GGML_KQ_MASK_SWA_SYMMETRIC, 64, false, true));
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos(128, 32, 8,  1024,   4, 1, type_KV)); // small batches: the mask
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos(128, 32, 8,  1024,   1, 2, type_KV, GGML_KQ_MASK_SWA_STANDARD, 100, false, false));
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos( 64,  8, 8,  512,   70, 1, type_KV, GGML_KQ_MASK_SWA_NONE, 0, false, true));
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos( 64,  8, 8,  512,   70, 1, type_KV, GGML_KQ_MASK_SWA_NONE, 0, true, true));
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos( 64,  8, 2,  512,   70, 1, type_KV, GGML_KQ_MASK_SWA_NONE, 0, false, true));
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos(128,  8, 8,  512,   70, 1, type_KV, GGML_KQ_MASK_SWA_NONE, 0, false, true));
+        test_cases.emplace_back(new test_flash_attn_ext_mask_pos(512, 32, 4, 1024,  256, 1, type_KV, GGML_KQ_MASK_SWA_NONE, 0, false, true));
     }
     // the in-kernel bias (MMA, head size 128) and the per-head mask fallback (other head sizes, a token)
     for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {

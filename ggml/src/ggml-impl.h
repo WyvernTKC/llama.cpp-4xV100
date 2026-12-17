@@ -131,6 +131,30 @@ static inline bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor 
     return a->src[7] != NULL;
 }
 
+// the mask of ggml_flash_attn_ext_set_mask_pos: src[8] and src[9] hold the cell and query positions, op_params[9] is set
+static inline bool ggml_flash_attn_ext_has_mask_pos(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT && a->op_params[9] != 0;
+}
+
+// the relative-position bias of ggml_flash_attn_ext_set_rel_pos: src[8] is its table
+static inline bool ggml_flash_attn_ext_has_rel_pos(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT && a->src[8] != NULL && a->op_params[9] == 0;
+}
+
+// The positions [lo, hi] that a query at position p sees under the rules of ggml_kq_mask (enum ggml_kq_mask_swa):
+//   a cell at position c is seen iff lo <= c && c <= hi. lo is never negative, so a cell at a negative position is not seen.
+static inline void ggml_kq_mask_window(int32_t p, int swa_type, int32_t n_swa, int32_t * lo, int32_t * hi) {
+    int64_t l = 0;
+    switch (swa_type) {
+        case GGML_KQ_MASK_SWA_STANDARD:  l = (int64_t) p - n_swa + 1;     break;
+        case GGML_KQ_MASK_SWA_CHUNKED:   l = (int64_t) (p/n_swa)*n_swa;   break;
+        case GGML_KQ_MASK_SWA_SYMMETRIC: l = (int64_t) p - n_swa/2;       break;
+        default: break;
+    }
+    *lo = l > 0 ? (int32_t) l : 0;
+    *hi = p;
+}
+
 static inline float ggml_compute_softplus_f32(float input) {
     return (input > 20.0f) ? input : log1pf(expf(input));
 }

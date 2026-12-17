@@ -297,12 +297,62 @@ static llm_attn_mask build_attn_inp_attn_mask_any(
     return attn_mask;
 }
 
+// whether the backend applies the mask of a flash attention from the positions (ggml_flash_attn_ext_set_mask_pos): CPU,
+//   CUDA and the meta device over CUDA devices (named "Meta(CUDA0,CUDA1,...)", it has no registry); BLAS takes no flash attention
+static bool backend_applies_mask_pos(ggml_backend_t backend) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    if (dev == nullptr) {
+        return false;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (reg != nullptr) {
+        const std::string name = ggml_backend_reg_name(reg);
+        return name == "CPU" || name == "CUDA" || name == "BLAS";
+    }
+    const std::string name = ggml_backend_dev_name(dev);
+    if (name.rfind("Meta(", 0) != 0 || name.back() != ')') {
+        return false;
+    }
+    size_t i = 5;
+    while (i < name.size() - 1) {
+        const size_t j = std::min(name.find(',', i), name.size() - 1);
+        if (name.compare(i, 4, "CUDA") != 0) {
+            return false;
+        }
+        i = j + 1;
+    }
+    return true;
+}
+
+// The flash attentions that read a device-built mask (kq_mask_on_device) take the positions it is made from instead
+//   (ggml_flash_attn_ext_set_mask_pos, build_attn_mha): the kernels apply the causal and sliding-window rules from them, and
+//   the mask (n_kv x n_tokens F16 on each device, 2 GiB at 262144 cells and -ub 4096) is not made unless another node reads
+//   it. Only when every backend of the scheduler applies such a mask. LLAMA_KQ_MASK_INLINE=0 keeps the mask.
+static bool kq_mask_inline(ggml_backend_sched_t sched) {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_KQ_MASK_INLINE");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled || sched == nullptr) {
+        return false;
+    }
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        if (!backend_applies_mask_pos(ggml_backend_sched_get_backend(sched, i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // a device-built mask goes to the graph start, like the copy of a host mask: at its first use it lands between the
 //   activations of that layer (+1 GiB of compute buffer on gemma-4-31B at -ub 16384, ctx 262144). Pin it to the first
 //   backend, as no GPU node sits next to the graph start to take one from. The first layer that reads it marks it for compute.
+//   With kq_mask_inline the flash attentions take its positions: llm_graph_result::place_kq_masks puts it there at the end
+//   of the build, if a node still reads it.
 static void build_attn_inp_kq_mask_first(
         ggml_cgraph * gf,
         ggml_backend_sched_t sched,
+        llm_graph_result * res,
         const llama_kv_cache_context * mctx,
         const llm_attn_mask & attn_mask) {
     if (attn_mask.pos == nullptr || !mctx->has_layers()) {
@@ -317,6 +367,11 @@ static void build_attn_inp_kq_mask_first(
 
     ggml_backend_t backend = ggml_backend_sched_get_backend(sched, 0);
     if (!ggml_backend_supports_op(backend, attn_mask.raw)) {
+        return;
+    }
+
+    if (kq_mask_inline(sched)) {
+        res->kq_mask_deferred.push_back({ attn_mask.raw, ggml_graph_n_nodes(gf) });
         return;
     }
 
@@ -2164,6 +2219,7 @@ void llm_graph_result::reset() {
     inputs.clear();
     fused_nodes.clear();
     kq_ranges.clear();
+    kq_mask_deferred.clear();
 
     reshape_groups.clear();
     reshape_ok = true;
@@ -2191,6 +2247,38 @@ void llm_graph_result::reset() {
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
     for (auto & input : inputs) {
         input->set_input(ubatch);
+    }
+}
+
+bool llm_graph_result::kq_mask_is_deferred(const ggml_tensor * mask) const {
+    for (const auto & e : kq_mask_deferred) {
+        if (e.mask == mask) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void llm_graph_result::place_kq_masks(ggml_backend_sched_t sched) {
+    // the nodes before which a mask goes, in the order of the masks: each mask put there moves the later ones up by one
+    int n_moved = 0;
+    for (const auto & e : kq_mask_deferred) {
+        const int n_nodes = ggml_graph_n_nodes(gf);
+        ggml_tensor ** nodes = ggml_graph_nodes(gf);
+        int i = 0;
+        while (i < n_nodes && nodes[i] != e.mask) {
+            ++i;
+        }
+        if (i == n_nodes) {
+            continue; // no node reads it: the mask is not made
+        }
+        const int j = e.i_node + n_moved;
+        GGML_ASSERT(j <= i);
+        ggml_tensor * mask = nodes[i];
+        std::memmove(nodes + j + 1, nodes + j, size_t(i - j)*sizeof(ggml_tensor *));
+        nodes[j] = mask;
+        ggml_backend_sched_set_tensor_backend(sched, mask, ggml_backend_sched_get_backend(sched, 0));
+        ++n_moved;
     }
 }
 
@@ -3806,8 +3894,18 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
                                            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         } else {
-            cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
+            // a device-built mask of kq_mask_inline: the positions it is made from in its place
+            const bool mask_pos = kq_mask != nullptr && res->kq_mask_is_deferred(kq_mask) && kq_mask->op == GGML_OP_KQ_MASK &&
+                kq_mask->type == GGML_TYPE_F16 && kq_mask->op_params[2] == 0 && kq_mask->op_params[3] == 0 &&
+                kq_mask->ne[0] == k->ne[1] && kq_mask->ne[1] == q->ne[1] && kq_mask->ne[2] == 1 && q->ne[3] % kq_mask->ne[3] == 0 &&
+                hparams.f_max_alibi_bias == 0.0f && bias == nullptr &&
+                chunk_list == nullptr && attn_rel_table == nullptr && n_kv_max == 0;
+            cur = ggml_flash_attn_ext(ctx0, q, k, v, mask_pos ? nullptr : kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            if (mask_pos) {
+                ggml_flash_attn_ext_set_mask_pos(cur, kq_mask->src[0], kq_mask->src[1],
+                    kq_mask->op_params[0], kq_mask->op_params[1]);
+            }
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
@@ -4061,7 +4159,7 @@ llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
 
     auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur, /*with_rows =*/ true);
 
-    build_attn_inp_kq_mask_first(gf, sched, mctx_cur, inp->self_attn_mask);
+    build_attn_inp_kq_mask_first(gf, sched, res, mctx_cur, inp->self_attn_mask);
 
     inp->self_attn_mask.ranges = build_attn_inp_kq_ranges(ctx0, inp->self_attn_mask, cparams);
     if (inp->self_attn_mask.ranges) {
@@ -5153,7 +5251,7 @@ llm_graph_input_attn_kv_msa * llm_graph_context::build_attn_inp_kv_msa(bool msa_
         inp->self_attn_mask = build_attn_inp_attn_mask_any(ctx0, mctx_base, ubatch, hparams, cparams, /*with_rows =*/ false);
     }
 
-    build_attn_inp_kq_mask_first(gf, sched, mctx_base, inp->self_attn_mask);
+    build_attn_inp_kq_mask_first(gf, sched, res, mctx_base, inp->self_attn_mask);
 
     inp->self_k_rot = mctx_base->get_k_rot();
     inp->self_v_rot = mctx_base->get_v_rot();
@@ -5178,7 +5276,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 
         inp->self_attn_mask = build_attn_inp_attn_mask_any(ctx0, mctx_cur->get_base(), ubatch, hparams, cparams, /*with_rows =*/ true);
-        build_attn_inp_kq_mask_first(gf, sched, mctx_cur->get_base(), inp->self_attn_mask);
+        build_attn_inp_kq_mask_first(gf, sched, res, mctx_cur->get_base(), inp->self_attn_mask);
     }
 
     {
@@ -5188,7 +5286,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
         inp->self_attn_mask_swa = build_attn_inp_attn_mask_any(ctx0, mctx_cur->get_swa(), ubatch, hparams, cparams, /*with_rows =*/ true);
-        build_attn_inp_kq_mask_first(gf, sched, mctx_cur->get_swa(), inp->self_attn_mask_swa);
+        build_attn_inp_kq_mask_first(gf, sched, res, mctx_cur->get_swa(), inp->self_attn_mask_swa);
     }
 
     inp->self_attn_mask.ranges     = build_attn_inp_kq_ranges(ctx0, inp->self_attn_mask,     cparams);
@@ -5503,7 +5601,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
     auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), /*with_rows =*/ true);
 
-    build_attn_inp_kq_mask_first(gf, sched, mctx_cur->get_attn(), inp_attn->self_attn_mask);
+    build_attn_inp_kq_mask_first(gf, sched, res, mctx_cur->get_attn(), inp_attn->self_attn_mask);
 
     inp_attn->self_attn_mask.ranges = build_attn_inp_kq_ranges(ctx0, inp_attn->self_attn_mask, cparams);
     if (inp_attn->self_attn_mask.ranges) {
@@ -5541,7 +5639,7 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
         inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
 
         inp_attn->self_attn_mask = build_attn_inp_attn_mask_any(ctx0, attn_ctx->get_base(), ubatch, hparams, cparams, /*with_rows =*/ false);
-        build_attn_inp_kq_mask_first(gf, sched, attn_ctx->get_base(), inp_attn->self_attn_mask);
+        build_attn_inp_kq_mask_first(gf, sched, res, attn_ctx->get_base(), inp_attn->self_attn_mask);
     }
 
     {
@@ -5549,7 +5647,7 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
         inp_attn->self_v_idxs_swa = attn_ctx->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
         inp_attn->self_attn_mask_swa = build_attn_inp_attn_mask_any(ctx0, attn_ctx->get_swa(), ubatch, hparams, cparams, /*with_rows =*/ false);
-        build_attn_inp_kq_mask_first(gf, sched, attn_ctx->get_swa(), inp_attn->self_attn_mask_swa);
+        build_attn_inp_kq_mask_first(gf, sched, res, attn_ctx->get_swa(), inp_attn->self_attn_mask_swa);
     }
 
     inp_attn->self_attn_mask.ranges     = build_attn_inp_kq_ranges(ctx0, inp_attn->self_attn_mask,     cparams);

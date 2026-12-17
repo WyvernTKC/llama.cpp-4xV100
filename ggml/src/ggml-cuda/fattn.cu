@@ -10,6 +10,7 @@
 #include "fattn-volta-nomask.cuh"
 #include "fattn-volta-prefill.cuh"
 #include "fattn.cuh"
+#include "kq-mask.cuh"
 
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
@@ -73,8 +74,86 @@ void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, 
     ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, params, mask, KV_max, iter_k, s31, ne33, s33);
 }
 
+// the KV_max of flash_attn_mask_to_KV_max from the position pack of ggml_flash_attn_ext_set_mask_pos (fattn_mask_pos_pack):
+//   the end of the last block of FATTN_KQ_STRIDE cells with a cell that one of the ncols1 rows of the tile sees, 0 if none
+template <int ncols1>
+__launch_bounds__(FATTN_KQ_STRIDE/2, 1)
+static __global__ void flash_attn_mask_pos_to_KV_max(
+        const int32_t * pack_ptr, int * KV_max_ptr, const int iter_k, const uint3 ne33, const int64_t s33) {
+    int * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
+
+    const int ne31     = gridDim.x;
+    const int tid      = threadIdx.x;
+    const int sequence = blockIdx.y;
+    const int jt       = blockIdx.x;
+    const int n_kv     = iter_k*FATTN_KQ_STRIDE;
+
+    const int32_t * GGML_CUDA_RESTRICT kv  = pack_ptr + fastmodulo(sequence, ne33)*s33;
+    const int2    * GGML_CUDA_RESTRICT win = (const int2 *) (kv + n_kv) + jt*ncols1;
+
+    __shared__ int2 w[ncols1];
+    __shared__ int buf_iw[WARP_SIZE];
+    if (tid < WARP_SIZE) {
+        buf_iw[tid] = 1;
+    }
+    ggml_cuda_pdl_sync();
+    for (int j = tid; j < ncols1; j += blockDim.x) {
+        w[j] = win[j];
+    }
+    __syncthreads();
+
+    // the union of the windows of the rows: a cell outside of it is seen by none of them
+    int lo =  0x7FFFFFFF;
+    int hi = -0x7FFFFFFF;
+#pragma unroll
+    for (int j = 0; j < ncols1; ++j) {
+        lo = min(lo, w[j].x);
+        hi = max(hi, w[j].y);
+    }
+
+    int KV_max_sj = (iter_k - 1) * FATTN_KQ_STRIDE;
+    for (; KV_max_sj >= 0; KV_max_sj -= FATTN_KQ_STRIDE) {
+        const int2 c = *(const int2 *) (kv + KV_max_sj + 2*tid);
+        int seen = 0;
+        if ((c.x >= lo && c.x <= hi) || (c.y >= lo && c.y <= hi)) {
+#pragma unroll
+            for (int j = 0; j < ncols1; ++j) {
+                seen = seen || (c.x >= w[j].x && c.x <= w[j].y) || (c.y >= w[j].x && c.y <= w[j].y);
+            }
+        }
+        int all_inf = !seen;
+
+        all_inf = warp_reduce_all(all_inf);
+        if (tid % WARP_SIZE == 0) {
+            buf_iw[tid / WARP_SIZE] = all_inf;
+        }
+        __syncthreads();
+        all_inf = buf_iw[tid % WARP_SIZE];
+        __syncthreads();
+        all_inf = warp_reduce_all(all_inf);
+
+        if (!all_inf) {
+            break;
+        }
+    }
+
+    KV_max_sj += FATTN_KQ_STRIDE;
+
+    if (threadIdx.x != 0) {
+        return;
+    }
+
+    KV_max[sequence*ne31 + jt] = KV_max_sj;
+}
+
+template <int ncols1>
+void launch_fattn_mask_pos_to_KV_max(const ggml_cuda_kernel_launch_params & params, const int32_t * pack, int * KV_max, int iter_k, uint3 ne33, int64_t s33) {
+    ggml_cuda_kernel_launch(flash_attn_mask_pos_to_KV_max<ncols1>, params, pack, KV_max, iter_k, ne33, s33);
+}
+
 #define DECL_FATTN_MASK(ncols1) \
-    template void launch_fattn_mask_to_KV_max<ncols1>(const ggml_cuda_kernel_launch_params &, const half2 *, int *, int, int64_t, uint3, int64_t)
+    template void launch_fattn_mask_to_KV_max<ncols1>(const ggml_cuda_kernel_launch_params &, const half2 *, int *, int, int64_t, uint3, int64_t); \
+    template void launch_fattn_mask_pos_to_KV_max<ncols1>(const ggml_cuda_kernel_launch_params &, const int32_t *, int *, int, uint3, int64_t)
 
 DECL_FATTN_MASK(1);
 DECL_FATTN_MASK(2);
@@ -349,7 +428,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     //     are put into the template specialization without GQA optimizations.
     // a mask with a head dimension is not shared by the Q heads of a K/V head
     // as is the relative-position bias of each head (ggml_flash_attn_ext_set_rel_pos)
-    bool use_gqa_opt = mask && mask->ne[2] == 1 && !dst->src[8] && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
+    bool use_gqa_opt = mask && mask->ne[2] == 1 && !ggml_flash_attn_ext_has_rel_pos(dst) && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -720,11 +799,58 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
+// ggml_flash_attn_ext_set_mask_pos: the op with the F16 mask [n_kv, n_tps, 1, n_stream] of ggml_kq_mask that the positions
+//   stand for, as the kernels see it. The mask has no data and the strides of the position pack (fattn_mask_pos_pack): row
+//   1 is where the windows of the queries start, the streams are padded to 16 bytes.
+struct ggml_cuda_fattn_mask_pos_op {
+    ggml_tensor mask;
+    ggml_tensor op;
+
+    explicit ggml_cuda_fattn_mask_pos_op(const ggml_tensor * dst) {
+        const ggml_tensor * kv_pos = dst->src[8];
+        const ggml_tensor * q_pos  = dst->src[9];
+        const int64_t stride = fattn_mask_pos_stride(kv_pos->ne[0], q_pos->ne[0]);
+
+        memset(&mask, 0, sizeof(mask));
+        mask.type  = GGML_TYPE_F16;
+        mask.ne[0] = kv_pos->ne[0];
+        mask.ne[1] = q_pos->ne[0];
+        mask.ne[2] = 1;
+        mask.ne[3] = kv_pos->ne[3];
+        mask.nb[0] = sizeof(half);
+        mask.nb[1] = mask.ne[0]*sizeof(half);
+        mask.nb[2] = stride*sizeof(int32_t);
+        mask.nb[3] = stride*sizeof(int32_t);
+
+        op = *dst;
+        op.src[3] = &mask;
+        op.src[8] = nullptr;
+        op.src[9] = nullptr;
+        op.op_params[9]  = 0;
+        op.op_params[10] = 0;
+        op.op_params[11] = 0;
+    }
+
+    // op.src[3] points into the object
+    ggml_cuda_fattn_mask_pos_op(const ggml_cuda_fattn_mask_pos_op &) = delete;
+    ggml_cuda_fattn_mask_pos_op & operator=(const ggml_cuda_fattn_mask_pos_op &) = delete;
+};
+
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
     return BEST_FATTN_KERNEL_NONE;
 #endif// FLASH_ATTN_AVAILABLE
+
+    // the positions of ggml_flash_attn_ext_set_mask_pos choose as the mask they stand for, which the other kernels get in a
+    //   buffer made by the kq_mask kernel (at most 65535 rows and streams)
+    if (ggml_flash_attn_ext_has_mask_pos(dst)) {
+        if (dst->src[9]->ne[0] > 65535 || dst->src[9]->ne[3] > 65535) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        const ggml_cuda_fattn_mask_pos_op v(dst);
+        return ggml_cuda_get_best_fattn_kernel(device, &v.op);
+    }
 
     // no kernel here adds a bias (ggml_flash_attn_ext_set_bias), src[6] and src[7] are read as KV ranges and chunk list
     if (ggml_flash_attn_ext_has_bias(dst)) {
@@ -753,7 +879,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask has a head dimension,
     //     or if the KV cache is not padded,
     // the relative-position bias of ggml_flash_attn_ext_set_rel_pos is per head, as is the mask it replaces
-    bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && !dst->src[8] && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
+    bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && !ggml_flash_attn_ext_has_rel_pos(dst) && max_bias == 0.0f &&
+        n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -853,7 +980,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     // a relative-position bias (ggml_flash_attn_ext_set_rel_pos) chooses as the mask of each head it replaces
-    const bool mask_per_head = mask && (mask->ne[2] != 1 || dst->src[8] != nullptr);
+    const bool mask_per_head = mask && (mask->ne[2] != 1 || ggml_flash_attn_ext_has_rel_pos(dst));
     if (mask_per_head) {
         // the kv_rows mask is compacted per sequence, it has no head dimension
         if (kv_rows) {
@@ -1142,10 +1269,69 @@ static void ggml_cuda_flash_attn_ext_rel_pos_mask(ggml_backend_cuda_context & ct
     ggml_cuda_flash_attn_ext(ctx, &dst_h);
 }
 
+// ggml_flash_attn_ext_set_mask_pos: the MMA kernel (not sparse) and the Volta prefill kernel read the position pack
+//   (fattn_mask_pos_pack) in place of the mask, the other kernels get the mask of ggml_kq_mask in a pool buffer.
+//   GGML_CUDA_NO_FATTN_MASK_POS=1 gives the mask to all of them.
+static void ggml_cuda_flash_attn_ext_mask_pos(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    static const bool off = getenv("GGML_CUDA_NO_FATTN_MASK_POS") != nullptr;
+
+    const ggml_tensor * kv_pos   = dst->src[8];
+    const ggml_tensor * q_pos    = dst->src[9];
+    const int           swa_type = ggml_get_op_params_i32(dst, 10);
+    const int           n_swa    = ggml_get_op_params_i32(dst, 11);
+    GGML_ASSERT(ggml_is_contiguous(kv_pos) && ggml_is_contiguous(q_pos));
+
+    ggml_cuda_fattn_mask_pos_op v(dst);
+    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), &v.op);
+
+    const int64_t n_kv  = v.mask.ne[0];
+    const int64_t n_tps = v.mask.ne[1];
+    const int64_t n_s   = v.mask.ne[3];
+    cudaStream_t stream = ctx.stream();
+
+    // op_params[4] n_kv_max: the sparse MMA kernel gathers the mask columns of its index lists
+    const bool in_kernel = !off && ggml_get_op_params_i32(dst, 4) == 0 && (kernel == BEST_FATTN_KERNEL_VOLTA_PREFILL ||
+        (kernel == BEST_FATTN_KERNEL_MMA_F16 && ggml_cuda_fattn_mma_may_use_mask_pos(dst->src[0]->ne[0], dst->src[2]->ne[0])));
+    if (in_kernel) {
+        const int64_t stride = fattn_mask_pos_stride(n_kv, n_tps);
+        GGML_ASSERT(v.mask.nb[3] == size_t(stride)*sizeof(int32_t));
+        ggml_cuda_pool_alloc<int32_t> pack(ctx.pool(), stride*n_s);
+        const dim3 grid((stride + 255)/256, n_s, 1);
+        fattn_mask_pos_pack<<<grid, 256, 0, stream>>>((const int32_t *) kv_pos->data, (const int32_t *) q_pos->data, pack.get(),
+            n_kv, n_tps, stride, swa_type, n_swa);
+        CUDA_CHECK(cudaGetLastError());
+
+        v.mask.data = pack.get();
+        v.op.src[8] = dst->src[8];
+        v.op.src[9] = dst->src[9];
+        v.op.op_params[9]  = dst->op_params[9];
+        v.op.op_params[10] = dst->op_params[10];
+        v.op.op_params[11] = dst->op_params[11];
+        if (kernel == BEST_FATTN_KERNEL_VOLTA_PREFILL) {
+            ggml_cuda_flash_attn_ext_volta_prefill(ctx, &v.op);
+        } else {
+            ggml_cuda_flash_attn_ext_mma_f16(ctx, &v.op);
+        }
+        return;
+    }
+
+    ggml_cuda_pool_alloc<half> buf(ctx.pool(), n_kv*n_tps*n_s);
+    ggml_cuda_kq_mask_f16((const int32_t *) kv_pos->data, (const int32_t *) q_pos->data, buf.get(), n_kv, n_tps, n_s,
+        swa_type, n_swa, stream);
+    v.mask.data  = buf.get();
+    v.mask.nb[2] = v.mask.nb[1]*n_tps;
+    v.mask.nb[3] = v.mask.nb[2];
+    ggml_cuda_flash_attn_ext(ctx, &v.op);
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    if (ggml_flash_attn_ext_has_mask_pos(dst)) {
+        ggml_cuda_flash_attn_ext_mask_pos(ctx, dst);
+        return;
+    }
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
-    if (dst->src[8] != nullptr && !ggml_cuda_flash_attn_ext_rel_pos_in_kernel(dst, kernel)) {
+    if (ggml_flash_attn_ext_has_rel_pos(dst) && !ggml_cuda_flash_attn_ext_rel_pos_in_kernel(dst, kernel)) {
         ggml_cuda_flash_attn_ext_rel_pos_mask(ctx, dst);
         return;
     }

@@ -3005,9 +3005,13 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_derive_split_state
         GGML_ASSERT(tensor->src[5] == nullptr || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         // the relative-position bias of each q head (ggml_flash_attn_ext_set_rel_pos): the table split by head like q (dim 2
         //   of both), the positions replicated
-        GGML_ASSERT(tensor->src[8] == nullptr || (src_ss[9].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && (
+        GGML_ASSERT(!ggml_flash_attn_ext_has_rel_pos(tensor) || (src_ss[9].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && (
             (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[8].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) ||
             (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_2 && split_states_equal(src_ss[8], src_ss[0])))));
+        // the cell and query positions in place of the mask (ggml_flash_attn_ext_set_mask_pos): replicated like the mask
+        //   they stand for, cut to the device's share of dim 3 in ggml_backend_meta_buffer_init_tensor_impl
+        GGML_ASSERT(!ggml_flash_attn_ext_has_mask_pos(tensor) || (src_ss[8].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+            src_ss[9].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED));
 
         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
             GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
@@ -3025,6 +3029,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_derive_split_state
             GGML_ASSERT(tensor->src[4] == nullptr);
             GGML_ASSERT(tensor->src[3] == nullptr || tensor->src[3]->ne[3] == 1 ||
                         tensor->src[3]->ne[3] == tensor->src[0]->ne[3]);
+            GGML_ASSERT(!ggml_flash_attn_ext_has_mask_pos(tensor) || tensor->src[8]->ne[3] == 1 ||
+                        tensor->src[8]->ne[3] == tensor->src[0]->ne[3]);
             return src_ss[0];
         }
 
@@ -4356,6 +4362,10 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
                 slice_replicated(2, 3); // v
             }
             slice_replicated(3, 3); // mask
+            if (ggml_flash_attn_ext_has_mask_pos(tensor)) {
+                slice_replicated(8, 3); // cell positions
+                slice_replicated(9, 3); // query positions
+            }
         }
         // q split by head (dst split along dim 1): a replicated mask per head and replicated sinks
         if (tensor->op == GGML_OP_FLASH_ATTN_EXT && split_state.axis == GGML_BACKEND_SPLIT_AXIS_1) {

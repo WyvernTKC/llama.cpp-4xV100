@@ -1195,6 +1195,17 @@ public:
     };
     std::unordered_map<const ggml_tensor *, kq_ranges_entry> kq_ranges;
 
+    // the device-built KQ masks whose flash attentions take the positions instead (kq_mask_inline), with the count of graph
+    //   nodes when the mask was built: place_kq_masks puts a mask there if a node still reads it
+    struct kq_mask_deferred_entry {
+        ggml_tensor * mask;
+        int           i_node;
+    };
+    std::vector<kq_mask_deferred_entry> kq_mask_deferred;
+
+    bool kq_mask_is_deferred(const ggml_tensor * mask) const;
+    void place_kq_masks(ggml_backend_sched_t sched);
+
     std::vector<llama_graph_reshape_group> reshape_groups;
     bool reshape_ok = true; // false once a reshape found something it cannot follow: the graph keeps its size
 

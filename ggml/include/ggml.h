@@ -2412,6 +2412,17 @@ extern "C" {
             struct ggml_tensor * table,
             struct ggml_tensor * pos);
 
+    // The mask of ggml_kq_mask(kv_pos, q_pos, swa_type, n_swa), applied by the kernels from the positions instead of a
+    //   mask tensor: the mask of the op must be NULL. kv_pos I32 [n_kv, 1, 1, n_stream], q_pos I32 [n_batch, 1, 1, n_stream]
+    //   (n_stream divides q->ne[3]). The positions take src[8] and src[9], the slots of the relative-position bias, the flag
+    //   is op_params[9]: not with ALiBi, kv_rows, chunk lists, a bias or a relative-position bias.
+    GGML_API void ggml_flash_attn_ext_set_mask_pos(
+            struct ggml_tensor * a,
+            struct ggml_tensor * kv_pos,
+            struct ggml_tensor * q_pos,
+            int                  swa_type,
+            int                  n_swa);
+
     GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);

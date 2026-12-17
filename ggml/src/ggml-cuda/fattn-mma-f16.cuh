@@ -677,7 +677,7 @@ static constexpr __device__ bool ggml_cuda_fattn_mma_kv_type_compiled(const ggml
 // the relative-position bias of one Q tile (fattn_rel_pos): the table rows of its head from token 0 of its stream, the
 //   cell positions of the stream and the range of its cells within the extent of a token, and per warp the position of
 //   each of its rows, row c of the warp in lane c (see flash_attn_ext_f16_load_mask for the order); table == nullptr
-//   without it
+//   without it. mask_pos: the mask is a position pack instead (fattn_rel_pos::mask_pos), never with a table.
 struct fattn_rel_pos_tile {
     const float   * table;
     const int32_t * kv_pos;
@@ -685,6 +685,7 @@ struct fattn_rel_pos_tile {
     int             qp;
     int             c_lo;
     int             c_hi;
+    int             mask_pos;
 };
 
 // the rel mask layout: a lane takes 2 adjacent cells of a row, a warp rows_per_it rows of a block of nbatch_fa cells at once
@@ -703,9 +704,10 @@ static __device__ __forceinline__ fattn_rel_pos_tile fattn_rel_pos_tile_init(
     static_assert(n_it*rows_per_it <= warp_size, "more rows per warp than lanes");
 
     fattn_rel_pos_tile r;
-    r.table  = p.table + (int64_t(zt_Q)*p.n_q + int64_t(sequence)*ne01.z)*p.n_row;
-    r.kv_pos = p.kv_pos + int64_t(sequence)*p.n_kv;
-    r.n_row  = p.n_row;
+    r.table    = p.table + (int64_t(zt_Q)*p.n_q + int64_t(sequence)*ne01.z)*p.n_row;
+    r.kv_pos   = p.kv_pos + int64_t(sequence)*p.n_kv;
+    r.n_row    = p.n_row;
+    r.mask_pos = 0;
 
     const int2 near = p.near[sequence];
     r.c_lo = near.x;
@@ -723,12 +725,54 @@ static constexpr __host__ __device__ bool ggml_cuda_fattn_mma_may_use_rel(const 
     return DKQ == 128 && DV == 128 && ncols2 == 1;
 }
 
+// ggml_flash_attn_ext_set_mask_pos with the MMA kernel: K and V of one head size only. The others (192/128, 320/256,
+//   576/512) get the mask, see ggml_cuda_flash_attn_ext_mask_pos
+static constexpr __host__ __device__ bool ggml_cuda_fattn_mma_may_use_mask_pos(const int DKQ, const int DV) {
+    return DKQ == DV;
+}
+
 template<int ncols1, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
         const half * const __restrict__ mask_h, half * const __restrict__ tile_mask,
         const int stride_mask, const int k_VKQ_0, const int i_sup, const int j0, const uint3 ne01,
         const int32_t * const __restrict__ indices, const fattn_rel_pos_tile rel) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    // ggml_flash_attn_ext_set_mask_pos: mask_h is the position pack of the stream (fattn_mask_pos_pack), the cell positions
+    //   and after them (at stride_mask) the window of each row. A cell gets 0 if its position is in the window of the row,
+    //   else -inf: the values of the mask of ggml_kq_mask. The positions of the cells are read once for all the rows. The
+    //   stores are synchronous, also in place of cp.async: the tile is read only after the wait and __syncthreads that
+    //   follow the load of the next K/V tile.
+    if constexpr (!use_sparse) {
+        if (rel.mask_pos) {
+            constexpr int n_i = (nbatch_fa + warp_size - 1)/warp_size;
+            const int  * kv  = (const int  *) mask_h;
+            const int2 * win = (const int2 *) (kv + stride_mask);
+
+            int kp[n_i];
+#pragma unroll
+            for (int ii = 0; ii < n_i; ++ii) {
+                const int i = ii*warp_size + threadIdx.x;
+                kp[ii] = i < nbatch_fa && (!oob_check || i < i_sup) ? kv[k_VKQ_0 + i] : 0;
+            }
+#pragma unroll
+            for (int j1 = 0; j1 < ncols1; j1 += nwarps) {
+                const int j_sram = j1 + threadIdx.y;
+                if (j1 + nwarps > ncols1 && j_sram >= ncols1) {
+                    break;
+                }
+                const int2 w = win[fastmodulo(j0 + j_sram, ne01)];
+#pragma unroll
+                for (int ii = 0; ii < n_i; ++ii) {
+                    const int i = ii*warp_size + threadIdx.x;
+                    if (i < nbatch_fa) {
+                        const bool seen = (oob_check && i >= i_sup) || (kp[ii] >= w.x && kp[ii] <= w.y);
+                        tile_mask[j_sram*(nbatch_fa + 8) + i] = seen ? half(0.0f) : half(-INFINITY);
+                    }
+                }
+            }
+            return;
+        }
+    }
     // the relative-position bias of the cells within the extent of a row, added to their mask (the sink logit of the row
     //   goes to its sink, see fattn_rel_pos): only the blocks with such cells, the others load the mask as without it.
     //   The global loads of the block are issued before the first store to shared memory, so their latencies overlap; the
@@ -2581,7 +2625,7 @@ static __global__ void flash_attn_ext_f16(
                                   KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
 
         const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
-        fattn_rel_pos_tile rel = {nullptr, nullptr, 0, 0, 0, 0};
+        fattn_rel_pos_tile rel = {nullptr, nullptr, 0, 0, 0, 0, ggml_cuda_fattn_mma_may_use_mask_pos(DKQ, DV) ? rel_pos.mask_pos : 0};
         if constexpr (use_rel) {
             rel = fattn_rel_pos_tile_init<ncols1, nwarps, nbatch_fa>(rel_pos, zt_Q, sequence, jt, ne01);
         }
@@ -2647,7 +2691,7 @@ static __global__ void flash_attn_ext_f16(
                               KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
 
     const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
-    fattn_rel_pos_tile rel = {nullptr, nullptr, 0, 0, 0, 0};
+    fattn_rel_pos_tile rel = {nullptr, nullptr, 0, 0, 0, 0, ggml_cuda_fattn_mma_may_use_mask_pos(DKQ, DV) ? rel_pos.mask_pos : 0};
     if constexpr (use_rel) {
         rel = fattn_rel_pos_tile_init<ncols1, nwarps, nbatch_fa>(rel_pos, zt_Q, sequence, jt, ne01);
     }
@@ -2758,7 +2802,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     fattn_kernel_t fattn_kernel;
     bool use_sparse = false;
 
-    if (dst->src[8] != nullptr) {
+    if (ggml_flash_attn_ext_has_rel_pos(dst)) {
         // the relative-position bias (ggml_cuda_flash_attn_ext_rel_pos_in_kernel)
         GGML_ASSERT(logit_softcap == 0.0f);
         if constexpr (ggml_cuda_fattn_mma_may_use_rel(DKQ, DV, ncols1, ncols2)) {

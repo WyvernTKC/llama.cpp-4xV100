@@ -4796,6 +4796,9 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     // the target states a draft context reads on the devices
     llm->build_spec_states();
 
+    // the device-built KQ masks that a node still reads, to the graph start
+    llm->res->place_kq_masks(params.sched);
+
     llm->res->set_outputs(params);
 
     return llm->res->get_gf();

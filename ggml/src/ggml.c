@@ -5798,6 +5798,7 @@ void ggml_flash_attn_ext_set_chunk_list(
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_ASSERT(a->src[5] == NULL && "chunk lists and kv_rows cannot be combined");
     GGML_ASSERT(!ggml_flash_attn_ext_has_bias(a) && "src[7] holds the indices of a bias");
+    GGML_ASSERT(!ggml_flash_attn_ext_has_mask_pos(a) && "not with a mask from positions");
     const struct ggml_tensor * q = a->src[0];
     const struct ggml_tensor * k = a->src[1];
     GGML_ASSERT(list->type == GGML_TYPE_I32 && ggml_is_contiguous(list));
@@ -5814,8 +5815,11 @@ void ggml_flash_attn_ext_set_rel_pos(
         struct ggml_tensor * pos) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     if (table == NULL) {
-        a->src[8] = NULL;
-        a->src[9] = NULL;
+        // src[8] and src[9] of a mask from positions (ggml_flash_attn_ext_set_mask_pos) stay
+        if (!ggml_flash_attn_ext_has_mask_pos(a)) {
+            a->src[8] = NULL;
+            a->src[9] = NULL;
+        }
         return;
     }
     const struct ggml_tensor * q    = a->src[0];
@@ -5831,6 +5835,34 @@ void ggml_flash_attn_ext_set_rel_pos(
         pos->ne[0] == (k->ne[1] + q->ne[1])*q->ne[3] && pos->ne[1] == 1 && pos->ne[2] == 1 && pos->ne[3] == 1);
     a->src[8] = table;
     a->src[9] = pos;
+}
+
+void ggml_flash_attn_ext_set_mask_pos(
+        struct ggml_tensor * a,
+        struct ggml_tensor * kv_pos,
+        struct ggml_tensor * q_pos,
+        int                  swa_type,
+        int                  n_swa) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    const struct ggml_tensor * q = a->src[0];
+    const struct ggml_tensor * k = a->src[1];
+    GGML_ASSERT(a->src[3] == NULL && "the positions replace the mask");
+    GGML_ASSERT(a->src[5] == NULL && a->src[7] == NULL && a->src[8] == NULL && "not with kv_rows, chunk lists or a relative-position bias");
+    GGML_ASSERT(!ggml_flash_attn_ext_has_bias(a) && "not with a bias");
+    GGML_ASSERT(ggml_get_op_params_f32(a, 1) == 0.0f && "not with ALiBi");
+    GGML_ASSERT(kv_pos->type == GGML_TYPE_I32 && q_pos->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(kv_pos) && ggml_is_contiguous(q_pos));
+    GGML_ASSERT(kv_pos->ne[0] == k->ne[1] && kv_pos->ne[1] == 1 && kv_pos->ne[2] == 1);
+    GGML_ASSERT(q_pos->ne[0] == q->ne[1] && q_pos->ne[1] == 1 && q_pos->ne[2] == 1 && q_pos->ne[3] == kv_pos->ne[3]);
+    GGML_ASSERT(q->ne[3] % kv_pos->ne[3] == 0);
+    GGML_ASSERT(swa_type >= GGML_KQ_MASK_SWA_NONE && swa_type <= GGML_KQ_MASK_SWA_SYMMETRIC);
+    GGML_ASSERT(swa_type == GGML_KQ_MASK_SWA_NONE || n_swa > 0);
+
+    a->src[8] = kv_pos;
+    a->src[9] = q_pos;
+    ggml_set_op_params_i32(a,  9, 1);
+    ggml_set_op_params_i32(a, 10, swa_type);
+    ggml_set_op_params_i32(a, 11, n_swa);
 }
 
 void ggml_flash_attn_ext_set_sinks(
@@ -5866,12 +5898,14 @@ void ggml_flash_attn_ext_set_kv_ranges(
         return;
     }
 
-    const struct ggml_tensor * mask = a->src[3];
+    // the rows of a mask from positions are the query positions
+    const struct ggml_tensor * mask = ggml_flash_attn_ext_has_mask_pos(a) ? a->src[9] : a->src[3];
     GGML_ASSERT(mask != NULL);
     GGML_ASSERT(a->src[5] == NULL); // the ranges are in cells, the mask columns of kv_rows are not
     GGML_ASSERT(ranges->type == GGML_TYPE_I32);
     GGML_ASSERT(ggml_is_contiguous(ranges));
-    GGML_ASSERT(ranges->ne[0] == 3 && ranges->ne[1] == mask->ne[1] && ranges->ne[2] == 1 && ranges->ne[3] == mask->ne[3]);
+    GGML_ASSERT(ranges->ne[0] == 3 && ranges->ne[2] == 1 && ranges->ne[3] == mask->ne[3]);
+    GGML_ASSERT(ranges->ne[1] == (ggml_flash_attn_ext_has_mask_pos(a) ? mask->ne[0] : mask->ne[1]));
 
     a->src[6] = ranges;
     ggml_set_op_params_i32(a, 5, n_visible_max);
