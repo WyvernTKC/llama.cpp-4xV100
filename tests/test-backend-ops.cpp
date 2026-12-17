@@ -22798,6 +22798,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_causal(256, 1, { 6, 1}, 8192, 5, ranges));
         test_cases.emplace_back(new test_flash_attn_ext_causal(256, 1, { 6, 2}, 4096, 7, ranges));
     }
+    // Volta verify kernel at head size 512 (fattn-volta-verify512.cuh): 2-6 tokens, 8 Q heads per K/V head.
+    //     The same set as above, plus V a view of K and a deep cache (several tiles per block)
+    for (int64_t nb : {2, 3, 6}) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 8192, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 12288, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, { 8, 1}, 4096, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 2}, 4096, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 80, { 8, 1}, 4096, 5, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 8192, 5, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 8192, 6, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 32768, 6, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext_large_logits(512, 512, 1, { 8, 1}, 4096, 6, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    for (bool ranges : { false, true }) {
+        for (int64_t offset : { 0, 7001 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_window(512, 512, 1, { 8, 1}, 8192, 5, 1500, offset, GGML_TYPE_F16, ranges, ranges ? 1500 : 0));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_causal(512, 1, { 8, 1}, 8192, 6, ranges));
+        test_cases.emplace_back(new test_flash_attn_ext_causal(512, 1, { 8, 2}, 4096, 5, ranges));
+    }
     // head size 128 at each group size
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, { 8, 1}, 1024, 700, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, { 6, 1}, 1024, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));

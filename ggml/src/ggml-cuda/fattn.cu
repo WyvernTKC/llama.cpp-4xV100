@@ -10,6 +10,7 @@
 #include "fattn-volta-nomask.cuh"
 #include "fattn-volta-prefill.cuh"
 #include "fattn-volta-verify.cuh"
+#include "fattn-volta-verify512.cuh"
 #include "fattn.cuh"
 #include "kq-mask.cuh"
 
@@ -780,6 +781,7 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_VOLTA_NOMASK = 300,
     BEST_FATTN_KERNEL_VOLTA_PREFILL = 350,
     BEST_FATTN_KERNEL_VOLTA_VERIFY = 375,
+    BEST_FATTN_KERNEL_VOLTA_VERIFY512 = 376,
     BEST_FATTN_KERNEL_MMA_F16 = 400,
 };
 
@@ -1055,6 +1057,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (ggml_cuda_fattn_volta_verify_applies(cc, dst)) {
             return BEST_FATTN_KERNEL_VOLTA_VERIFY;
         }
+        if (ggml_cuda_fattn_volta_verify512_applies(cc, dst)) {
+            return BEST_FATTN_KERNEL_VOLTA_VERIFY512;
+        }
         if (ggml_cuda_fattn_volta_nomask_applies(cc, ggml_cuda_info().devices[device].nsm, dst)) {
             return BEST_FATTN_KERNEL_VOLTA_NOMASK;
         }
@@ -1192,6 +1197,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
         case BEST_FATTN_KERNEL_VOLTA_NOMASK:
         case BEST_FATTN_KERNEL_VOLTA_PREFILL:
         case BEST_FATTN_KERNEL_VOLTA_VERIFY:
+        case BEST_FATTN_KERNEL_VOLTA_VERIFY512:
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
@@ -1358,6 +1364,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             break;
         case BEST_FATTN_KERNEL_VOLTA_VERIFY:
             ggml_cuda_flash_attn_ext_volta_verify(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_VOLTA_VERIFY512:
+            ggml_cuda_flash_attn_ext_volta_verify512(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
