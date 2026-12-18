@@ -578,7 +578,7 @@ TOOLS = [
 
 
 class Server:
-    def __init__(self, src, env, flags, affinity, port, n_par, ctx_per_slot, log_file, sm=None, extra=()):
+    def __init__(self, src, env, flags, affinity, port, n_par, ctx_per_slot, log_file, sm=None, extra=(), cwd=None):
         f = pick_flags(flags, [("-sm", "--split-mode"), ("-ts", "--tensor-split"), ("--chat-template-kwargs",)])
         args = [SERVER, "-m", src, "--host", "127.0.0.1", "--port", port, "-ngl", "999", "-fa", "on", "--fit", "off",
                 "-np", n_par, "-c", n_par * ctx_per_slot, "--jinja", "-lm", "none", "-lzm", "off", "--no-webui"]
@@ -595,7 +595,7 @@ class Server:
         e.update(env)
         self.url = f"http://127.0.0.1:{port}"
         self.lf = open(log_file, "a", encoding="utf-8")
-        self.p = subprocess.Popen(args, env=e, stdout=self.lf, stderr=subprocess.STDOUT)
+        self.p = subprocess.Popen(args, env=e, stdout=self.lf, stderr=subprocess.STDOUT, cwd=cwd)
         self.kwargs = None
         if "--chat-template-kwargs" in f:
             try:
@@ -1694,12 +1694,23 @@ def ablate_slots(args):
     return args.ablate_slots or args.parallel
 
 
-def ablate_server(args, src, env, flags, affinity, work, extra=()):
+def ablate_server(args, src, env, flags, affinity, work, extra=(), cwd=None):
     """a server of the ablate stage (-sm layer, --ablate-slots slots). One batch visits the GPUs in turn (4 V100s ~25%
     busy each), but splitting a step into micro-batches for llama.cpp's pipeline parallelism (-ub slots / 4) made a
     Qwen4-35B ARA trial 45% slower and moved its KL (12-09, removed)."""
     return Server(src, env, flags, affinity, args.port, ablate_slots(args), 4096, work / "ablate-server.log",
-                  sm="layer", extra=list(extra))
+                  sm="layer", extra=list(extra), cwd=cwd)
+
+
+def lora_server_args(adapters):
+    """(--lora args, cwd) for a server that loads every adapter at scale 0: names relative to their folder, the server
+    started there, when they share one. Absolute paths of Quokka's 192 adapters (96 layers x 2 writers) made the
+    command line 8.4k characters, past cmd.exe's 8191 (`start /affinity`), and the server never started (12-18)."""
+    files = [Path(a["file"]) for a in adapters]
+    dirs = {str(f.resolve().parent) for f in files}
+    if len(dirs) == 1 and not any("," in f.name for f in files):
+        return ["--lora", ",".join(f.name for f in files), "--lora-init-without-apply"], dirs.pop()
+    return ["--lora", ",".join(str(f) for f in files), "--lora-init-without-apply"], None
 
 
 def ablate_prepare(args, st, env, flags, affinity, adir, ab_state, ev_train=False):
@@ -1916,8 +1927,8 @@ def stage_ablate(args, st, env, flags, affinity):
             t["score"] = trial_score(args, t, n_h, w)
 
         def run_trials(cname, plist):
-            extra = ["--lora", ",".join(a["file"] for a in adapters[cname]), "--lora-init-without-apply"]
-            srv = ablate_server(args, args.src, env, flags, affinity, work, extra)
+            extra, cwd = lora_server_args(adapters[cname])
+            srv = ablate_server(args, args.src, env, flags, affinity, work, extra, cwd)
             try:
                 srv.wait()
                 with cf.ThreadPoolExecutor(ablate_slots(args)) as pool:
@@ -2088,8 +2099,8 @@ def ara_max_rel(fit_json):
 
 def ara_server(args, env, flags, affinity, work, adapters):
     """a server of the source with one fit point's adapters loaded at scale 0 (trials set them per request)"""
-    extra = ["--lora", ",".join(a["file"] for a in adapters), "--lora-init-without-apply"]
-    return ablate_server(args, args.src, env, flags, affinity, work, extra)
+    extra, cwd = lora_server_args(adapters)
+    return ablate_server(args, args.src, env, flags, affinity, work, extra, cwd)
 
 
 ARA_YARD_TOKENS = 256
