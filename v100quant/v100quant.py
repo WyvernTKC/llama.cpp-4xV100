@@ -2928,7 +2928,7 @@ def lf_text(path):
     return lf
 
 
-def router_dump(args, env, model, calib, outdir, tag, chunks=None, logits=False):
+def router_dump(args, env, model, calib, outdir, tag, chunks=None, logits=False, inputs=None):
     outdir = Path(outdir)
     if (outdir / "meta.txt").exists():
         return
@@ -2937,7 +2937,7 @@ def router_dump(args, env, model, calib, outdir, tag, chunks=None, logits=False)
     for p in outdir.glob("*.f32"):
         p.unlink()
     run([ROUTER_DUMP, "-m", model, "--rd-text", calib, "--rd-out", outdir, "--rd-chunks", str(chunks or args.router_chunks)]
-        + (["--rd-logits"] if logits else []) + ["-c", "2048", "-b", "2048", "-ngl", "999", "-sm", "layer", "-fa", "on",
+        + (["--rd-logits"] if logits else []) + (["--rd-inputs", inputs] if inputs else []) + ["-c", "2048", "-b", "2048", "-ngl", "999", "-sm", "layer", "-fa", "on",
                                                  "-lm", "none", "--fit", "off"],
         common_env(env), None, Path(args.work) / f"router-dump-{tag}.log")
 
@@ -2988,13 +2988,24 @@ def stage_router(args, st, env, flags, affinity):
 
 
 def gptq_targets(fmap, path, routed_types=("q4_1", "q5_0")):
-    """(routed glu groups with a gate/up of one of routed_types in the file, dense glu groups) from a fold map: what
-    stage gptq rewrites"""
+    """(routed glu groups with a gate/up of one of routed_types in the file, dense glu groups, the dense groups with a
+    tensor of one of routed_types) from a fold map: what stage gptq rewrites"""
     want = {QT[t.upper()] for t in routed_types}
     types_ = {t.name: t.tensor_type for t in GGUFReader(path, "r").tensors}
     glu = [g for g in fmap["glu"] if g.get("act") and g.get("gate")]
     routed = [g for g in glu if g["experts"] and any(types_.get(n) in want for n in (g["up"], g["gate"]))]
-    return routed, [g for g in glu if not g["experts"]]
+    dense = [g for g in glu if not g["experts"]]
+    return routed, dense, [g for g in dense if any(types_.get(g.get(k)) in want for k in ("up", "gate", "down"))]
+
+
+def dense_dump_inputs(fmap):
+    """the up weights of the dense glu groups in layers without a routed group: llama-router-dump dumps a layer's FFN
+    input at its router, so a layer with no router (a dense model, a MoE model's dense layers) needs the input of the
+    group's up matmul (--rd-inputs)"""
+    import gptq as gq
+    glu = [g for g in fmap["glu"] if g.get("act") and g.get("gate")]
+    routed_layers = {gq.layer_of(g["up"]) for g in glu if g["experts"]}
+    return sorted({g["up"] for g in glu if not g["experts"] and gq.layer_of(g["up"]) not in routed_layers})
 
 
 def gptq_device(args, env):
@@ -3071,10 +3082,10 @@ def stage_gptq(args, st, env, flags, affinity):
     if fmap["glu"] and not any(g.get("act") for g in fmap["glu"]):
         sys.exit(f"{fd.FOLD_MAP} predates glu gate/act output: rebuild llama-fold-map")
     rtypes = args.gptq_routed_types
-    routed, dense = gptq_targets(fmap, cur, rtypes)
-    if not routed:
-        st.set("gptq", {"skipped": f"no {'/'.join(rtypes)} routed experts", "file": cur})
-        log(f"gptq: skipped, the file has no {'/'.join(t.upper() for t in rtypes)} routed experts "
+    routed, dense, dense_low = gptq_targets(fmap, cur, rtypes)
+    if not routed and not dense_low:
+        st.set("gptq", {"skipped": f"no {'/'.join(rtypes)} routed experts or dense glu tensors", "file": cur})
+        log(f"gptq: skipped, the file has no {'/'.join(t.upper() for t in rtypes)} routed experts or dense glu tensors "
             f"(--gptq-routed-types; GPTQ made Q8_0 experts worse)")
         return
     out = work / f"{Path(cur).stem}.gptq.gguf"
@@ -3090,7 +3101,11 @@ def stage_gptq(args, st, env, flags, affinity):
     if not out.exists():
         with GpuLock("v100quant-gptq", not args.no_lock):
             chunks = gptq_chunks(args, cur, work, 2 if args.gptq_qep > 0 else 1)
-            router_dump(args, env, cur, calib_file(st), dump, "gptq", chunks=chunks, logits=True)
+            inputs = dense_dump_inputs(fmap)
+            if inputs:
+                (gdir / "dump-inputs.txt").write_text("\n".join(inputs) + "\n")
+            router_dump(args, env, cur, calib_file(st), dump, "gptq", chunks=chunks, logits=True,
+                        inputs=gdir / "dump-inputs.txt" if inputs else None)
             dump_report(work / "router-dump-gptq.log", chunks, args.gptq_chunks)
             qep = []
             if args.gptq_qep > 0:   # the reference's inputs of the same tokens: asymmetric fit (QEP / GPTAQ)
@@ -3123,7 +3138,8 @@ def stage_gptq(args, st, env, flags, affinity):
     res = {"file": str(out) if kept else cur, "gptq_file": str(out), "kept": kept, "kld": k,
            "kld_before": before["kld"], "score": s1, "score_before": s0, "score_keys": score_keys(before["kld"], k),
            "guard_rises": rises, "guards_broken": sorted(broken), "paired": pc, "routed_groups": len(routed),
-           "dense_groups": len(dense), "tensors": len(rep["tensors"]), "seconds": rep["seconds"]}
+           "dense_groups": len(dense), "dense_low_groups": len(dense_low), "tensors": len(rep["tensors"]),
+           "seconds": rep["seconds"]}
     st.set("gptq", res)
     why = "KEPT" if kept else ("rejected (guard " + ", ".join(f"{g} +{r:.2f} of its gap" for g, r in broken.items()) + ")"
                                if s1 < s0 else "rejected") + ", the file before GPTQ stays the result"

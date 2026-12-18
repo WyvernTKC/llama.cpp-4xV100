@@ -914,7 +914,7 @@ def worker_entry(cfg, device, layers, q):
 def cmd_run(a):
     r = GGUFReader(a.src, "r")
     arch = r.fields["general.architecture"].contents()
-    topk = int(r.fields[f"{arch}.expert_used_count"].contents())
+    topk = int(r.fields[f"{arch}.expert_used_count"].contents()) if f"{arch}.expert_used_count" in r.fields else 0
     arms = []
     for spec in a.arm:
         arm, out = spec.split("=", 1)
@@ -972,7 +972,7 @@ def cmd_check(a):
     src = {t.name: t for t in GGUFReader(a.src, "r").tensors}
     r = GGUFReader(a.src, "r")
     arch = r.fields["general.architecture"].contents()
-    topk = int(r.fields[f"{arch}.expert_used_count"].contents())
+    topk = int(r.fields[f"{arch}.expert_used_count"].contents()) if f"{arch}.expert_used_count" in r.fields else 0
     arms = [{t.name: t for t in GGUFReader(x, "r").tensors} for x in a.arm]
     imat = load_imatrix(a.imatrix)
     dump = Dump(a.dump)

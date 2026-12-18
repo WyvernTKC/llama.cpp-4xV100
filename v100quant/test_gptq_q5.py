@@ -136,12 +136,12 @@ fmap = {"glu": glu}
 
 
 def layers(types_):
-    routed, dense = vq.gptq_targets(fmap, path, types_)
+    routed, dense, _ = vq.gptq_targets(fmap, path, types_)
     return [int(g["up"].split(".")[1]) for g in routed], len(dense)
 
 
 check("routed q4_1 -> layer 1", layers(["q4_1"]) == ([1], 1), layers(["q4_1"]))
-d_routed, _ = vq.gptq_targets(fmap, path)
+d_routed, _, _ = vq.gptq_targets(fmap, path)
 check("default (q4_1, q5_0) -> layers 0, 1, not the Q8_0 one", [int(g["up"].split(".")[1]) for g in d_routed] == [0, 1])
 check("routed q5_0 -> layer 0", layers(["q5_0"]) == ([0], 1), layers(["q5_0"]))
 check("routed q4_1,q5_0 -> layers 0, 1", layers(["q4_1", "q5_0"]) == ([0, 1], 1), layers(["q4_1", "q5_0"]))
