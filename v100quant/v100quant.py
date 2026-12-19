@@ -3036,11 +3036,13 @@ def gptq_device(args, env):
     return "cpu"
 
 
-def gptq_chunks(args, model, where, copies=1):
+def gptq_chunks(args, model, where, copies=1, done=False):
     """the chunk count for the GPTQ dump: --gptq-chunks, or with 0 every chunk of the calibration text (llama-router-dump
-    caps the count at what the text holds), at most what fits in 80% of the free space at where. A chunk is 2048 tokens
-    of FFN input (n_embd floats) and router logits (n_expert floats) for every layer; copies = 2 with the QEP teacher
-    dump beside it."""
+    caps the count at what the text holds), at most what fits in 80% of the free space at where once gptq.py's output
+    (a copy of model, also in where) has its room. A chunk is 2048 tokens of FFN input (n_embd floats) and router
+    logits (n_expert floats) for every layer; copies = 2 with the QEP teacher dump beside it. done: a finished dump is
+    there and is reused, so a full disk is no error. Matilda-Quokka-1-40B (12-19): without the output's room the dump
+    took the disk and the 32 GB copy failed."""
     r = GGUFReader(model, "r")
     arch = r.fields["general.architecture"].contents()
 
@@ -3048,11 +3050,13 @@ def gptq_chunks(args, model, where, copies=1):
         f = r.fields.get(f"{arch}.{key}")
         return int(f.contents()) if f is not None else 0
     per = copies * 2048 * 4 * meta("block_count") * (meta("embedding_length") + meta("expert_count"))
-    fit = int(0.8 * shutil.disk_usage(where).free // max(per, 1))
+    free = shutil.disk_usage(where).free - Path(model).stat().st_size
+    fit = int(0.8 * max(free, 0) // max(per, 1))
     want = args.gptq_chunks or 1 << 20
-    if fit < 1:
-        sys.exit(f"gptq: no room for one calibration chunk of the dump ({per / 2**30:.2f} GiB) in {where}")
-    return min(want, fit)
+    if fit < 1 and not done:
+        sys.exit(f"gptq: no room for one calibration chunk of the dump ({per / 2**30:.2f} GiB) and the output "
+                 f"({Path(model).stat().st_size / 1e9:.1f} GB) in {where}")
+    return max(1, min(want, fit))
 
 
 def dump_report(logf, requested, asked):
@@ -3111,7 +3115,7 @@ def stage_gptq(args, st, env, flags, affinity):
     tdump = gdir / "dump-teacher"
     if not out.exists():
         with GpuLock("v100quant-gptq", not args.no_lock):
-            chunks = gptq_chunks(args, cur, work, 2 if args.gptq_qep > 0 else 1)
+            chunks = gptq_chunks(args, cur, work, 2 if args.gptq_qep > 0 else 1, (dump / "meta.txt").exists())
             inputs = dense_dump_inputs(fmap)
             if inputs:
                 (gdir / "dump-inputs.txt").write_text("\n".join(inputs) + "\n")
