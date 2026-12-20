@@ -28,8 +28,8 @@ import {
 	CHAT_TOOLS,
 	COMPACTION,
 	DEFAULT_AGENTIC_CONFIG,
+	IMAGE,
 	NEWLINE,
-	SETTINGS_KEYS,
 	SUBAGENT_DISABLED_TOOLS
 } from '#lib/constants/index.ts';
 import {
@@ -1281,7 +1281,7 @@ class AgenticStore {
 					audio: modelsStore.props.modelSupportsAudio(effectiveModel),
 					vision: modelsStore.props.modelSupportsVision(effectiveModel)
 				},
-				settingsStore.getConfig(SETTINGS_KEYS.MAX_IMAGE_RESOLUTION)
+				IMAGE.MAX_MEGAPIXELS
 			)
 		};
 	}

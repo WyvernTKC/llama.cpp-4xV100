@@ -14,7 +14,6 @@
 	} from '#lib/components/app/index.ts';
 	import { MAX_HEIGHT_CODE_BLOCK } from '#lib/constants/index.ts';
 	import { AttachmentType, FileTypeText, MimeTypeAudio, ToolResultKind } from '#lib/enums/index.ts';
-	import { useFullHeightBlocks } from '#lib/hooks/use-full-height-blocks.svelte.ts';
 	import { agenticStore } from '#lib/stores/index.ts';
 	import type {
 		AgenticSection,
@@ -42,8 +41,6 @@
 	}
 
 	let { attachments, isStreaming, onToggle, open, section }: Props = $props();
-
-	const { fullHeightBlocks } = useFullHeightBlocks();
 
 	const argFields = $derived(simpleToolArgFields(section.toolArgs));
 	const outputKind = $derived(classifyToolResult(section.toolResult));
@@ -137,7 +134,7 @@
 				<SyntaxHighlightedCode
 					code={formatJsonPretty(section.toolArgs)}
 					language={FileTypeText.JSON}
-					maxHeight={fullHeightBlocks ? undefined : MAX_HEIGHT_CODE_BLOCK}
+					maxHeight={MAX_HEIGHT_CODE_BLOCK}
 					streaming={ctx.isCodeStreaming}
 				/>
 			{:else if ctx.isStreaming}
@@ -164,7 +161,7 @@
 					<SyntaxHighlightedCode
 						code={formatJsonPretty(section.toolArgs ?? '')}
 						language={FileTypeText.JSON}
-						maxHeight={fullHeightBlocks ? undefined : MAX_HEIGHT_CODE_BLOCK}
+						maxHeight={MAX_HEIGHT_CODE_BLOCK}
 						streaming={ctx.isCodeStreaming}
 					/>
 				{/if}
@@ -191,7 +188,7 @@
 					<SyntaxHighlightedCode
 						code={formatJsonPretty(section.toolResult)}
 						language={FileTypeText.JSON}
-						maxHeight={fullHeightBlocks ? undefined : MAX_HEIGHT_CODE_BLOCK}
+						maxHeight={MAX_HEIGHT_CODE_BLOCK}
 					/>
 				{:else if outputKind === ToolResultKind.MARKDOWN}
 					<MarkdownContent {attachments} content={section.toolResult} />

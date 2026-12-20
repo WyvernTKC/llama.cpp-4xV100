@@ -109,7 +109,6 @@ flake.lock
 
 # Test binaries
 
-/tests/test-backend-ops
 /tests/test-double-float
 /tests/test-grad0
 /tests/test-grammar-parser

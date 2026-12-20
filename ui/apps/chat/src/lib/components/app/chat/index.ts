@@ -172,6 +172,7 @@ export { default as ChatFormActionsAdd } from './ChatForm/ChatFormActions/ChatFo
  * supports audio modality and setting for automatic audio input is enabled. Shows recording duration while active.
  */
 export { default as ChatFormActionRecord } from './ChatForm/ChatFormActions/ChatFormActionRecord.svelte';
+export { default as ChatFormActionVoiceMenu } from './ChatForm/ChatFormActions/ChatFormActionVoiceMenu.svelte';
 
 /**
  * Dictation button: fills the input from the device speech recognizer

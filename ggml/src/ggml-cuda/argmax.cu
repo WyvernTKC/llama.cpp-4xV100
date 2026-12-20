@@ -18,16 +18,18 @@ static __device__ __forceinline__ void argmax_warp_reduce(float & maxval, int & 
     }
 }
 
-static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __restrict__ dst, const int64_t ncols) {
+static __global__ void argmax_f32(
+        const float * __restrict__ x, int32_t * __restrict__ dst,
+        const int32_t ncols, const int64_t s00, const int64_t s01) {
     const int64_t row = blockIdx.x;
 
     // a row that is all -inf or NaN must still give back a valid index
     float maxval = -INFINITY;
     int   argmax = 0;
-    const float * rowx = x + row * ncols;
+    const float * rowx = x + row * s01;
 
     for (int32_t col = threadIdx.x; col < ncols; col += blockDim.x) {
-        const float val = rowx[col];
+        const float val = rowx[col * s00];
         if (val > maxval) {
             maxval = val;
             argmax = col;
@@ -71,7 +73,7 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
 
 static __global__ void argmax_f32_tile(
         const float * __restrict__ x, float * __restrict__ part_val, int32_t * __restrict__ part_idx,
-        const int64_t ncols, const int64_t ntiles) {
+        const int64_t ncols, const int64_t ntiles, const int64_t s00, const int64_t s01) {
     __shared__ float smem_val[ARGMAX_BLOCK];
     __shared__ int   smem_idx[ARGMAX_BLOCK];
 
@@ -84,7 +86,7 @@ static __global__ void argmax_f32_tile(
     int   argmax = (int) beg;
 
     for (int64_t col = beg + threadIdx.x; col < end; col += ARGMAX_BLOCK) {
-        const float val = x[row * ncols + col];
+        const float val = x[row * s01 + col * s00];
         if (val > maxval) { maxval = val; argmax = (int) col; }
     }
 
@@ -131,7 +133,9 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32);
     GGML_ASSERT( dst->type == GGML_TYPE_I32);
-    GGML_ASSERT(ggml_is_contiguous(src0));
+
+    GGML_ASSERT(ggml_is_matrix(src0));
+    GGML_ASSERT(ggml_is_contiguous(dst));
 
     const int64_t ne00  = src0->ne[0];
     const int64_t nrows = ggml_nrows(src0);
@@ -142,6 +146,10 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     int32_t     * dst_d  = (int32_t     *) dst->data;
     cudaStream_t stream = ctx.stream();
 
+    // element and row strides of src0 in floats: the rows may be a view
+    const int64_t s00 = src0->nb[0] / sizeof(float);
+    const int64_t s01 = src0->nb[1] / sizeof(float);
+
     if (ne00 >= ARGMAX_TILE) {
         const int64_t ntiles = (ne00 + ARGMAX_TILE - 1) / ARGMAX_TILE;
 
@@ -149,12 +157,13 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         ggml_cuda_pool_alloc<int32_t> part_idx(ctx.pool(), nrows * ntiles);
 
         argmax_f32_tile   <<<dim3(nrows * ntiles, 1, 1), dim3(ARGMAX_BLOCK, 1, 1), 0, stream>>>(
-                src0_d, part_val.get(), part_idx.get(), ne00, ntiles);
+                src0_d, part_val.get(), part_idx.get(), ne00, ntiles, s00, s01);
         argmax_f32_combine<<<dim3(nrows,          1, 1), dim3(WARP_SIZE,    1, 1), 0, stream>>>(
                 part_val.get(), part_idx.get(), dst_d, ntiles);
         return;
     }
 
     const int64_t num_threads = std::min<int64_t>(1024, (ne00 + WARP_SIZE - 1) / WARP_SIZE * WARP_SIZE);
-    argmax_f32<<<dim3(nrows, 1, 1), dim3(num_threads, 1, 1), 0, stream>>>(src0_d, dst_d, ne00);
+    GGML_ASSERT(ne00 <= INT32_MAX - num_threads);
+    argmax_f32<<<dim3(nrows, 1, 1), dim3(num_threads, 1, 1), 0, stream>>>(src0_d, dst_d, ne00, s00, s01);
 }

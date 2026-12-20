@@ -18,6 +18,7 @@
 		ModelsSelector
 	} from '#lib/components/app/index.ts';
 	import {
+		CHAT_FORM_ATTACHMENT_ENTER_CLASS,
 		CHAT_FORM_ATTACHMENT_IMAGE_HEIGHT_CLASS,
 		CHAT_FORM_CONTROLS_EASE,
 		CHAT_FORM_CONTROLS_FADE_MS,
@@ -1142,7 +1143,7 @@
 					bind:uploadedFiles
 					activeModelId={activeModelId ?? undefined}
 					{attachments}
-					class="pt-2 pb-3"
+					class="pt-2 pb-3 {CHAT_FORM_ATTACHMENT_ENTER_CLASS}"
 					imageHeight={CHAT_FORM_ATTACHMENT_IMAGE_HEIGHT_CLASS}
 					leading={systemMessageAttachment ? systemMessageLeading : undefined}
 					limitToSingleRow

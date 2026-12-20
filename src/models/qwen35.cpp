@@ -197,6 +197,19 @@ int llama_model_qwen35::loop_layer_phys(int il) const {
     return il >= beg + (int) loop_length && il < end ? beg + (il - beg) % (int) loop_length : il;
 }
 
+llama_memory_i * llama_model_qwen35::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // the dense MTP head uses a plain attention KV cache instead of the hybrid memory
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        // a two block MTP head holds the attention in its first block only
+        memory_layers layers;
+        layers.attn = [this](uint32_t il) { return il >= hparams.n_layer() && hparams.n_head_kv(il) != 0; };
+
+        return create_memory_attn(params, cparams, layers);
+    }
+
+    return llama_model_base::create_memory(params, cparams);
+}
+
 std::unique_ptr<llm_graph_context> llama_model_qwen35::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
         return std::make_unique<graph_mtp>(params);

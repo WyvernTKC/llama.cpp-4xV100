@@ -109,7 +109,7 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
         col += split_d_inner;
         row += col / load_cols;
         col  = col % load_cols;
-        if (idx >= total_elems - tid - split_d_inner) {
+        if ((size_t) idx >= total_elems - tid - split_d_inner) {
             break;
         }
     }

@@ -140,6 +140,15 @@ public:
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
 
+    // Most pools the layout can hold, the graph reserve is made for it.
+    // A stream of N cells gives N / kpool pools while each cell has one sequence. Sequences that share cells
+    // (seq_cp in a unified cache, tokens of several sequences) each list the shared pools: then it is per sequence.
+    uint32_t kpool_n_max() const;
+
+    // Set when kpool_n_max() grew: the context must reserve its worst-case graph again.
+    bool kpool_reserve_stale() const { return kpool_stale; }
+    void kpool_reserve_done() { kpool_stale = false; }
+
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
     using stale_pos_t = std::array<llama_pos, LLAMA_MAX_SEQ>;
@@ -198,6 +207,12 @@ private:
     llama_memory_bufs kpool_ramp_ctxs_bufs;
     ggml_tensor * kpool_ramp_cells = nullptr;
     ggml_tensor * kpool_ramp_reps  = nullptr;
+
+    // true when the sequences pass the pool bound of unshared cells with these ubatches, kpool_n_max() grows then
+    bool kpool_shared_update(const std::vector<llama_ubatch> & ubatches);
+
+    bool kpool_shared = false; // kpool_n_max() is per sequence
+    bool kpool_stale  = false;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -250,6 +265,8 @@ public:
 
     // the roots of both caches: the indexer cache adds its keys and the QSA block rows
     void take_graph_reshape(std::vector<llama_graph_reshape_group> & groups) const override;
+
+    llama_memory_status get_status() const override;
 
     //
     // llama_memory_hybrid_idx_context specific API
@@ -307,6 +324,9 @@ private:
 
     // null unless the model has an indexer
     const llama_memory_context_ptr ctx_idx;
+
+    // update context only: the pool bound grew, see llama_memory_hybrid_idx::kpool_reserve_stale
+    const bool reserve_stale = false;
 
     // mirrors the base class's ubatch cursor, which is private there
     size_t i_cur = 0;

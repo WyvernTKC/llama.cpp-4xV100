@@ -303,7 +303,7 @@ export {
 	MENTION_BADGE_FILE_ICON_PATHS,
 	MENTION_BADGE_FOLDER_ICON_PATHS,
 	getMentionBadgeIconPaths,
-	getMentionBadgeLabel,
+	getMentionBadgeTitle,
 	splitMentionSegments,
 	stripMentionLinks,
 	buildMentionInsertion

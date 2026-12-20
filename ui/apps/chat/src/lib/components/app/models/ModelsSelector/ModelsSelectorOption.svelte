@@ -20,7 +20,7 @@
 		MODELS_SELECTOR_NAME_CLASS,
 		SETTINGS_KEYS
 	} from '#lib/constants/index.ts';
-	import { ServerModelStatus } from '#lib/enums/index.ts';
+	import { ModelNameStyle, ServerModelStatus } from '#lib/enums/index.ts';
 	import { ModelsService } from '#lib/services/models.service.ts';
 	import { modelsStore, serverStore, settingsStore, uiStore } from '#lib/stores/index.ts';
 	import type { MenuAction } from '#lib/types/index.ts';
@@ -84,7 +84,7 @@
 	);
 	// the parameters, the quant and the drafts by default; the tags and aliases on request
 	let showAllBadges = $derived(
-		settingsStore.config[SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR] === true
+		settingsStore.config[SETTINGS_KEYS.MODEL_NAME_STYLE] === ModelNameStyle.DETAILED
 	);
 
 	// the row's right-click menu: what its icons do, in words, and the way into the model's
