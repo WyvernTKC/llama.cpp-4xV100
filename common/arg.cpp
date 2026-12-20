@@ -4467,6 +4467,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
+        {"--spec-draft-p-min-mode"}, "{drop,keep}",
+        string_format("what a draft does with its first token below --spec-draft-p-min: drop ends the draft before it, "
+                      "keep still verifies it as the last draft token (default: %s)",
+                      params.speculative.draft.p_min_keep ? "keep" : "drop"),
+        [](common_params & params, const std::string & value) {
+            if (value == "drop") {
+                params.speculative.draft.p_min_keep = false;
+            } else if (value == "keep") {
+                params.speculative.draft.p_min_keep = true;
+            } else {
+                throw std::invalid_argument("invalid value, must be one of: drop, keep");
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN_MODE"));
+    add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},
         string_format("offload draft sampling to the backend (default: %s)",

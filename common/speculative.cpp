@@ -641,8 +641,10 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                // only collect very high-confidence draft tokens; in keep mode the first one
+                // below the floor is still verified, as the last token of the draft
+                const bool below_p_min = cur_p->data[0].p < params.p_min;
+                if (below_p_min && !params.p_min_keep) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -660,7 +662,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if ((n_draft_eff <= (int) result.size()) ||
+                if (below_p_min || (n_draft_eff <= (int) result.size()) ||
                     (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -1094,8 +1096,10 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                 const llama_token id = cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
-                // (configurable via --spec-draft-p-min, set to 0.0 to disable early-stop)
-                if (cur_p->data[0].p < params.p_min) {
+                // (configurable via --spec-draft-p-min, set to 0.0 to disable early-stop);
+                // in keep mode the first one below the floor is still verified, as the last token
+                const bool below_p_min = cur_p->data[0].p < params.p_min;
+                if (below_p_min && !params.p_min_keep) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -1109,7 +1113,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 result.push_back(id);
 
-                if (n_draft_eff <= (int) result.size()) {
+                if (below_p_min || n_draft_eff <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -1668,13 +1672,18 @@ public:
 
                 const llama_token id = cur_p->data[0].id;
 
-                if (cur_p->data[0].p < params.p_min) {
+                const bool below_p_min = cur_p->data[0].p < params.p_min;
+                if (below_p_min && !params.p_min_keep) {
                     break;
                 }
 
                 common_sampler_accept(smpl, id, true);
 
                 result.push_back(id);
+
+                if (below_p_min) {
+                    break;
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -1905,7 +1914,8 @@ public:
             for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                 const int32_t idx = beg + i;
 
-                if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
+                const bool below_p_min = conf && conf[(size_t) idx * n_embd_dec] < params.p_min;
+                if (below_p_min && !params.p_min_keep) {
                     break;
                 }
 
@@ -1924,6 +1934,10 @@ public:
                 common_sampler_accept(smpl, id, true);
 
                 result.push_back(id);
+
+                if (below_p_min) {
+                    break;
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -2363,9 +2377,14 @@ struct common_speculative_impl_inkling2_dspark final : public common_speculative
                     auto & dp = dparams[block.seq_id];
                     auto * sampler = smpls[block.seq_id].get();
                     const llama_token id = common_sampler_sample(sampler, ctx, i, true);
-                    if (params.p_min > 0.0f && draft_token_prob(ctx, i, id) < params.p_min) {
+                    const bool below_p_min = params.p_min > 0.0f && draft_token_prob(ctx, i, id) < params.p_min;
+                    if (below_p_min && !params.p_min_keep) {
                         block.count = step;
                         continue;
+                    }
+                    if (below_p_min) {
+                        // keep mode: this token is verified as the last one of the block
+                        block.count = step + 1;
                     }
                     dp.result->push_back(id);
                     if (params.probabilistic && dp.result_q && dp.temp > 0) {
@@ -2498,6 +2517,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
+                bool below_p_min = false;
                 if (params.p_min > 0.0f || sample) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
@@ -2506,7 +2526,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                         sum += probs[k];
                     }
-                    if (1.0f / sum < params.p_min) {
+                    below_p_min = 1.0f / sum < params.p_min;
+                    if (below_p_min && !params.p_min_keep) {
                         break;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
@@ -2538,6 +2559,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
+
+                if (below_p_min) {
+                    break;
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -2635,17 +2660,22 @@ struct common_speculative_impl_draft_lilicorr final : public common_speculative_
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
+                bool below_p_min = false;
                 if (params.p_min > 0.0f) {
                     // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
                     float sum = 0.0f;
                     for (int32_t k = 0; k < top_k; ++k) {
                         sum += std::exp(scores[k] - scores[predecessor]);
                     }
-                    if (1.0f / sum < params.p_min) {
+                    below_p_min = 1.0f / sum < params.p_min;
+                    if (below_p_min && !params.p_min_keep) {
                         break;
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
+                if (below_p_min) {
+                    break;
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -3064,8 +3094,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                // only collect very high-confidence draft tokens; in keep mode the first one
+                // below the floor is still verified, as the last token of the draft
+                const bool below_p_min = cur_p->data[0].p < params.p_min;
+                if (below_p_min && !params.p_min_keep) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -3083,7 +3115,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (n_draft_eff <= (int) result.size()) {
+                if (below_p_min || n_draft_eff <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
