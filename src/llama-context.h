@@ -153,6 +153,10 @@ struct llama_context {
     bool set_embeddings_layer_inp_attn(bool value);
     void set_nextn_layer_offset(int32_t offset);
 
+    // see llama_set_prefill_exact and llama_prefill_is_exact
+    void set_prefill_exact(llama_seq_id seq_id, llama_pos pos);
+    bool prefill_is_exact(llama_seq_id seq_id, llama_pos pos) const;
+
     // see llama_set_spec_states_device
     bool set_spec_states_device(llama_context & dft);
 
@@ -377,6 +381,9 @@ private:
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const;
+
+    // the layer after which this ubatch may stop (its rows reach no exact position through the later layers), or -1
+    int32_t prefill_cut_of(const llama_ubatch & ubatch, bool can_cut) const;
 
     llm_graph_cb graph_get_cb() const;
 
@@ -665,6 +672,17 @@ private:
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
+
+    // prefill skip (env: LLAMA_PREFILL_SKIP=1, models that set hparams.prefill_cut)
+    bool prefill_skip = false;
+    // per sequence: the position the state must be exact from, for the next decode only (-1: none)
+    std::vector<llama_pos> prefill_exact;
+    // per sequence: the end of the rows that ran only up to the cut (-1: none), see prefill_is_exact()
+    std::vector<llama_pos> prefill_cut_end;
+    // the cut of the ubatch being built, -1 for a whole graph
+    int32_t ubatch_cut = -1;
+    uint64_t n_prefill_cut      = 0; // ubatches that stopped at the cut
+    uint32_t n_prefill_cut_rows = 0; // rows of the cut ubatches since the last whole one, for the log
 
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;

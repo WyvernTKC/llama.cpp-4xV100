@@ -1749,11 +1749,13 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
                 ggml_tensor * inp_pos,
                 int il) const;
 
+        // state_only: write this layer's KV and compressed state, build no query and no attention, return nullptr
         ggml_tensor * build_attention_v41(
                 llm_graph_input_dsv4 * inp_dsv4,
                 ggml_tensor * cur,
                 ggml_tensor * inp_pos,
-                int il) const;
+                int il,
+                bool state_only = false) const;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

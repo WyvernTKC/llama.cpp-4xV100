@@ -1023,6 +1023,9 @@ struct llm_graph_params {
     const llama_spec_states_tensors * spec_write = nullptr;
     const llama_spec_states_tensors * spec_read  = nullptr;
 
+    // >= 0: the ubatch needs only the state that layers [0, prefill_cut] write, see llama_context::prefill_cut_of()
+    int32_t prefill_cut = -1;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -1098,7 +1101,8 @@ struct llm_graph_params {
             loras == other.loras &&
             cross == other.cross &&
             spec_write == other.spec_write &&
-            spec_read  == other.spec_read;
+            spec_read  == other.spec_read &&
+            prefill_cut == other.prefill_cut;
     }
 };
 
@@ -1318,6 +1322,9 @@ struct llm_graph_context {
 
     const llama_spec_states_tensors * spec_write;
     const llama_spec_states_tensors * spec_read;
+
+    // >= 0: build only what writes the state of layers [0, prefill_cut], see llm_graph_params
+    const int32_t prefill_cut;
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;

@@ -458,6 +458,22 @@ llama_context::llama_context(
     }
 
     {
+        const char * env = getenv("LLAMA_PREFILL_SKIP");
+        const auto & hp  = model.hparams;
+        if (env != nullptr && atoi(env) != 0) {
+            if (hp.prefill_cut < 0) {
+                LLAMA_LOG_WARN("%s: LLAMA_PREFILL_SKIP: this model cannot stop early, ignored\n", __func__);
+            } else {
+                prefill_skip = true;
+                prefill_exact.assign(cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max, -1);
+                prefill_cut_end.assign(prefill_exact.size(), -1);
+                LLAMA_LOG_INFO("%s: prefill skip: rows %u+ positions before an exact position run layers 0-%d only\n",
+                        __func__, hp.prefill_reach, hp.prefill_cut);
+            }
+        }
+    }
+
+    {
         const char * LLAMA_MOE_RANDOM_ROUTING = getenv("LLAMA_MOE_RANDOM_ROUTING");
         cparams.moe_random_routing = LLAMA_MOE_RANDOM_ROUTING ? (atoi(LLAMA_MOE_RANDOM_ROUTING) != 0) : false;
 
@@ -1929,6 +1945,42 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
 
+void llama_context::set_prefill_exact(llama_seq_id seq_id, llama_pos pos) {
+    if (prefill_skip && seq_id >= 0 && (size_t) seq_id < prefill_exact.size()) {
+        prefill_exact[seq_id] = pos;
+    }
+}
+
+bool llama_context::prefill_is_exact(llama_seq_id seq_id, llama_pos pos) const {
+    if (!prefill_skip || seq_id < 0 || (size_t) seq_id >= prefill_cut_end.size() || prefill_cut_end[seq_id] < 0) {
+        return true;
+    }
+    return (int64_t) pos >= (int64_t) prefill_cut_end[seq_id] + model.hparams.prefill_reach;
+}
+
+int32_t llama_context::prefill_cut_of(const llama_ubatch & ubatch, bool can_cut) const {
+    if (!can_cut || n_outputs > 0 || ubatch.n_tokens == 0) {
+        return -1;
+    }
+
+    const int64_t reach = model.hparams.prefill_reach;
+
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.n_seq_id[i] != 1) {
+            return -1;
+        }
+        const llama_seq_id s = ubatch.seq_id[i][0];
+        if (s < 0 || (size_t) s >= prefill_exact.size() || prefill_exact[s] < 0) {
+            return -1;
+        }
+        if ((int64_t) ubatch.pos[i] + reach >= (int64_t) prefill_exact[s]) {
+            return -1;
+        }
+    }
+
+    return model.hparams.prefill_cut;
+}
+
 ggml_backend_t llama_context::spec_device_backend() const {
     if (model.devices.size() != 1) {
         return nullptr;
@@ -2631,6 +2683,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     struct outputs_guard { bool & synced; ~outputs_guard() { synced = false; } } outputs_guard_{ outputs_synced };
     // the copies of an async state save queued before this call are done once it returns, after its graphs were launched
     struct state_read_guard { llama_context & ctx; ~state_read_guard() { ctx.state_read_async_wait(); } } state_read_guard_{ *this };
+    // the prefill hints hold for this call only
+    struct prefill_exact_guard {
+        std::vector<llama_pos> & v;
+        ~prefill_exact_guard() { std::fill(v.begin(), v.end(), -1); }
+    } prefill_exact_guard_{ prefill_exact };
 
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -2725,6 +2782,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             return -1;
         }
     }
+
+    // a cut ubatch makes no outputs, no hidden rows and no state other than the KV of the layers up to the cut
+    const bool can_cut = prefill_skip && !cparams.embeddings && !cparams.embeddings_nextn && !sampled_ids &&
+        !spec_states && !cparams.embeddings_layer_inp_block &&
+        std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; }) &&
+        std::any_of(prefill_exact.begin(), prefill_exact.end(), [](llama_pos p) { return p >= 0; });
 
     if (n_tokens_all > cparams.n_batch) {
         LLAMA_LOG_ERROR("%s: n_tokens = %u exceeds n_batch = %u\n",
@@ -2871,9 +2934,37 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             n_outputs = n_outputs_new;
         }
 
+        if (prefill_skip) {
+            // a decode at p replaces whatever the sequence held from p on, cut rows included
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
+                    const llama_seq_id s = ubatch.seq_id[i][k];
+                    if (s >= 0 && (size_t) s < prefill_cut_end.size() && ubatch.pos[i] < prefill_cut_end[s]) {
+                        prefill_cut_end[s] = ubatch.pos[i] > 0 ? ubatch.pos[i] : -1;
+                    }
+                }
+            }
+
+            ubatch_cut = prefill_cut_of(ubatch, can_cut);
+            if (ubatch_cut >= 0) {
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    const llama_seq_id s = ubatch.seq_id[i][0];
+                    prefill_cut_end[s] = std::max(prefill_cut_end[s], ubatch.pos[i] + 1);
+                }
+                n_prefill_cut++;
+                n_prefill_cut_rows += ubatch.n_tokens;
+            } else if (n_prefill_cut_rows > 0) {
+                LLAMA_LOG_INFO("%s: prefill skip: %u rows ran layers 0-%d only (%" PRIu64 " ubatches so far)\n",
+                        __func__, n_prefill_cut_rows, model.hparams.prefill_cut, n_prefill_cut);
+                n_prefill_cut_rows = 0;
+            }
+        }
+
         ggml_status status;
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        ubatch_cut = -1;
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -3781,6 +3872,7 @@ llm_graph_params llama_context::graph_params(
         /*.res_sampling =*/ sampling.res,
         /*.spec_write  =*/ spec_states &&  spec_owner ? &spec_states->t : nullptr,
         /*.spec_read   =*/ spec_states && !spec_owner ? &spec_states->t : nullptr,
+        /*.prefill_cut =*/ ubatch_cut,
     };
 }
 
@@ -5602,6 +5694,8 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
         memory->state_read(io);
     }
 
+    std::fill(prefill_cut_end.begin(), prefill_cut_end.end(), -1);
+
     return io.n_bytes();
 }
 
@@ -5616,6 +5710,13 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
         memory->state_read(io, seq_id, flags);
+    }
+
+    // a saved state was exact where it ends (see llama_prefill_is_exact)
+    if (seq_id < 0) {
+        std::fill(prefill_cut_end.begin(), prefill_cut_end.end(), -1);
+    } else if ((size_t) seq_id < prefill_cut_end.size()) {
+        prefill_cut_end[seq_id] = -1;
     }
 
     return io.n_bytes();
@@ -6302,6 +6403,14 @@ int32_t llama_spec_state_row(llama_context * ctx_tgt, int32_t i) {
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+void llama_set_prefill_exact(llama_context * ctx, llama_seq_id seq_id, llama_pos pos) {
+    ctx->set_prefill_exact(seq_id, pos);
+}
+
+bool llama_prefill_is_exact(const llama_context * ctx, llama_seq_id seq_id, llama_pos pos) {
+    return ctx->prefill_is_exact(seq_id, pos);
 }
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {

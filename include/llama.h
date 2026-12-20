@@ -1233,6 +1233,16 @@ extern "C" {
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+    // Prefill skip (env LLAMA_PREFILL_SKIP=1, models with layers that keep only a sliding window after the last layer
+    // that writes a shared stream, e.g. DeepSeek-V4.1): for the next llama_decode only, the outputs and the state of
+    // seq_id must be exact from position pos on (the end of the prompt, or the next position whose state is saved).
+    // Rows far enough before pos then run only the layers whose state a later row reads. pos < 0 clears it.
+    LLAMA_API void llama_set_prefill_exact(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
+
+    // Whether the state of seq_id may be continued, saved or copied at position pos: false while rows that were
+    // skipped as above are within reach of pos. Always true when nothing was skipped.
+    LLAMA_API bool llama_prefill_is_exact(const struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 

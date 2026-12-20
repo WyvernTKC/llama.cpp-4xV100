@@ -83,6 +83,7 @@ struct task_params {
     bool stream          = false;
     bool include_usage   = false;
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
+    bool prefill_skip    = true; // with LLAMA_PREFILL_SKIP=1: let rows far from the prompt end skip the late layers
     bool return_tokens   = false;
     bool return_progress = false;
 

@@ -439,6 +439,12 @@ struct llama_hparams {
     bool dsv41_owns_index_k   (uint32_t il) const { return dsv41_index_key_source[il] == (int32_t) il; }
     bool dsv41_is_index_source(uint32_t il) const { return dsv41_topk_source[il]      == (int32_t) il; }
 
+    // Prefill skip. The layers after prefill_cut keep no state but their own sliding window, so a row at least
+    //   prefill_reach positions before a position p cannot change any output or state that p reads through them.
+    //   The model sets these when its graph can stop after the state writes of layer prefill_cut; -1 = not supported.
+    int32_t  prefill_cut   = -1;
+    uint32_t prefill_reach = 0;
+
     uint32_t ple_ngram_size      = 0;
     uint32_t ple_heads_per_ngram = 0;
     uint32_t ple_conv_kernel     = 0;

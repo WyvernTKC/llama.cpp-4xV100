@@ -909,6 +909,13 @@ struct server_slot {
 
             state = SLOT_STATE_IDLE;
 
+            // stopped inside a prompt whose last rows ran only part of the layers (prefill skip): no request may
+            //   continue from this state
+            if (ctx_tgt && !llama_prefill_is_exact(ctx_tgt, id, prompt.tokens.pos_next())) {
+                SLT_INF(*this, "%s", "dropping the prompt state: prefill skip rows are within reach of its end\n");
+                prompt_clear();
+            }
+
             // do not keep context of the child slots - the parent's context is enough
             // nor of the stateless slots - no task ever reuses it
             if (task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -3383,6 +3390,12 @@ private:
 
         const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
 
+        // rows within reach of this position ran only part of the layers (prefill skip), its state is not the full one
+        if (!llama_prefill_is_exact(ctx_tgt, slot.id, slot.prompt.tokens.pos_next(n_tokens_new))) {
+            SLT_INF(slot, "no context checkpoint at n_tokens = %" PRId64 ": prefill skip rows are within reach\n", n_tokens_new);
+            return;
+        }
+
         // Two tiers share the list. Device entries (dev_slot >= 0) are the fast path for the recent past - one per
         // user boundary, capped at n_ctx_checkpoints_dev, oldest evicted first. Host entries are the deep restore
         // points: with a device tier they are only taken every checkpoint_min_step tokens of growth, so a branch
@@ -5440,6 +5453,28 @@ private:
                     if (slot.i_ckpt_tail >= 0 && slot.prompt.n_tokens() < slot.task->n_tokens()) {
                         SLT_WRN(slot, "%s", "the prompt end is not in this batch, no context checkpoint 4 tokens before it\n");
                         slot.i_ckpt_tail = -1;
+                    }
+
+                    // prefill skip: the next position from which the state must be exact - the prompt end, the tail
+                    //   checkpoints, or where the state is handed over. Other checkpoints are dropped when not exact.
+                    if (slot.task->params.prefill_skip && !input_tokens.has_mtmd) {
+                        const int32_t n_end = slot.prompt.n_tokens();
+                        int32_t n_exact = slot.task->n_tokens();
+                        const auto take = [&](int32_t n) {
+                            if (n >= n_end && n < n_exact) {
+                                n_exact = n;
+                            }
+                        };
+                        if (do_checkpoint) {
+                            take(slot.task->n_tokens() - std::min(n_batch, 4 + n_ubatch));
+                            take(slot.task->n_tokens() - std::min(n_batch, 4));
+                        }
+                        if (wait_shared) {
+                            take(slot.task->n_tokens_shared);
+                        }
+                        take(slot.n_tokens_split);
+                        take(n_decision_first);
+                        llama_set_prefill_exact(ctx_tgt, slot.id, n_exact);
                     }
 
                     // the number of tokens added to the batch for the current slot

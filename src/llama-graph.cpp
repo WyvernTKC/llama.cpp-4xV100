@@ -2423,6 +2423,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     res              (params.res),
     spec_write       (params.spec_write),
     spec_read        (params.spec_read),
+    prefill_cut      (params.prefill_cut),
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);

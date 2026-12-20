@@ -33,6 +33,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("cache_prompt", params.cache_prompt))
         ->set_desc("Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests"));
 
+    add((new field_bool("prefill_skip", params.prefill_skip))
+        ->set_desc("With LLAMA_PREFILL_SKIP=1 and a model that supports it, prompt rows far enough before the prompt end run only the layers whose state later rows read. Exact; false runs every layer"));
+
     add((new field_bool("return_tokens", params.return_tokens))
         ->set_desc("Return the raw generated token ids in the `tokens` field"));
 

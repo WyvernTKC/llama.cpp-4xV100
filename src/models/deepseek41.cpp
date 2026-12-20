@@ -288,6 +288,29 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
         }
     }
 
+    // Prefill skip: the last layer that writes a stream later layers read (compressed KV or index keys) is the cut.
+    //   Each layer after it keeps only its own window of n_swa positions (itself and n_swa - 1 before), so its
+    //   input at p depends on rows back to p - (n_swa - 1) per window layer below it. A row more than
+    //   (layers after the cut) * (n_swa - 1) positions before p reaches p only through the cut's state.
+    {
+        int32_t cut = -1;
+        for (int i = 0; i < n_layer; ++i) {
+            if (hparams.dsv41_is_kv_source(i) || hparams.dsv41_owns_index_k(i)) {
+                cut = i;
+            }
+        }
+
+        bool ok = cut >= 0 && cut + 1 < n_layer && hparams.n_swa > 1 && hparams.swa_type == LLAMA_SWA_TYPE_STANDARD;
+        for (int i = cut + 1; ok && i < n_layer; ++i) {
+            ok = hparams.is_swa(i);
+        }
+
+        if (ok) {
+            hparams.prefill_cut   = cut;
+            hparams.prefill_reach = (uint32_t) (n_layer - 1 - cut) * (hparams.n_swa - 1);
+        }
+    }
+
     // the block scores come from the source's own index scores, so it has to compute them.
     // checked here rather than in load_arch_hparams, where the roles are not derived yet.
     if (hparams.dsv41_candidate_source >= 0) {
@@ -845,7 +868,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
         llm_graph_input_dsv4 * inp_dsv4,
         ggml_tensor * cur,
         ggml_tensor * inp_pos,
-        int il) const {
+        int il,
+        bool state_only) const {
     const auto & layer = model.layers[il];
     llm_graph_input_dsv4_raw * inp_attn = inp_dsv4->get_raw();
 
@@ -856,20 +880,26 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
 
     GGML_ASSERT(n_embd_head == n_embd_head_v);
     GGML_ASSERT(n_head % hparams.dsv4_o_group_count == 0);
+    // a window-only layer writes its KV inside build_raw_attention
+    GGML_ASSERT(!state_only || ratio != 0);
 
     const dsv41_rope_cfg rc = rope_cfg(il);
 
     // Query. V4 normalizes again after wq_b; V4.1 normalizes only the low rank part.
-    ggml_tensor * qr = build_lora_mm(layer.wq_a, cur);
-    qr = build_norm(qr, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
-    cb(qr, "qr", il);
+    ggml_tensor * qr = nullptr;
+    ggml_tensor * q  = nullptr;
+    if (!state_only) {
+        qr = build_lora_mm(layer.wq_a, cur);
+        qr = build_norm(qr, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+        cb(qr, "qr", il);
 
-    ggml_tensor * q = build_lora_mm(layer.wq_b, qr);
-    q = ggml_reshape_3d(ctx0, q, n_embd_head, n_head, nt);
-    q = ggml_rope_ext(ctx0, q, inp_pos, nullptr, n_embd_head_rope, rope_type, rc.n_ctx_orig,
-            rc.base, rc.scale, rc.ext_factor, rc.attn_factor, rc.beta_fast, rc.beta_slow);
-    q = ggml_rope_set_offset(q, n_embd_head - n_embd_head_rope);
-    cb(q, "q", il);
+        q = build_lora_mm(layer.wq_b, qr);
+        q = ggml_reshape_3d(ctx0, q, n_embd_head, n_head, nt);
+        q = ggml_rope_ext(ctx0, q, inp_pos, nullptr, n_embd_head_rope, rope_type, rc.n_ctx_orig,
+                rc.base, rc.scale, rc.ext_factor, rc.attn_factor, rc.beta_fast, rc.beta_slow);
+        q = ggml_rope_set_offset(q, n_embd_head - n_embd_head_rope);
+        cb(q, "q", il);
+    }
 
     // the sliding window KV, which every layer keeps for itself
     ggml_tensor * kv = build_lora_mm(layer.wkv, cur);
@@ -991,6 +1021,17 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
                     ctx0, persist_score, inp_comp.state_persist_dst_idxs, il));
     }
 
+    if (state_only) {
+        ggml_tensor * k_rot = inp_attn->self_k_rot[il];
+        if (k_rot) {
+            kv = llama_mul_mat_hadamard(ctx0, kv, k_rot);
+        }
+        ggml_build_forward_expand(gf, kv);
+        ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, kv, inp_attn->get_k_idxs(), il));
+
+        return nullptr;
+    }
+
     // an index source picks the positions; the layers in between reuse what it picked
     ggml_tensor * top_k = nullptr;
     if (hparams.dsv41_is_index_source(il)) {
@@ -1062,9 +1103,12 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
     ggml_tensor * cur;
 
+    // a prefill cut outputs nothing, see llama_context::prefill_cut_of()
+    GGML_ASSERT(prefill_cut < 0 || (prefill_cut == hparams.prefill_cut && n_outputs == 0));
+
     ggml_tensor * inp = build_inp_embd(model.tok_embd);
     ggml_tensor * inp_pos = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = prefill_cut < 0 ? build_inp_out_ids() : nullptr;
     llm_graph_input_dsv4 * inp_dsv4 = build_inp_dsv4();
     llm_graph_input_dsv4_raw * inp_attn = inp_dsv4->get_raw();
     ggml_build_forward_expand(gf, inp_attn->self_attn_mask.raw);
@@ -1098,6 +1142,18 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         }
 
         ggml_tensor * residual = inpL;
+
+        // the rows of this ubatch need only the state this layer writes, nothing after it
+        if (il == prefill_cut) {
+            cur = build_hc_pre(inpL, pre_mix, il);
+            cb(cur, "hc_attn_pre", il);
+
+            cur = build_norm(cur, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
+            cb(cur, "attn_norm", il);
+
+            build_attention_v41(inp_dsv4, cur, inp_pos, il, /*state_only =*/ true);
+            return;
+        }
 
         // this sublayer's mixes are for the next one, so the collapse uses the incoming mix
         const hc_mixes attn_mix = build_hc_mixes(inpL,
