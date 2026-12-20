@@ -2377,10 +2377,10 @@ static std::pair<dim3, dim3> calc_launch_params(
 }
 
 // the types whose one-token launches can take an all-reduce fold (each one more kernel per layout); q6_K: the attention
-//   output of MiniMax-M3.1, whose all-reduce and norm were two launches in each of its 60 layers; q4_1: dense models
-//   quantized for Volta (v100quant)
+//   output of MiniMax-M3.1, whose all-reduce and norm were two launches in each of its 60 layers; q4_1 and q5_1: dense
+//   models quantized for Volta (v100quant --low)
 static constexpr bool ggml_cuda_mmvq_ar_fold_type(const ggml_type type) {
-    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q4_1;
+    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_1;
 }
 
 // the types whose one-token launches can write the q8_1 copy of their output (q8 of mul_mat_vec_q); q8_0: LongCat-Next's
