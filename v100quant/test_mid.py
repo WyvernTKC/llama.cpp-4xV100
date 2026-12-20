@@ -53,6 +53,11 @@ try:
     check("arm tags: progressive + q5_0, additive without, --mid none without",
           vq.arm_tags(A) == ["hi", "q4_1", "q5_0"] and vq.arm_tags(types.SimpleNamespace(**{**vars(A), "mode": "additive"}))
           == ["hi", "q4_1"] and vq.arm_tags(types.SimpleNamespace(**{**vars(A), "mid": "none"})) == ["hi", "q4_1"])
+    L = lambda **kw: vq.arm_tags(types.SimpleNamespace(**{**vars(A), **kw}))
+    check("arm tags: --low q5_1 drops the narrower q5_0 mid and IQ4_NL",
+          L(low="q5_1") == ["hi", "q5_1"] and L(low="q5_1", iq4nl=True) == ["hi", "q5_1"], L(low="q5_1", iq4nl=True))
+    check("arm tags: --low q5_0 --mid q5_1 keeps the wider mid; q4_1 low keeps IQ4_NL",
+          L(low="q5_0", mid="q5_1") == ["hi", "q5_0", "q5_1"] and L(iq4nl=True) == ["hi", "q4_1", "iq4_nl", "q5_0"])
     st.set("arms", {"arms": res, "low": "q4_1", "mid": "q5_0"})
 
     # 2. bytes, speed, assignment of a three-tier mix

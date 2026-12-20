@@ -2489,10 +2489,16 @@ def stage_q8diag(args, st, env, flags, affinity):
     st.set("q8diag", {"hi": h, "hi_f16": k})
 
 
+def low_type(args):
+    return getattr(args, "low", None) or LOW
+
+
 def arm_tags(args):
-    mid = getattr(args, "mid", "none")
-    return ["hi", LOW] + (["iq4_nl"] if getattr(args, "iq4nl", False) else []) + \
-        ([mid] if mid not in (None, "none") and getattr(args, "mode", "progressive") == "progressive" else [])
+    """the arms to build: all-high, all-low, IQ4_NL (only as a stand-in for a Q4_1 low type) and the --mid type (only
+    when it sits above the low type)"""
+    low, mid = low_type(args), getattr(args, "mid", "none")
+    use_mid = mid not in (None, "none") and getattr(args, "mode", "progressive") == "progressive" and BPW[mid] > BPW[low]
+    return ["hi", low] + (["iq4_nl"] if getattr(args, "iq4nl", False) and low == LOW else []) + ([mid] if use_mid else [])
 
 
 def build_arms(args, st):
@@ -2535,9 +2541,9 @@ def stage_arms(args, st, env, flags, affinity):
                 res[t]["bench"] = bench(args, env, flags, affinity, Path(res[t]["file"]), t)
                 st.set("arms_partial", res)
     res = {t: res[t] for t in tags}   # a Q4_0 arm from an older run is not carried over
-    low = LOW
+    low = low_type(args)
     if "iq4_nl" in res:   # IQ4_NL only when it costs no real speed and is better
-        nl, q = res["iq4_nl"], res[LOW]
+        nl, q = res["iq4_nl"], res[low]
         if nl["bench"]["tg"] >= (1 - args.iq4nl_tol / 100) * q["bench"]["tg"] and nl["kld"]["mean"] < q["kld"]["mean"]:
             low = "iq4_nl"
         log(f"low type: {low} (iq4_nl tg {nl['bench']['tg']:.1f} vs q4_1 {q['bench']['tg']:.1f}, "
@@ -3269,7 +3275,8 @@ def report(args, st):
     ind_s = ("---|---|" if has_ind else "") + ("---|---|" if has_tool else "")
     mid = al.get("mid")
     L = [f"# v100quant report: {Path(args.src).name}", "",
-         f"Low type: **{low}** (IQ4_NL only if its tg is within {args.iq4nl_tol}% of Q4_1 and its KLD lower). " +
+         f"Low type: **{low}**" + (f" (IQ4_NL only if its tg is within {args.iq4nl_tol}% of Q4_1 and its KLD lower). "
+                                    if low_type(args) == LOW else " (--low). ") +
          (f"Mid type: **{mid}** (its tg within {args.mid_tol}% of the low arm's). " if mid else "") + "High type: q8_0.", ""]
     if has_chat:
         L += [f"Chat = mean first-token KL of the reply over {n_chat} self-generated user turns (vs the source), flips = "
@@ -3529,6 +3536,9 @@ def main():
                    help="measure on this many GPU groups at once (auto: as many as hold the model; 1 = all GPUs, one job "
                         "at a time)")
     r.add_argument("--threads", type=int, default=36)
+    r.add_argument("--low", choices=["q4_1", "q5_0", "q5_1"], default=LOW,
+                   help="the low type of the mix, the all-low arm that grow raises to Q8_0 (default q4_1; IQ4_NL and "
+                        "--mid are only tried above it: IQ4_NL only for q4_1, --mid only if wider)")
     r.add_argument("--iq4nl", action=argparse.BooleanOptionalAction, default=True,
                    help="also build an all-IQ4_NL arm; it replaces Q4_1 as the low type only if no slower and better")
     r.add_argument("--iq4nl-tol", type=float, default=2.0, help="tg loss vs the Q4_1 arm that IQ4_NL may cost, percent")
