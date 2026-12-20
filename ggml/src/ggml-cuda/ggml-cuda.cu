@@ -11003,8 +11003,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 1;
     }
 
-    // the norms (and ropes) of the Q, K and V of one token, two or three of the fusions below with only views between
-    //   them, or after the first the plain SET_ROWS of a V into its cache: one launch
+    // the norms (and ropes) of the Q, K and V of one or more tokens, two or three of the fusions below with only views
+    //   between them, or after the first the plain SET_ROWS of a V into its cache: one launch
     if (node->op == GGML_OP_RMS_NORM) {
         static const bool no_norm_rope_multi = getenv("GGML_CUDA_NO_NORM_ROPE_MULTI") != nullptr;
         // the fusion at j as { rms_norm, mul, rope, set_rows } and its last node, else -1
@@ -11041,7 +11041,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (n->op == GGML_OP_RMS_NORM) {
                 end = match(j, segs[n_segs]);
             } else if (n_segs > 0 && n->op == GGML_OP_SET_ROWS && (n->flags & GGML_TENSOR_FLAG_COMPUTE) &&
-                    n->src[0]->type == GGML_TYPE_F32 && ggml_nrows(n->src[0]) == 1) {
+                    n->src[0]->type == GGML_TYPE_F32 && ggml_nrows(n->src[0]) == n->src[0]->ne[1]) {
                 segs[n_segs][0] = nullptr;
                 segs[n_segs][1] = nullptr;
                 segs[n_segs][2] = nullptr;
@@ -11289,6 +11289,26 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         gate.data = mul_a->data;
         gdn_gate_mul_mat_vec(*cuda_ctx, node->src[0], node->src[1], nullptr, &gate, &fusion_data);
         return 8;
+    }
+
+    // ... with the sigmoid of beta after it and only views between, when both are views of one projection (qwen35
+    //   ssm_beta_alpha): one launch. GGML_CUDA_NO_GATE_BETA_FUSION=1 runs the sigmoid apart.
+    if (node->op == GGML_OP_ADD && i + 3 < cgraph->n_nodes) {
+        static const bool no_gate_beta = getenv("GGML_CUDA_NO_GATE_BETA_FUSION") != nullptr;
+        int j = i + 3;
+        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            j++;
+        }
+        if (!no_gate_beta && j < cgraph->n_nodes &&
+                ggml_cuda_should_fuse_add_softplus_mul_sigmoid(node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[j])) {
+            const int idxs[4]    = { i, i + 1, i + 2, j };
+            const int outputs[2] = { i + 2, j };
+            const enum ggml_op ops[4] = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_UNARY };
+            if (ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, outputs, 2)) {
+                ggml_cuda_op_add_softplus_mul_sigmoid(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[j]);
+                return j - i;
+            }
+        }
     }
 
     // the gate of a gated delta net layer, softplus(alpha + dt) * a

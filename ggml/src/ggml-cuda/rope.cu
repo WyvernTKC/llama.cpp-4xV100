@@ -967,8 +967,8 @@ static __global__ void rms_norm_mul_rope_f32(
         blockIdx.x, blockIdx.y, blockIdx.z, gridDim.y);
 }
 
-// The arguments of rms_norm_mul_rope_f32 for the rows of one token of one fusion (f32 or f16 out, no rotation), a
-//   segment of rms_norm_mul_rope_multi; nrows 0: not one
+// The arguments of rms_norm_mul_rope_f32 for the rows of one fusion (f32 or f16 out, no rotation), a segment of
+//   rms_norm_mul_rope_multi: nrows rows in each of nchannels channels (the tokens); nrows 0: not one
 struct rms_norm_rope_seg {
     const float *   x;
     void *          dst;
@@ -993,42 +993,46 @@ struct rms_norm_rope_seg {
     bool            is_mrope, is_imrope;
     int             n_offs;
     int             nrows;
+    int             nchannels;
     ggml_type       dst_type;
 };
 
+// block b of a segment: the row b % nrows of the channel b / nrows, as block (row, channel) of rms_norm_mul_rope_f32
 template <typename D>
-static __device__ __forceinline__ void rms_norm_mul_rope_seg_row(const rms_norm_rope_seg & a, const int row) {
+static __device__ __forceinline__ void rms_norm_mul_rope_seg_row(const rms_norm_rope_seg & a, const int b) {
+    const int row     = b % a.nrows;
+    const int channel = b / a.nrows;
     if (a.freq_factors != nullptr) {
         rms_norm_mul_rope_row<256, true, D>(a.x, (D *) a.dst, a.ncols, a.s01, a.s02, a.s03, a.s1, a.s2, a.s3, a.has_norm,
             a.eps, a.mul, a.mul_s01, a.mul_s02, a.mul_s03, a.mul_ncols_packed, a.mul_nrows_packed, a.mul_nchannels_packed,
             a.mul_nsamples_packed, a.n_dims, a.pos, a.freq_scale, a.ext_factor, a.attn_factor, a.corr_dims, a.theta_scale,
             a.freq_factors, a.row_indices, a.set_rows_stride, a.is_neox, a.sections, a.is_mrope, a.is_imrope, a.n_offs,
-            0, 0.0f, row, 0, 0, 1);
+            0, 0.0f, row, channel, 0, a.nchannels);
     } else {
         rms_norm_mul_rope_row<256, false, D>(a.x, (D *) a.dst, a.ncols, a.s01, a.s02, a.s03, a.s1, a.s2, a.s3, a.has_norm,
             a.eps, a.mul, a.mul_s01, a.mul_s02, a.mul_s03, a.mul_ncols_packed, a.mul_nrows_packed, a.mul_nchannels_packed,
             a.mul_nsamples_packed, a.n_dims, a.pos, a.freq_scale, a.ext_factor, a.attn_factor, a.corr_dims, a.theta_scale,
             a.freq_factors, a.row_indices, a.set_rows_stride, a.is_neox, a.sections, a.is_mrope, a.is_imrope, a.n_offs,
-            0, 0.0f, row, 0, 0, 1);
+            0, 0.0f, row, channel, 0, a.nchannels);
     }
 }
 
-// The rows of two or three fusions of one token in one launch of 256 threads per block: the blocks of a0, then those
-//   of a1 and a2. Each block runs the row as rms_norm_mul_rope_f32 does.
+// The rows of two or three fusions in one launch of 256 threads per block: the blocks of a0, then those of a1 and a2.
+//   Each block runs the row as rms_norm_mul_rope_f32 does.
 template <typename D0, typename D1, typename D2>
 static __global__ void rms_norm_mul_rope_multi(const rms_norm_rope_seg a0, const rms_norm_rope_seg a1, const rms_norm_rope_seg a2) {
     ggml_cuda_pdl_lc();
-    int row = blockIdx.x;
-    if (row < a0.nrows) {
-        rms_norm_mul_rope_seg_row<D0>(a0, row);
+    int b = blockIdx.x;
+    if (b < a0.nrows*a0.nchannels) {
+        rms_norm_mul_rope_seg_row<D0>(a0, b);
         return;
     }
-    row -= a0.nrows;
-    if (row < a1.nrows) {
-        rms_norm_mul_rope_seg_row<D1>(a1, row);
+    b -= a0.nrows*a0.nchannels;
+    if (b < a1.nrows*a1.nchannels) {
+        rms_norm_mul_rope_seg_row<D1>(a1, b);
         return;
     }
-    rms_norm_mul_rope_seg_row<D2>(a2, row - a1.nrows);
+    rms_norm_mul_rope_seg_row<D2>(a2, b - a1.nrows*a1.nchannels);
 }
 
 template <typename D>
@@ -1232,9 +1236,17 @@ static void rms_norm_mul_rope_fused_impl(ggml_backend_cuda_context & ctx,
     if (seg != nullptr) {
         *seg = {};
         seg->dst_type = dst_type;
-        if (rows->ne[2] != 1 || rows->ne[3] != 1 || rot != nullptr || rows->ne[0] >= 1024 || rows->ne[0] % 2 != 0 ||
-                (dst_type != GGML_TYPE_F32 && dst_type != GGML_TYPE_F16)) {
+        // the tokens are the channels of the grid; a SET_ROWS alone stores a matrix of tokens, each the one row of a channel
+        const bool    store     = rms_norm == nullptr && rope == nullptr;
+        const int64_t nrows     = store ? 1           : rows->ne[1];
+        const int64_t nchannels = store ? rows->ne[1] : rows->ne[2];
+        if ((store && rows->ne[2] != 1) || rows->ne[3] != 1 || rot != nullptr || rows->ne[0] >= 1024 || rows->ne[0] % 2 != 0 ||
+                (dst_type != GGML_TYPE_F32 && dst_type != GGML_TYPE_F16) || nrows*nchannels > INT_MAX/4 ||
+                (set_rows != nullptr && ggml_nelements(set_rows->src[1]) != nchannels)) {
             return;
+        }
+        if (store) {
+            s02 = s01;
         }
         seg->x               = (const float *) x->data;
         seg->dst             = dst_d;
@@ -1270,7 +1282,8 @@ static void rms_norm_mul_rope_fused_impl(ggml_backend_cuda_context & ctx,
         seg->is_mrope        = is_mrope;
         seg->is_imrope       = is_imrope;
         seg->n_offs          = n_offs;
-        seg->nrows           = rows->ne[1];
+        seg->nrows           = nrows;
+        seg->nchannels       = nchannels;
         return;
     }
 
@@ -1325,7 +1338,7 @@ bool ggml_cuda_op_rms_norm_mul_rope_multi(ggml_backend_cuda_context & ctx, ggml_
     const bool h1 = segs[1].dst_type == GGML_TYPE_F16;
     const bool h2 = n == 3 ? segs[2].dst_type == GGML_TYPE_F16 : h1;
 
-    const dim3 blocks_num(segs[0].nrows + segs[1].nrows + segs[2].nrows, 1, 1);
+    const dim3 blocks_num(segs[0].nrows*segs[0].nchannels + segs[1].nrows*segs[1].nchannels + segs[2].nrows*segs[2].nchannels, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params(blocks_num, dim3(256, 1, 1), 32*sizeof(float), ctx.stream());
     if (h1 && h2) {
         ggml_cuda_kernel_launch(rms_norm_mul_rope_multi<float, half, half>, launch_params, segs[0], segs[1], segs[2]);

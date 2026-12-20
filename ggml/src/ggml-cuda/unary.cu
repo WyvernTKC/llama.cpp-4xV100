@@ -1144,6 +1144,118 @@ void ggml_cuda_op_add_softplus_mul(ggml_backend_cuda_context & ctx, ggml_tensor 
         k, init_fastdiv_values((uint32_t) add->ne[0]));
 }
 
+/* ... and the sigmoid of beta with it, when one projection makes alpha and beta (ssm_beta_alpha): both are views of its
+   rows, so at several tokens the rows of each sit a row of the projection apart. One launch instead of four at several
+   tokens (add, softplus and mul run apart there, as the add then reads strided rows) and two at one token. Each value is
+   the one its own kernel computes. */
+
+// t as rows of ne0 packed floats a constant s1 floats apart (s1 = ne0 when t is contiguous); false if it is not
+static bool ggml_cuda_f32_rows(const ggml_tensor * t, int64_t & ne0, int64_t & s1) {
+    if (t->type != GGML_TYPE_F32) {
+        return false;
+    }
+    int64_t n0     = 1;
+    int64_t nr     = 1;
+    size_t  row_nb = 0;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        if (t->ne[d] == 1) {
+            continue;
+        }
+        if (row_nb == 0) {
+            if (t->nb[d] == (size_t) n0*sizeof(float)) {
+                n0 *= t->ne[d];
+                continue;
+            }
+            if (t->nb[d] % sizeof(float) != 0 || t->nb[d] < (size_t) n0*sizeof(float)) {
+                return false;
+            }
+            row_nb = t->nb[d];
+            nr     = t->ne[d];
+            continue;
+        }
+        if (t->nb[d] != nr*row_nb) {
+            return false;
+        }
+        nr *= t->ne[d];
+    }
+    ne0 = n0;
+    s1  = row_nb == 0 ? n0 : (int64_t) (row_nb/sizeof(float));
+    return true;
+}
+
+static __global__ void add_softplus_mul_sigmoid_f32(
+        const float * x, const int64_t sx1, const uint3 x_ne0_packed, const float * bias, const float * scale,
+        const uint3 ne0_packed, float * gate, const int k_gate,
+        const float * b, const int64_t sb1, const uint3 b_ne0_packed, float * beta, const int k_beta) {
+    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+    if (i < k_gate) {
+        const uint2    rc = fast_div_modulo((uint32_t) i, x_ne0_packed);
+        const uint32_t i0 = fastmodulo((uint32_t) i, ne0_packed);
+        gate[i] = op_softplus(x[rc.x*sx1 + rc.y] + bias[i0]) * scale[i0];
+        return;
+    }
+    const int j = i - k_gate;
+    if (j < k_beta) {
+        const uint2 rc = fast_div_modulo((uint32_t) j, b_ne0_packed);
+        beta[j] = op_sigmoid(b[rc.x*sb1 + rc.y]);
+    }
+}
+
+bool ggml_cuda_should_fuse_add_softplus_mul_sigmoid(const ggml_tensor * add, const ggml_tensor * unary, const ggml_tensor * mul,
+        const ggml_tensor * sig) {
+    if (add->op != GGML_OP_ADD || unary->op != GGML_OP_UNARY || ggml_get_unary_op(unary) != GGML_UNARY_OP_SOFTPLUS ||
+            mul->op != GGML_OP_MUL || unary->src[0] != add || (mul->src[0] != unary && mul->src[1] != unary) ||
+            sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+    const int64_t ne0 = add->ne[0];
+    const ggml_tensor * scale = mul->src[0] == unary ? mul->src[1] : mul->src[0];
+    const ggml_tensor * x = ggml_are_same_shape(add->src[0], add) ? add->src[0] : add->src[1];
+    const ggml_tensor * bias = x == add->src[0] ? add->src[1] : add->src[0];
+    const ggml_tensor * b = sig->src[0];
+    int64_t x_ne0 = 0, x_s1 = 0, b_ne0 = 0, b_s1 = 0;
+    if (add->type != GGML_TYPE_F32 || unary->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(x, add) || !ggml_cuda_f32_rows(x, x_ne0, x_s1) || x_ne0 % ne0 != 0 ||
+            !ggml_cuda_f32_rows(b, b_ne0, b_s1) || !ggml_is_contiguous(add) || !ggml_is_contiguous(unary) ||
+            !ggml_are_same_shape(mul, add) || !ggml_is_contiguous(mul) || !ggml_is_contiguous(sig) ||
+            !ggml_cuda_is_f32_row(bias, ne0) || !ggml_cuda_is_f32_row(scale, ne0) ||
+            ggml_nelements(add) + ggml_nelements(sig) > INT_MAX) {
+        return false;
+    }
+    // the sigmoid runs first here, so it may not read what the add, softplus or mul make
+    for (const ggml_tensor * t = b; t != nullptr; t = t->view_src) {
+        if (t == add || t == unary || t == mul) {
+            return false;
+        }
+    }
+    // each output may sit on its own input element for element only: then the thread reads it before it writes it
+    const auto on_own_input = [](const ggml_tensor * out, const ggml_tensor * in, int64_t in_ne0, int64_t in_s1) {
+        return !ggml_cuda_tensors_overlap(out, in) || (out->data == in->data && in_s1 == in_ne0);
+    };
+    return on_own_input(mul, x, x_ne0, x_s1) && on_own_input(sig, b, b_ne0, b_s1) &&
+        !ggml_cuda_tensors_overlap(mul, b) && !ggml_cuda_tensors_overlap(sig, x) && !ggml_cuda_tensors_overlap(mul, sig) &&
+        !ggml_cuda_tensors_overlap(mul, bias) && !ggml_cuda_tensors_overlap(mul, scale) &&
+        !ggml_cuda_tensors_overlap(sig, bias) && !ggml_cuda_tensors_overlap(sig, scale);
+}
+
+void ggml_cuda_op_add_softplus_mul_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * unary, ggml_tensor * mul,
+        ggml_tensor * sig) {
+    const ggml_tensor * scale = mul->src[0] == unary ? mul->src[1] : mul->src[0];
+    const ggml_tensor * x     = ggml_are_same_shape(add->src[0], add) ? add->src[0] : add->src[1];
+    const ggml_tensor * bias  = x == add->src[0] ? add->src[1] : add->src[0];
+    const ggml_tensor * b     = sig->src[0];
+    int64_t x_ne0 = 0, x_s1 = 0, b_ne0 = 0, b_s1 = 0;
+    GGML_ASSERT(ggml_cuda_f32_rows(x, x_ne0, x_s1) && ggml_cuda_f32_rows(b, b_ne0, b_s1));
+
+    const int k_gate = (int) ggml_nelements(mul);
+    const int k_beta = (int) ggml_nelements(sig);
+    const int num_blocks = (k_gate + k_beta + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+    add_softplus_mul_sigmoid_f32<<<num_blocks, CUDA_NEG_BLOCK_SIZE, 0, ctx.stream()>>>(
+        (const float *) x->data, x_s1, init_fastdiv_values((uint32_t) x_ne0), (const float *) bias->data,
+        (const float *) scale->data, init_fastdiv_values((uint32_t) add->ne[0]), (float *) mul->data, k_gate,
+        (const float *) b->data, b_s1, init_fastdiv_values((uint32_t) b_ne0), (float *) sig->data, k_beta);
+}
+
 /* fused relu + sqr */
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {

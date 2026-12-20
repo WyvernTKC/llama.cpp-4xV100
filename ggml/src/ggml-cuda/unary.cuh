@@ -69,6 +69,11 @@ void ggml_cuda_op_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_should_fuse_add_softplus_mul(const ggml_tensor * add, const ggml_tensor * unary, const ggml_tensor * mul);
 void ggml_cuda_op_add_softplus_mul(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * unary, ggml_tensor * mul);
 
+bool ggml_cuda_should_fuse_add_softplus_mul_sigmoid(const ggml_tensor * add, const ggml_tensor * unary, const ggml_tensor * mul,
+        const ggml_tensor * sig);
+void ggml_cuda_op_add_softplus_mul_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * unary, ggml_tensor * mul,
+        ggml_tensor * sig);
+
 void ggml_cuda_op_elu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_floor(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

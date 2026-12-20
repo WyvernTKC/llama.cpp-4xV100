@@ -1107,6 +1107,68 @@ struct test_add_softplus_mul : public test_case {
     }
 };
 
+// The gate and beta of a gated delta net layer as qwen35 builds them: softplus(alpha + dt) * a, a reshape, then
+//   sigmoid(beta); with merged both are views of the rows of one projection [2*H, T] (ssm_beta_alpha), else each the
+//   reshape of a projection of its own
+struct test_gdn_gate_beta : public test_case {
+    const int64_t H;
+    const int64_t T;
+    const bool    merged;
+
+    ggml_tensor * g_out = nullptr;
+    ggml_tensor * b_out = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDN_GATE_BETA";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { g_out, b_out }; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(H, T, merged);
+    }
+
+    test_gdn_gate_beta(int64_t H = 12, int64_t T = 5, bool merged = true)
+        : H(H), T(T), merged(merged) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor * a  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor * alpha;
+        ggml_tensor * beta;
+        if (merged) {
+            ggml_tensor * ba = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*H, T);
+            ggml_set_name(ba, "ba");
+            beta  = ggml_view_4d(ctx, ba, 1, H, T, 1, ggml_element_size(ba), ba->nb[1], ba->nb[1]*T, 0);
+            alpha = ggml_view_3d(ctx, ba, H, T, 1, ba->nb[1], ba->nb[1]*T, ggml_row_size(ba->type, H));
+        } else {
+            beta  = ggml_reshape_4d(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T), 1, H, T, 1);
+            alpha = ggml_reshape_3d(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T), H, T, 1);
+        }
+        g_out = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
+        ggml_set_name(g_out, "g_out");
+        ggml_tensor * g4 = ggml_reshape_4d(ctx, g_out, 1, H, T, 1);
+        b_out = ggml_sigmoid(ctx, beta);
+        ggml_set_name(b_out, "b_out");
+        if (mode == MODE_TEST) {
+            ggml_build_forward_expand(gf, g4);
+            ggml_build_forward_expand(gf, b_out);
+        }
+        // one output that reads both, so that each is computed whatever graph is built
+        return ggml_add(ctx, g4, b_out);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        // around the softplus threshold of 20, small values and both tails of the sigmoid
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -25.0f, 25.0f);
+        }
+    }
+};
+
 // GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_ADD (+ GGML_OP_MUL)
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
@@ -7786,9 +7848,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             }
         }
     }
-    // the norms and ropes of the Q, K and V of a token in one launch: gemma4 (neox, freq factors, a plain V norm), qwen35
-    //   (imrope over 64 of 256, no V norm), an f32 cache, and a quantized cache that keeps them apart
-    for (int64_t nb : { 1, 2 }) {
+    // the norms and ropes of the Q, K and V of one or more tokens in one launch: gemma4 (neox, freq factors, a plain V
+    //   norm), qwen35 (imrope over 64 of 256, no V norm), an f32 cache, and a quantized cache that keeps them apart; 5 and
+    //   8 tokens as the qwen35 MTP verify batch
+    for (int64_t nb : { 1, 2, 5, 8 }) {
         test_cases.emplace_back(new test_qkv_norm_rope(256, 8, 4, nb, GGML_ROPE_TYPE_NEOX,   256, false, true,  GGML_TYPE_F16));
         test_cases.emplace_back(new test_qkv_norm_rope(512, 8, 1, nb, GGML_ROPE_TYPE_NEOX,   128, true,  true,  GGML_TYPE_F16));
         test_cases.emplace_back(new test_qkv_norm_rope(256, 6, 1, nb, GGML_ROPE_TYPE_IMROPE,  64, false, false, GGML_TYPE_F16));
@@ -8732,6 +8795,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (int64_t n_tokens : {1, 6, 37}) {
         test_cases.emplace_back(new test_add_softplus_mul({48, n_tokens, 1, 1}));
         test_cases.emplace_back(new test_add_softplus_mul({12, n_tokens, 2, 1}));
+    }
+    // the gate and beta of one projection in one launch, at one token and the MTP verify batches; and of two
+    for (int64_t n_tokens : {1, 2, 5, 8, 37}) {
+        test_cases.emplace_back(new test_gdn_gate_beta(12, n_tokens, true));
+        test_cases.emplace_back(new test_gdn_gate_beta(48, n_tokens, true));
+        test_cases.emplace_back(new test_gdn_gate_beta(12, n_tokens, false));
     }
     // the rollback conv windows: 6 slots at 6 tokens, 2 at 1, more than one launch holds, and overlapping slots
     test_cases.emplace_back(new test_cpy_run(3, 2560, 6, 6));
