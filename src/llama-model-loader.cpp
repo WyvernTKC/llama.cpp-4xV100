@@ -1921,7 +1921,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     };
 
     // repeated kv heads: the file holds the K/V weights with every head once, the head dim is their last one
+    //   (only in attention layers: the k/v projections of a recurrent layer, e.g. NemoChonk's delta net, have no kv head)
     const bool is_kv_rep = hparams.n_head_kv_rep > 1 && tn.bid >= 0 && tn.suffix != nullptr &&
+        hparams.n_head_kv(tn.bid) > 0 &&
         (tn.tensor == LLM_TENSOR_ATTN_K || tn.tensor == LLM_TENSOR_ATTN_V) &&
         (strcmp(tn.suffix, "weight") == 0 || strcmp(tn.suffix, "bias") == 0);
     const kv_rep_info kv_rep_cur = {

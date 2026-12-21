@@ -2668,6 +2668,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_derive_split_state
         if (src_ss[0].axis == src_ss[1].axis && src_ss[0].axis != concat_axis) {
             return src_ss[0];
         }
+        // both split along the concat axis: every device concatenates its own slices, [slice of src0 | slice of src1],
+        //   which is the segmented layout of a weight split in the same segments (NemoChonk's [q|k|v] projections into
+        //   its conv); the sizes follow from the srcs' ratio, which calculate_split_state checks is the same for both
+        if (src_ss[0].axis == concat_axis && src_ss[1].axis == concat_axis) {
+            return {concat_axis, {0}, {1}, 1};
+        }
         return handle_generic(src_ss, /*scalar_only =*/ true);
     };
 
@@ -2948,9 +2954,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_derive_split_state
     };
 
     auto handle_set_rows = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
-        GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_1);
-        GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
-        GGML_ASSERT(split_states_equal(src_ss[0], src_ss[2]));
+        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_1 || src_ss[1].axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
+                !split_states_equal(src_ss[0], src_ss[2])) {
+            handle_generic(src_ss, /*scalar_only =*/ true); // names the srcs
+            GGML_ABORT("unsupported SET_ROWS split for %s", tensor->name);
+        }
         return src_ss[0];
     };
 

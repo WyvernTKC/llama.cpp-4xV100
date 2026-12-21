@@ -1736,8 +1736,6 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_CLEF_OMNI:
         case LLM_ARCH_CLEF2: // b13298 (#34533), not built: see llama_model_mapping
         case LLM_ARCH_VLLM_DECISION2:
-        // b13526 (#35028): Householder delta-net state, sparse attention through its own top-k mask, MTP; no split rules, not validated under -sm tensor
-        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_KIMI_K31:
         // b12767 (#32176): KDA conv states through the shared build_kda_conv1d (flat state views), no split rule for ssm_rda
         case LLM_ARCH_RAON1_MINI:

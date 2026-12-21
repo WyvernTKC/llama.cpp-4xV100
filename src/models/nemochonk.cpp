@@ -370,6 +370,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
             mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
     cb(scores, "indexer_score", il);
     auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
+    if (cparams.split_tensor) {
+        // under -sm tensor a prefill indexer scores a slice of the tokens per device (handle_lightning_indexer in the
+        //   meta backend), but every device needs all rows for the mask: gather the token-major flattening
+        const int64_t top_k = indices->ne[0];
+        auto * flat = ggml_cont(ctx0, ggml_reshape_2d(ctx0, indices, top_k*indices->ne[1], indices->ne[3]));
+        flat->flags |= GGML_TENSOR_FLAG_MIRRORED;
+        indices = ggml_reshape_4d(ctx0, flat, top_k, indices->ne[1], 1, indices->ne[3]);
+    }
     cb(indices, "indexer_top_k", il);
     return build_top_k_mask(mask, indices, il);
 }
@@ -391,14 +399,35 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
 
+    // -sm tensor splits the heads: there every step is its own view with the heads right below the tokens, which the
+    //   meta backend maps to each device's heads of [q|k|v], and the steps are concatenated
+    const bool split = cparams.split_tensor;
     auto part = [&](int64_t offset, int64_t width, int64_t steps) {
-        return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
-                width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
+        if (!split) {
+            return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
+                    width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
+        }
+        ggml_tensor * cur = nullptr;
+        for (int64_t i = 0; i < steps; ++i) {
+            auto * step = ggml_view_4d(ctx0, mixed, width, h, 1, n_tokens,
+                    width*mixed->nb[0], mixed->nb[1], mixed->nb[1], (offset + i*width*h)*mixed->nb[0]);
+            cur = cur ? ggml_concat(ctx0, cur, step, 2) : step;
+        }
+        return cur;
     };
     auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
     auto * value = part(h*d*(1 + r), v, r);
-    auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
+    auto * beta = build_lora_mm(l.ssm_beta, x);
+    if (split) {
+        // [r][h] per token, the same way: each step a view, concatenated to [h, r, n_tokens]
+        auto * all = beta;
+        for (int64_t i = 0; i < r; ++i) {
+            auto * step = ggml_view_3d(ctx0, all, h, 1, n_tokens, all->nb[1], all->nb[1], i*h*all->nb[0]);
+            beta = i ? ggml_concat(ctx0, beta, step, 1) : step;
+        }
+    }
+    beta = ggml_sigmoid(ctx0, beta);
     auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
     g = ggml_mul(ctx0, g, l.ssm_a);
     if (hparams.ssm_decay_min < 0.0f) {
@@ -419,7 +448,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, value, d, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
-    out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
+    if (split) {
+        // the last step of every token, [v, h, 1, n_tokens] with the heads right below the steps
+        out = ggml_reshape_4d(ctx0, out, d, h, r, n_tokens);
+        out = ggml_view_4d(ctx0, out, v, h, 1, n_tokens, out->nb[1], out->nb[2], out->nb[3], (r - 1)*out->nb[2]);
+    } else {
+        out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
+    }
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);

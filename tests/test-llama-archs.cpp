@@ -421,6 +421,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_ff   = 192;
     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
         n_layer = 3;
+    } else if (arch == LLM_ARCH_NEMOCHONK) {
+        // 8 delta-net heads and 8 attention heads of 64, so that -sm tensor gives every device whole heads of both
+        n_embd = 512;
+        n_head = 8;
     } else if (arch == LLM_ARCH_METIS16) {
         n_layer = 4; // 2 passes over 2 physical layers, one attention and one Mamba-2
     } else if (arch == LLM_ARCH_CHAMELEON) {
@@ -1079,7 +1083,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     const bool ssm_grouped = arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE ||
         arch == LLM_ARCH_MAMBA2 || arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_GRANITE_HYBRID;
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        ssm_grouped || gdn_qwen ? uint32_t(8) : n_head);
-    ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 :
+    ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : arch == LLM_ARCH_NEMOCHONK ? n_head :
                                                     uint32_t(ssm_mamba1 ? 1 : (ssm_grouped || gdn_qwen ? 4 : 2)));
     if (arch == LLM_ARCH_NEMOCHONK) {
         std::vector<uint32_t> kv(n_layer), ff(n_layer), ff_exp(n_layer);
