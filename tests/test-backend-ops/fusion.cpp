@@ -4288,6 +4288,7 @@ struct test_gdn_prologue : public test_case {
     const bool    merged; // beta and alpha are the rows of one matmul
 
     const ggml_type type_conv; // type of the conv output, so of q, k and v
+    const int       pend_cell; // >= 0: the pending rows are GET_ROWS of that cell of the caches, as build_rs gathers them
 
     static constexpr int64_t S      = 128;
     static constexpr int64_t n_pend = 4;
@@ -4307,12 +4308,18 @@ struct test_gdn_prologue : public test_case {
         if (type_conv != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type_conv);
         }
+        if (pend_cell >= 0) {
+            s += "," + VAR_TO_STR(pend_cell);
+        }
         return s;
     }
 
     test_gdn_prologue(int64_t head_count = 2, int v_repeat = 2, int64_t n_seq_tokens = 4, int64_t n_seqs = 1, bool replay = true, bool keep = true, bool merged = false,
-            ggml_type type_conv = GGML_TYPE_F32)
-        : head_count(head_count), v_repeat(v_repeat), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), replay(replay), keep(keep), merged(merged), type_conv(type_conv) {}
+            ggml_type type_conv = GGML_TYPE_F32, int pend_cell = -1)
+        : head_count(head_count), v_repeat(v_repeat), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), replay(replay), keep(keep), merged(merged), type_conv(type_conv),
+          pend_cell(pend_cell) {
+        GGML_ASSERT(pend_cell < 0 || (replay && n_seqs == 1));
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         verify.clear();
@@ -4343,6 +4350,28 @@ struct test_gdn_prologue : public test_case {
         ggml_set_name(pgb,   "pend_gb");
         ggml_set_name(n_rep, "n_rep");
         ggml_set_name(cs,    "cache_s");
+        ggml_set_name(spk,   "cache_pk");
+        ggml_set_name(spv,   "cache_pv");
+        ggml_set_name(spgb,  "cache_pgb");
+
+        // the pending rows of the cell pend_cell, which the stores below write when it is 1: GET_ROWS, a view of the rows of
+        //   the ubatch, the cpy of the extra states (no rows here), as build_rs with gathered
+        if (pend_cell >= 0) {
+            ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+            ggml_set_name(ids, "pend_ids");
+            const auto gather = [&](ggml_tensor * cache, const ggml_tensor * like) {
+                ggml_tensor * all = ggml_get_rows(ctx, cache, ids);
+                ggml_tensor * ext = ggml_cpy(ctx, ggml_view_2d(ctx, all, all->ne[0], 0, all->nb[1], n_seqs*all->nb[1]),
+                                                  ggml_view_2d(ctx, cache, cache->ne[0], 0, cache->nb[1], (1 + n_seqs)*cache->nb[1]));
+                if (gf) {
+                    ggml_build_forward_expand(gf, ext);
+                }
+                return ggml_reshape_4d(ctx, ggml_view_2d(ctx, all, all->ne[0], n_seqs, all->nb[1], 0), like->ne[0], like->ne[1], like->ne[2], n_seqs);
+            };
+            pk  = gather(spk,  pk);
+            pv  = gather(spv,  pv);
+            pgb = gather(spgb, pgb);
+        }
 
         const size_t row = ggml_row_size(conv->type, S);
 
@@ -4427,7 +4456,10 @@ struct test_gdn_prologue : public test_case {
                     data[i] = std::uniform_int_distribution<int32_t>(1, n_pend)(rng);
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
-            } else if (strcmp(t->name, "pend_k") == 0) {
+            } else if (strcmp(t->name, "pend_ids") == 0) {
+                const int32_t cell = pend_cell;
+                ggml_backend_tensor_set(t, &cell, 0, sizeof(int32_t));
+            } else if (strcmp(t->name, "pend_k") == 0 || strcmp(t->name, "cache_pk") == 0) {
                 // unit rows, as the l2 norm leaves them
                 std::vector<float> data(ggml_nelements(t));
                 std::uniform_real_distribution<float> u(-1.0f, 1.0f);
@@ -4437,7 +4469,7 @@ struct test_gdn_prologue : public test_case {
                     for (int64_t j = 0; j < S; ++j) { data[i*S + j] /= sqrtf(n2); }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
-            } else if (strcmp(t->name, "pend_gb") == 0) {
+            } else if (strcmp(t->name, "pend_gb") == 0 || strcmp(t->name, "cache_pgb") == 0) {
                 // the gates < 0, then the betas in [0, 1]
                 std::vector<float> data(ggml_nelements(t));
                 std::uniform_real_distribution<float> u(0.0f, 1.0f);
@@ -8710,6 +8742,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gdn_prologue(16, 3, 65, 1, false, false, false));
     // BF16 q, k, v: the prologue is not fused, the stores are
     test_cases.emplace_back(new test_gdn_prologue(16, 2,  4, 1, true,  true,  false, GGML_TYPE_BF16));
+    // the pending rows read in place: from the cell the new inputs are stored into, from another one; 1 token, more
+    //   tokens than pending rows (the stores then run apart), 12 heads on 4 k heads (a quarter of Quokka)
+    test_cases.emplace_back(new test_gdn_prologue(16, 3,  4, 1, true,  true,  false, GGML_TYPE_F32, 1));
+    test_cases.emplace_back(new test_gdn_prologue(4,  3,  5, 1, true,  true,  true,  GGML_TYPE_F32, 1));
+    test_cases.emplace_back(new test_gdn_prologue(4,  3,  2, 1, true,  true,  true,  GGML_TYPE_F32, 1));
+    test_cases.emplace_back(new test_gdn_prologue(2,  2,  4, 1, true,  true,  false, GGML_TYPE_F32, 0));
+    test_cases.emplace_back(new test_gdn_prologue(16, 3,  1, 1, true,  false, false, GGML_TYPE_F32, 1));
+    test_cases.emplace_back(new test_gdn_prologue(4,  3,  6, 1, true,  false, true,  GGML_TYPE_F32, 1));
+    test_cases.emplace_back(new test_gdn_prologue(8,  2,  3, 1, true,  true,  false, GGML_TYPE_F32, 1));
 
     // gdn + cache cpy fusion
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1));

@@ -31,6 +31,14 @@ struct ggml_cuda_gated_delta_net_gather {
     const int32_t * ids        = nullptr; // cache row of each sequence
     int64_t         row_stride = 0;       // floats between cache rows
     float         * pre        = nullptr; // rollback slot that gets the start state, or nullptr
+
+    // replay of one sequence: the pending k, v and gates + betas read in their cache rows, pend_ids[0] (the GET_ROWS of
+    //   build_recurrent_attn_replay do not run); owners (block_flags + GGML_CUDA_GDN_OWNERS) when the kernel also stores
+    //   the new inputs into the pending rows, which can be the rows it reads
+    const float   * pend[3]     = {};
+    const int32_t * pend_ids    = nullptr;
+    int64_t         pend_row[3] = {}; // floats between cache rows
+    unsigned int  * owners      = nullptr;
 };
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

@@ -158,7 +158,11 @@ static __device__ __forceinline__ void ggml_cuda_syncwarp() {
 //   GGML_CUDA_Q8_1_GROUP_COUNT groups of 32 rows
 #define GGML_CUDA_Q8_1_GROUP_COUNT   512
 #define GGML_CUDA_Q8_1_SLOTS         (GGML_CUDA_ROW_SPLIT_MT_SLOTS + GGML_CUDA_ROW_SPLIT_MT_ROWS*64*4)
-#define GGML_CUDA_BLOCK_FLAGS        (GGML_CUDA_Q8_1_SLOTS + 2*32*GGML_CUDA_Q8_1_GROUP_COUNT)
+// a replaying gated delta net that reads the pending inputs in their cache rows (ggml_cuda_gated_delta_net_gather::pend):
+//   per k head, then per head, the count of the blocks done reading them, for the last one to store the new inputs
+#define GGML_CUDA_GDN_OWNER_HEADS    512
+#define GGML_CUDA_GDN_OWNERS         (GGML_CUDA_Q8_1_SLOTS + 2*32*GGML_CUDA_Q8_1_GROUP_COUNT)
+#define GGML_CUDA_BLOCK_FLAGS        (GGML_CUDA_GDN_OWNERS + 2*GGML_CUDA_GDN_OWNER_HEADS)
 static_assert(GGML_CUDA_Q8_1_SLOTS % 2 == 0, "the q8_1 slots are 64-bit");
 
 [[noreturn]]

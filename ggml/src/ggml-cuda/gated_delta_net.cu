@@ -67,6 +67,12 @@ struct gdn_replay_args {
     int             n_pend;
     bool            keep;  // write the state after the replay, not the final one
 
+    // optional: the pending rows of each sequence in the cache, row p_ids[seq] (p_row floats apart), not gathered; then
+    //   with the fused stores the counts of the blocks done reading them (GGML_CUDA_GDN_OWNERS)
+    const int32_t * p_ids;
+    int64_t         p_row[3];
+    unsigned int *  owners;
+
     // optional: store the k, v, g, beta inputs of the new tokens (fused cpys)
     float *         st[4];
     int64_t         st2[4]; // token stride in floats
@@ -155,11 +161,18 @@ gated_delta_net_cuda(const float * q,
         }
     }
 
+    // the block that stores the k of its k head and the gate and beta of its head into the pending rows (the fused cpys):
+    //   the first column block of the first head that reads them, or, when the kernel reads the pending rows in place,
+    //   the last of their readers to be done with them
+    bool own_k  = blockIdx.z == 0 && h_idx < neqk1_magic.z;
+    bool own_gb = blockIdx.z == 0;
+
     if constexpr (replay) {
         const int     n_r = rep.n_rep[sequence];
-        const float * pk  = rep.pk  + sequence * rep.sk3 + iq1   * rep.sk1;
-        const float * pv  = rep.pv  + sequence * rep.sv3 + h_idx * rep.sv1;
-        const float * pgb = rep.pgb + sequence * rep.sg3 + h_idx * rep.sg1;
+        const int64_t c   = rep.p_ids ? (int64_t) rep.p_ids[sequence] : 0;
+        const float * pk  = rep.pk  + (rep.p_ids ? c * rep.p_row[0] : sequence * rep.sk3) + iq1   * rep.sk1;
+        const float * pv  = rep.pv  + (rep.p_ids ? c * rep.p_row[1] : sequence * rep.sv3) + h_idx * rep.sv1;
+        const float * pgb = rep.pgb + (rep.p_ids ? c * rep.p_row[2] : sequence * rep.sg3) + h_idx * rep.sg1;
 
         // the pending k was stored after its l2 norm (the fused stores below store the normalized k_reg)
         for (int t = 0; t < n_r; t++) {
@@ -201,6 +214,34 @@ gated_delta_net_cuda(const float * q,
                 state[col * S_v + r * lanes_per_col + lane_in_col] = s_shard[r];
             }
         }
+
+        // every value of the pending rows this block reads has been used above; a block's ticket is taken after all its
+        //   threads are done, so the block with the last ticket of a k head (all column blocks of the heads that read it)
+        //   or of a head (its column blocks) writes after every read of the rows it writes. It resets the count for the
+        //   next launch, which no block of this one takes again
+        if (rep.owners != nullptr) {
+            __shared__ unsigned int own[2];
+            __syncthreads();
+            if (threadIdx.x == 0 && threadIdx.y == 0) {
+                const uint32_t H_k   = neqk1_magic.z;
+                const uint32_t n_k   = ((uint32_t) H - 1 - iq1) / H_k + 1; // heads that read the k head iq1
+                unsigned int * cnt_k = rep.owners + sequence * H_k + iq1;
+                unsigned int * cnt_g = rep.owners + GGML_CUDA_GDN_OWNER_HEADS + sequence * H + h_idx;
+                __threadfence();
+                own[0] = atomicAdd(cnt_k, 1u) == n_k * gridDim.z - 1;
+                own[1] = atomicAdd(cnt_g, 1u) == gridDim.z - 1;
+                if (own[0]) {
+                    atomicExch(cnt_k, 0u);
+                }
+                if (own[1]) {
+                    atomicExch(cnt_g, 0u);
+                }
+                __threadfence();
+            }
+            __syncthreads();
+            own_k  = own[0] != 0;
+            own_gb = own[1] != 0;
+        }
     }
 
     for (int t = 0; t < n_tokens; t++) {
@@ -232,9 +273,9 @@ gated_delta_net_cuda(const float * q,
         if constexpr (replay && !KDA) {
             if (rep.st[0] != nullptr) {
                 // keep the inputs of this token pending (k after its norm): one CTA per k head writes k, each column its v
-                const bool first = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
-                if (first && h_idx < neqk1_magic.z) {
-                    float * dk = rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * S_v;
+                const bool first = threadIdx.y == 0 && col_in_warp == 0;
+                if (first && own_k) {
+                    float * dk = rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + iq1 * S_v;
 #pragma unroll
                     for (int r = 0; r < rows_per_lane; r++) {
                         dk[r * lanes_per_col + lane_in_col] = k_reg[r];
@@ -243,7 +284,7 @@ gated_delta_net_cuda(const float * q,
                 if (lane_in_col == 0) {
                     rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * S_v + col] = v_t[col];
                 }
-                if (first && lane_in_col == 0) {
+                if (first && own_gb && lane_in_col == 0) {
                     rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = *g_t;
                     rep.st[3][sequence * rep.st3[3] + t * rep.st2[3] + h_idx] = beta_val;
                 }
@@ -476,7 +517,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     const float * b_d = (const float *) src_beta->data;
 
     // gathered, src_state is not computed: the kernel reads the cache rows itself
-    const float * s_d   = gather ? gather->states : (const float *) src_state->data;
+    const float * s_d   = gather && gather->states ? gather->states : (const float *) src_state->data;
     float *       dst_d = (float *) dst->data;
 
     GGML_ASSERT(ggml_is_contiguous_rows(src_q));
@@ -550,6 +591,20 @@ static void ggml_cuda_op_gated_delta_net_impl(
                 rep.st2[i] = cache->in_nb2[i];
                 rep.st3[i] = cache->in_nb3[i];
             }
+        }
+        // the GET_ROWS of the pending rows did not run (ggml_cuda_gdn_pend_fusion): the kernel reads the cache rows, with
+        //   the same layout within a row
+        if (gather_args.pend_ids != nullptr) {
+            GGML_ASSERT(n_seqs == 1 && H <= GGML_CUDA_GDN_OWNER_HEADS && neqk1 <= GGML_CUDA_GDN_OWNER_HEADS);
+            rep.pk    = gather_args.pend[0];
+            rep.pv    = gather_args.pend[1];
+            rep.pgb   = gather_args.pend[2];
+            rep.p_ids = gather_args.pend_ids;
+            for (int i = 0; i < 3; ++i) {
+                rep.p_row[i] = gather_args.pend_row[i];
+            }
+            rep.owners = rep.st[0] != nullptr ? gather_args.owners : nullptr;
+            GGML_ASSERT(rep.st[0] == nullptr || rep.owners != nullptr);
         }
     }
 

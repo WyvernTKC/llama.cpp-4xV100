@@ -5185,7 +5185,81 @@ static int ggml_cuda_gdn_gather_fusion(
     return extra;
 }
 
-// whether the GET_ROWS at gr_idx is the state gather of a gated delta net that reads the cache itself
+// build_recurrent_attn_replay gathers the pending k, v and gates + betas of its cells (build_rs) into copies that only the
+//   gated delta net reads, as the net may store the inputs of the new tokens into those rows while it replays them. With
+//   one sequence the kernel reads the cache rows itself, and the last block to read a row stores into it
+//   (GGML_CUDA_GDN_OWNERS), so the three GET_ROWS do not run. Only with the snapshot cpy fusion, which runs the net in
+//   ggml_cuda_try_fuse. GGML_CUDA_NO_GDN_PEND_FOLD=1 keeps the gathers.
+static bool ggml_cuda_gdn_pend_fusion(
+        ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int gdn_idx, ggml_cuda_gated_delta_net_gather & gather) {
+    static const bool disabled = getenv("GGML_CUDA_NO_GDN_PEND_FOLD") != nullptr;
+    const ggml_tensor * gdn = cgraph->nodes[gdn_idx];
+    if (disabled || gdn->op != GGML_OP_GATED_DELTA_NET || gdn->src[6] == nullptr || gdn->src[7] == nullptr ||
+            gdn->src[8] == nullptr || gdn->src[2]->ne[3] != 1 || gdn->src[2]->ne[1] > GGML_CUDA_GDN_OWNER_HEADS ||
+            gdn->src[1]->ne[1] > GGML_CUDA_GDN_OWNER_HEADS || !cuda_ctx->stream_context().concurrent_events.empty()) {
+        return false;
+    }
+
+    const float *       base[3];
+    int64_t             row[3];
+    const ggml_tensor * ids = nullptr;
+    for (int i = 0; i < 3; ++i) {
+        // the net reads the GET_ROWS output, a row of the layout of a cache row, through views and reshapes only
+        const ggml_tensor * p  = gdn->src[6 + i];
+        const ggml_tensor * gr = p;
+        while (gr->op == GGML_OP_RESHAPE || (gr->op == GGML_OP_VIEW && gr->view_offs == 0)) {
+            if (ggml_cuda_graph_use_count(cgraph, gr) != 1 || (gr->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                return false;
+            }
+            gr = gr->src[0];
+        }
+        if (gr->op != GGML_OP_GET_ROWS || gr->type != GGML_TYPE_F32 || (gr->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                ggml_nrows(gr) != 1 || !ggml_is_contiguous(gr) || !ggml_is_contiguous(p) || ggml_nelements(p) != gr->ne[0]) {
+            return false;
+        }
+        const ggml_tensor * rows = gr->src[0];
+        const ggml_tensor * gids = gr->src[1];
+        if (rows->type != GGML_TYPE_F32 || rows->ne[0] != gr->ne[0] || rows->nb[0] != sizeof(float) ||
+                rows->nb[1] % sizeof(float) != 0 || rows->ne[2] != 1 || rows->ne[3] != 1 || rows->data == nullptr ||
+                gids->type != GGML_TYPE_I32 || ggml_nelements(gids) != 1 || gids->data == nullptr ||
+                (ids != nullptr && gids->data != ids->data)) {
+            return false;
+        }
+        ids = gids;
+
+        // its only reader that reads data is the net (build_rs views the extra states of no rows too), and the kernel
+        //   reads the cache and the ids when the net runs, so no node from the GET_ROWS to the net may write them
+        int gr_idx = -1;
+        for (int j = gdn_idx - 1; j >= 0 && j >= gdn_idx - 256; j--) {
+            if (cgraph->nodes[j] == gr) {
+                gr_idx = j;
+                break;
+            }
+        }
+        if (gr_idx < 0 || ggml_cuda_graph_use_count_skip_empty_views(cgraph, gr_idx, gdn_idx) != 1) {
+            return false;
+        }
+        for (int j = gr_idx + 1; j < gdn_idx; j++) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            if (!ggml_is_empty(n) && !ggml_op_is_empty(n->op) && (ggml_cuda_tensors_overlap(n, rows) || ggml_cuda_tensors_overlap(n, gids))) {
+                return false;
+            }
+        }
+        base[i] = (const float *) rows->data;
+        row[i]  = (int64_t) (rows->nb[1] / sizeof(float));
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        gather.pend[i]     = base[i];
+        gather.pend_row[i] = row[i];
+    }
+    gather.pend_ids = (const int32_t *) ids->data;
+    gather.owners   = cuda_ctx->block_flags_get() + GGML_CUDA_GDN_OWNERS;
+    return true;
+}
+
+// whether the GET_ROWS at gr_idx is the state gather of a gated delta net, or one of its pending rows, that reads the cache
+//   itself
 static bool ggml_cuda_gdn_gather_is_folded(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int gr_idx) {
     static const bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
     if (disable_fusion) {
@@ -5201,13 +5275,23 @@ static bool ggml_cuda_gdn_gather_is_folded(ggml_backend_cuda_context * cuda_ctx,
         while (s != gr && (s->op == GGML_OP_RESHAPE || (s->op == GGML_OP_VIEW && s->view_offs == 0))) {
             s = s->src[0];
         }
-        if (s != gr) {
-            continue;
+        if (s == gr) {
+            ggml_cuda_gated_delta_net_fused_cache cache;
+            ggml_cuda_gated_delta_net_gather      gather;
+            const int skip_cache = ggml_cuda_try_gdn_cache_fusion(cgraph, j, cache);
+            return skip_cache > 0 && ggml_cuda_gdn_gather_fusion(cuda_ctx, cgraph, j, skip_cache, gather) >= 0;
         }
-        ggml_cuda_gated_delta_net_fused_cache cache;
-        ggml_cuda_gated_delta_net_gather      gather;
-        const int skip_cache = ggml_cuda_try_gdn_cache_fusion(cgraph, j, cache);
-        return skip_cache > 0 && ggml_cuda_gdn_gather_fusion(cuda_ctx, cgraph, j, skip_cache, gather) >= 0;
+        for (int k = 6; k <= 8 && gdn->src[k] != nullptr; k++) {
+            const ggml_tensor * p = gdn->src[k];
+            while (p != gr && (p->op == GGML_OP_RESHAPE || (p->op == GGML_OP_VIEW && p->view_offs == 0))) {
+                p = p->src[0];
+            }
+            if (p == gr) {
+                ggml_cuda_gated_delta_net_fused_cache cache;
+                ggml_cuda_gated_delta_net_gather      gather;
+                return ggml_cuda_try_gdn_cache_fusion(cgraph, j, cache) > 0 && ggml_cuda_gdn_pend_fusion(cuda_ctx, cgraph, j, gather);
+            }
+        }
     }
     return false;
 }
@@ -10378,11 +10462,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 #endif
             ggml_cuda_gated_delta_net_l2 l2;
             const bool fuse_l2 = ggml_cuda_gdn_l2_fusion(cgraph, i, l2);
-            // the GET_ROWS of the start state was not run, see ggml_cuda_gdn_gather_is_folded
+            // the GET_ROWS of the start state and of the pending rows were not run, see ggml_cuda_gdn_gather_is_folded
             ggml_cuda_gated_delta_net_gather gather;
             const int n_gather = ggml_cuda_gdn_gather_fusion(cuda_ctx, cgraph, i, nodes_to_skip, gather);
+            if (n_gather < 0) {
+                gather = {};
+            }
+            const bool pend = ggml_cuda_gdn_pend_fusion(cuda_ctx, cgraph, i, gather);
             ggml_cuda_op_gated_delta_net_fused_cache(*cuda_ctx, node, fused_state_cpy, fuse_l2 ? &l2 : nullptr,
-                                                     n_gather >= 0 ? &gather : nullptr);
+                                                     n_gather >= 0 || pend ? &gather : nullptr);
             nodes_to_skip += n_gather >= 0 ? n_gather : 0;
             return nodes_to_skip;
         }
