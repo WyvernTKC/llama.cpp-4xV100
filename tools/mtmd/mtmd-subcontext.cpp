@@ -263,7 +263,7 @@ ggml_backend_dev_t mtmd_split_device(const char * fname, const ggml_backend_dev_
     // sum the partial results in F32 also where the backend would use 16 bits for large tensors
     bool reduce_f32 = false;
     const projector_type proj_v = projector_type_from_string(proj);
-    if (proj_v == PROJECTOR_TYPE_QWEN3VL || proj_v == PROJECTOR_TYPE_GEMMA4V || proj_v == PROJECTOR_TYPE_INKLING2V) {
+    if (proj_v == PROJECTOR_TYPE_QWEN3VL || proj_v == PROJECTOR_TYPE_GEMMA4V || proj_v == PROJECTOR_TYPE_INKLING2V || proj_v == PROJECTOR_TYPE_PIXTRAL) {
         what = "the vision encoder";
         if (get_bool(KEY_HAS_AUDIO_ENC) || get_bool(KEY_HAS_GEN_AUDIO_ENC)) {
             why = "the mmproj has an audio encoder";
@@ -321,7 +321,7 @@ ggml_backend_dev_t mtmd_split_device(const char * fname, const ggml_backend_dev_
         // BF16 sums tripled the difference of the latents to one device (1.8e-3 against 5.5e-4), at no measurable speed
         reduce_f32 = true;
     } else {
-        why = "only the qwen3vl_merger, gemma4v and inkling2v vision encoders, LongCat-Next, the minimax_music3 and the ace_music generators have split rules";
+        why = "only the qwen3vl_merger, gemma4v, inkling2v and pixtral vision encoders, LongCat-Next, the minimax_music3 and the ace_music generators have split rules";
     }
     // attn_out and ffn_down are split along their rows: a quantized one needs the device boundaries in whole blocks
     auto ends_with = [](const std::string & s, const char * suffix) {
