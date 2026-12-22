@@ -6329,11 +6329,23 @@ struct test_mul_mat_shared_src1 : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR4(type, m, n, k);
+        return VARS_TO_STR4(type, m, n, k) + (range ? ",range=1" : "");
     }
 
-    test_mul_mat_shared_src1(ggml_type type = GGML_TYPE_F16, int64_t m = 256, int64_t n = 512, int64_t k = 256)
-        : type(type), m(m), n(n), k(k) {}
+    const bool range; // result GGML_PREC_BF16, input rows past the F16 range next to rows inside it
+
+    test_mul_mat_shared_src1(ggml_type type = GGML_TYPE_F16, int64_t m = 256, int64_t n = 512, int64_t k = 256, bool range = false)
+        : type(type), m(m), n(n), k(k), range(range) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (range && strcmp(t->name, "a") == 0) {
+                init_tensor_uniform_rows(t, 6e4f, 2e5f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
 
     // as test_mul_mat; a stale input for the last two matmuls doubles half of the sum
     double max_nmse_err() override {
@@ -6354,6 +6366,12 @@ struct test_mul_mat_shared_src1 : public test_case {
         ggml_tensor * xs = ggml_scale_inplace(ctx, x, 0.5f);
         ggml_tensor * y2 = ggml_mul_mat(ctx, w[2], xs);
         ggml_tensor * y3 = ggml_mul_mat(ctx, w[3], ggml_reshape_2d(ctx, xs, k, n));
+        if (range) {
+            ggml_set_name(a, "a");
+            for (ggml_tensor * y : {y0, y1, y2, y3}) {
+                ggml_prec_set_acc(y, GGML_PREC_BF16);
+            }
+        }
 
         ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, y0, y1), ggml_add(ctx, y2, y3));
         ggml_set_name(out, "out");
@@ -6379,12 +6397,26 @@ struct test_glu_mul_mat : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR6(type, glu_op, split, m, n, k);
+        return VARS_TO_STR6(type, glu_op, split, m, n, k) + (range ? ",range=1" : "");
     }
 
+    const bool range; // result GGML_PREC_BF16, GLU rows past the F16 range next to rows inside it
+
     test_glu_mul_mat(ggml_type type = GGML_TYPE_F16, ggml_glu_op glu_op = GGML_GLU_OP_SWIGLU, bool split = true,
-                     int64_t m = 256, int64_t n = 512, int64_t k = 256)
-        : type(type), glu_op(glu_op), split(split), m(m), n(n), k(k) {}
+                     int64_t m = 256, int64_t n = 512, int64_t k = 256, bool range = false)
+        : type(type), glu_op(glu_op), split(split), m(m), n(n), k(k), range(range) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (range && strcmp(t->name, "a") == 0) {
+                init_tensor_uniform_rows(t, 300.0f, 1000.0f);
+            } else if (range && strcmp(t->name, "b") == 0) {
+                init_tensor_uniform(t, -200.0f, 200.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
 
     // as test_mul_mat; a stale input for the second matmul doubles half of the sum
     double max_nmse_err() override {
@@ -6396,9 +6428,12 @@ struct test_glu_mul_mat : public test_case {
         if (split) {
             ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
             ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+            ggml_set_name(a, "a");
+            ggml_set_name(b, "b");
             g = ggml_glu_split(ctx, a, b, glu_op);
         } else {
             ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*k, n);
+            ggml_set_name(a, "a");
             g = ggml_glu(ctx, a, glu_op, false);
         }
         ggml_tensor * w0 = ggml_new_tensor_2d(ctx, type, k, m);
@@ -6407,6 +6442,10 @@ struct test_glu_mul_mat : public test_case {
         ggml_tensor * y0 = ggml_mul_mat(ctx, w0, g);
         ggml_tensor * gs = ggml_scale_inplace(ctx, g, 0.5f);
         ggml_tensor * y1 = ggml_mul_mat(ctx, w1, gs);
+        if (range) {
+            ggml_prec_set_acc(y0, GGML_PREC_BF16);
+            ggml_prec_set_acc(y1, GGML_PREC_BF16);
+        }
 
         ggml_tensor * out = ggml_add(ctx, y0, y1);
         ggml_set_name(out, "out");
@@ -8586,11 +8625,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K}) {
         test_cases.emplace_back(new test_mul_mat_shared_src1(type, 256, 512, 256));
         test_cases.emplace_back(new test_mul_mat_shared_src1(type, 512, 64, 1024));
+        test_cases.emplace_back(new test_mul_mat_shared_src1(type, 256, 512, 256, /*range =*/ true));
     }
     // the GLU of a batch and its down projection, then the GLU output scaled in place
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
         for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_REGLU}) {
             test_cases.emplace_back(new test_glu_mul_mat(type, glu_op, true, 256, 512, 256));
+            test_cases.emplace_back(new test_glu_mul_mat(type, glu_op, true, 256, 512, 256, /*range =*/ true));
         }
         test_cases.emplace_back(new test_glu_mul_mat(type, GGML_GLU_OP_GEGLU_QUICK, false, 256, 512, 256));
         test_cases.emplace_back(new test_glu_mul_mat(type, GGML_GLU_OP_GEGLU_ERF, true, 512, 64, 1024));

@@ -544,6 +544,7 @@ struct ggml_backend_cuda_context {
         int64_t s12 = 0;
         int64_t s13 = 0;
         bool cont_2 = false;
+        const int32_t * shifts = nullptr; // per row, in buf, see ggml_cuda_f32_to_fp16_shift_rows; null: a plain conversion
         std::unique_ptr<ggml_cuda_pool_alloc<char>> buf;
     };
 

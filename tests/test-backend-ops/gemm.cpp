@@ -392,6 +392,41 @@ struct test_mul_mat_prec_src1_bf16 : public test_mul_mat {
     }
 };
 
+// result GGML_PREC_BF16 with src1 rows past the F16 range next to rows inside it: an F16 GEMM has to keep the range.
+//   o matmuls read the same src1
+struct test_mul_mat_prec_acc_bf16 : public test_mul_mat {
+    test_mul_mat_prec_acc_bf16(ggml_type type_a = GGML_TYPE_F16, int64_t m = 64, int64_t n = 32, int64_t k = 256,
+            std::array<int64_t, 2> bs = {1, 1}, std::array<int64_t, 2> nr = {1, 1},
+            std::array<int64_t, 4> per = {0, 1, 2, 3}, uint32_t o = 1, float b_max = 2e5f)
+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, bs, nr, per, 0, o), b_max(b_max) {}
+    const float b_max;
+    std::string vars() override {
+        return test_mul_mat::vars() + "," + VAR_TO_STR(b_max);
+    }
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_MUL_MAT) {
+                ggml_prec_set_acc(t, GGML_PREC_BF16);
+            }
+        }
+        return out;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "b") == 0) {
+                init_tensor_uniform_rows(t, 6e4f, b_max);
+            } else if (t->view_src == NULL) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_PREC_ACC_BF16";
+    }
+};
+
 // src1 GGML_PREC_F32: the implementation can not convert src1 or the F32 src0 tiles down to F16 or TF32
 struct test_mul_mat_prec_src1_f32 : public test_mul_mat {
     test_mul_mat_prec_src1_f32(ggml_type type_a = GGML_TYPE_F32, int64_t m = 64, int64_t n = 32, int64_t k = 256,
@@ -1031,6 +1066,20 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_prec_src1_bf16(type_a,  67,  33, k_partial));
         test_cases.emplace_back(new test_mul_mat_prec_src1_bf16(type_a,  64,  32, 256, {2, 3}, {2, 1}));
     }
+
+    // result precision BF16: src1 rows past the F16 range on cuBLAS, batches, permuted and shared inputs, large shifts
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a,  67,  33, 96));
+        test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a, 128, 600, 512));
+        test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a, 128, 600, 512, {1, 1}, {1, 1}, {0, 1, 2, 3}, 3));
+        test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a, 128,  64, 256, {2, 3}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a, 128,  64, 256, {2, 3}, {2, 1}));
+        test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a, 128,  64, 256, {4, 3}, {1, 1}, {0, 2, 1, 3}));
+        if (type_a != GGML_TYPE_Q8_0) { // the CPU backend quantizes src1 to Q8_0, whose F16 scale ends before that
+            test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a, 128,  64, 256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2, 1e12f));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(GGML_TYPE_F16, 67, 33, 100));
 
     // src1 precision: same shapes with GGML_PREC_F32, which the backends must not round down to F16 or TF32
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16}) {

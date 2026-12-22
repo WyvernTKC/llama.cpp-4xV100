@@ -6,6 +6,7 @@
 #include "convert.cuh"
 #include "dequantize.cuh"
 
+#include <climits>
 #include <cstdint>
 
 #define CUDA_Q8_0_NE_ALIGN 2048
@@ -472,6 +473,86 @@ static void convert_unary_cont_cuda(const void * vx, dst_t * y, const int64_t k,
     }
 
     convert_unary_cuda<src_t>(vx, y, k, 1, 1, 1, k, k, k, stream);
+}
+
+static __global__ void convert_f32_f16_shift_rows(
+        const float * __restrict__ x, half * __restrict__ y, int32_t * __restrict__ shifts,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t s1, const int64_t s2, const int64_t s3) {
+    constexpr float f16_max = 65504.0f;
+
+    const int64_t row = blockIdx.x;
+    const int64_t i23 = row / ne1;
+    x += (i23 / ne2)*s3 + (i23 % ne2)*s2 + (row % ne1)*s1;
+    y += row*ne0;
+
+    int past_max = 0;
+    for (int64_t i = threadIdx.x; i < ne0; i += blockDim.x) {
+        const float v = x[i];
+        past_max |= fabsf(v) > f16_max;
+        y[i] = ggml_cuda_cast<half>(v);
+    }
+
+    if (__syncthreads_or(past_max) == 0) {
+        if (threadIdx.x == 0) {
+            shifts[row] = 0;
+        }
+        return;
+    }
+
+    __shared__ float amax_threads[CUDA_DEQUANTIZE_BLOCK_SIZE];
+    float amax = 0.0f;
+    for (int64_t i = threadIdx.x; i < ne0; i += blockDim.x) {
+        amax = fmaxf(amax, fabsf(x[i]));
+    }
+    amax_threads[threadIdx.x] = amax;
+    __syncthreads();
+    for (int i = 0; i < CUDA_DEQUANTIZE_BLOCK_SIZE; ++i) {
+        amax = fmaxf(amax, amax_threads[i]);
+    }
+
+    // below 2^15 after the shift; an infinite input stays infinite
+    const int   shift = isfinite(amax) ? ilogbf(amax) - 14 : 0;
+    const float scale = ldexpf(1.0f, -shift);
+    for (int64_t i = threadIdx.x; i < ne0; i += blockDim.x) {
+        y[i] = ggml_cuda_cast<half>(x[i]*scale);
+    }
+    if (threadIdx.x == 0) {
+        shifts[row] = shift;
+    }
+}
+
+// a block looks at the shifts of blockDim.x rows, nearly always all 0
+static __global__ void unshift_rows(float * __restrict__ x, const int32_t * __restrict__ shifts, const int64_t ne0, const int64_t nrows) {
+    const int64_t row0 = (int64_t) blockDim.x*blockIdx.x;
+    const int64_t row1 = min(row0 + (int64_t) blockDim.x, nrows);
+    const int64_t row  = row0 + threadIdx.x;
+
+    if (__syncthreads_or(row < row1 && shifts[row] != 0) == 0) {
+        return;
+    }
+    for (int64_t r = row0; r < row1; ++r) {
+        const int shift = shifts[r];
+        if (shift == 0) {
+            continue;
+        }
+        const float scale = ldexpf(1.0f, shift);
+        for (int64_t i = threadIdx.x; i < ne0; i += blockDim.x) {
+            x[r*ne0 + i] *= scale;
+        }
+    }
+}
+
+void ggml_cuda_f32_to_fp16_shift_rows(const float * x, half * y, int32_t * shifts,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3,
+        const int64_t s1, const int64_t s2, const int64_t s3, cudaStream_t stream) {
+    const int64_t nrows = ne1*ne2*ne3;
+    GGML_ASSERT(nrows <= INT_MAX);
+    convert_f32_f16_shift_rows<<<nrows, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(x, y, shifts, ne0, ne1, ne2, s1, s2, s3);
+}
+
+void ggml_cuda_unshift_rows(float * x, const int32_t * shifts, const int64_t ne0, const int64_t nrows, cudaStream_t stream) {
+    const int64_t num_blocks = (nrows + CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / CUDA_DEQUANTIZE_BLOCK_SIZE;
+    unshift_rows<<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(x, shifts, ne0, nrows);
 }
 
 to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {

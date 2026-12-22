@@ -181,6 +181,17 @@ void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
     }
 }
 
+void init_tensor_uniform_rows(ggml_tensor * tensor, float max_even, float max_odd) {
+    GGML_ASSERT(tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(tensor));
+    std::vector<float> data(ggml_nelements(tensor));
+    std::default_random_engine generator(1234);
+    std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+    for (size_t i = 0; i < data.size(); i++) {
+        data[i] = distribution(generator) * ((i / tensor->ne[0]) % 2 == 0 ? max_even : max_odd);
+    }
+    ggml_backend_tensor_set(tensor, data.data(), 0, ggml_nbytes(tensor));
+}
+
 void init_tensor_kq_mask(ggml_tensor * tensor, float min, float max) {
     GGML_ASSERT(tensor->type == GGML_TYPE_F16);
 

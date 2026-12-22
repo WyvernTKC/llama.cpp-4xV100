@@ -2450,7 +2450,7 @@ static bool ggml_cuda_cublas_keep_src1(const ggml_backend_cuda_context & ctx, co
 
 // the key of the converted src1 in ctx.cublas_src1, and the strides of the copy in elements
 static void ggml_cuda_cublas_store_src1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type compute_type,
-        const int64_t s11, const int64_t s12, const int64_t s13, const bool cont_2) {
+        const int64_t s11, const int64_t s12, const int64_t s13, const bool cont_2, const int32_t * shifts) {
     auto & cached = ctx.cublas_src1;
     cached.owner     = src1->view_src ? src1->view_src : src1;
     cached.data      = src1->data;
@@ -2463,6 +2463,12 @@ static void ggml_cuda_cublas_store_src1(ggml_backend_cuda_context & ctx, const g
     cached.s12       = s12;
     cached.s13       = s13;
     cached.cont_2    = cont_2;
+    cached.shifts    = shifts;
+}
+
+// whether a cuBLAS matmul in f16 has to accept src1 values past the f16 range: the graph asked for BF16
+static bool ggml_cuda_cublas_src1_needs_shifts(const ggml_type compute_type, const ggml_tensor * src1, const ggml_tensor * dst) {
+    return compute_type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && ggml_prec_get_acc(dst) == GGML_PREC_BF16;
 }
 
 template<ggml_type compute_type>
@@ -2533,11 +2539,13 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     auto & cached = ctx.cublas_src1;
     const ggml_tensor * src1_owner = src1->view_src ? src1->view_src : src1;
     const bool keep_src1 = ggml_cuda_cublas_keep_src1(ctx, src1);
+    const bool shift_src1 = ggml_cuda_cublas_src1_needs_shifts(compute_type, src1, dst);
+    const int32_t * src1_shifts = nullptr;
 
     if (src1->type == compute_type) {
         src1_ptr = (const cuda_t *) src1->data;
     } else if (keep_src1 && cached.buf && cached.owner == src1_owner && cached.data == src1->data &&
-            cached.type == compute_type && cached.stream_no == ctx.curr_stream_no &&
+            cached.type == compute_type && cached.stream_no == ctx.curr_stream_no && (!shift_src1 || cached.shifts != nullptr) &&
             std::equal(std::begin(cached.ne), std::end(cached.ne), src1->ne) &&
             std::equal(std::begin(cached.nb), std::end(cached.nb), src1->nb)) {
         src1_ptr       = (const cuda_t *) cached.buf->get();
@@ -2545,17 +2553,31 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         s12            = cached.s12;
         s13            = cached.s13;
         is_src1_cont_2 = cached.cont_2;
+        src1_shifts    = cached.shifts;
     } else {
+        // the shifts of the rows follow the copy
+        const size_t shifts_offset = GGML_PAD(ggml_nelements(src1)*sizeof(cuda_t), sizeof(int32_t));
+        const size_t src1_size     = shifts_offset + (shift_src1 ? ggml_nrows(src1)*sizeof(int32_t) : 0);
         cuda_t * src1_conv = nullptr;
         if (keep_src1) {
             cached.buf.reset();
-            cached.buf = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), ggml_nelements(src1)*sizeof(cuda_t));
+            cached.buf = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), src1_size);
             src1_conv  = (cuda_t *) cached.buf->get();
         } else {
-            src1_conv  = src1_alloc.alloc(ggml_nelements(src1));
+            src1_conv  = src1_alloc.alloc(src1_size/sizeof(cuda_t));
         }
 
-        if (ggml_is_contiguously_allocated(src1)) {
+        if (shift_src1) {
+            if constexpr (compute_type == GGML_TYPE_F16) {
+                int32_t * shifts = (int32_t *) ((char *) src1_conv + shifts_offset);
+                ggml_cuda_f32_to_fp16_shift_rows((const float *) src1->data, src1_conv, shifts, ne10, ne11, ne12, ne13, s11, s12, s13, main_stream);
+                src1_shifts = shifts;
+            }
+            s11 = ne10;
+            s12 = ne11*s11;
+            s13 = ne12*s12;
+            is_src1_cont_2 = true;
+        } else if (ggml_is_contiguously_allocated(src1)) {
             const auto convert_func = traits::convert(src1->type);
             GGML_ASSERT(convert_func != nullptr);
             convert_func(src1->data, src1_conv, ggml_nelements(src1), main_stream);
@@ -2575,7 +2597,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         src1_ptr = src1_conv;
 
         if (keep_src1) {
-            ggml_cuda_cublas_store_src1(ctx, src1, compute_type, s11, s12, s13, is_src1_cont_2);
+            ggml_cuda_cublas_store_src1(ctx, src1, compute_type, s11, s12, s13, is_src1_cont_2, src1_shifts);
         }
     }
 
@@ -2702,6 +2724,10 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val);
         to_fp32_cuda(dst_temp.get(), dst_ddf, ne_dst, main_stream);
     }
+
+    if (src1_shifts != nullptr) {
+        ggml_cuda_unshift_rows(dst_ddf, src1_shifts, ne0, ggml_nrows(dst), main_stream);
+    }
 }
 
 // the type cuBLAS runs a MUL_MAT in, which src1 is converted to unless it has it
@@ -2724,8 +2750,9 @@ static ggml_type ggml_cuda_mul_mat_cublas_compute_type(const int device, const g
             compute_type = GGML_TYPE_F32;
         }
     }
-    // F16 is the only compute type that can not satisfy a request for BF16
-    if (prec == GGML_PREC_BF16 && compute_type == GGML_TYPE_F16 && cc != GGML_CUDA_CC_VOLTA) { // Volta: F16 GEMM accumulates in F32 (prefer_f32_output)
+    // F16 is the only compute type that can not satisfy a request for BF16, except on Volta: its F16 GEMM accumulates in F32
+    //   (prefer_f32_output) and an F32 src1 is converted with ggml_cuda_f32_to_fp16_shift_rows, which keeps its range
+    if (prec == GGML_PREC_BF16 && compute_type == GGML_TYPE_F16 && (cc != GGML_CUDA_CC_VOLTA || src1->type == GGML_TYPE_BF16)) {
         compute_type = fast_bf16_hardware_available(cc) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
     } else if (prec == GGML_PREC_F32) {
         compute_type = GGML_TYPE_F32;
@@ -3294,7 +3321,8 @@ static bool ggml_cuda_glu_with_f16_copy(ggml_backend_cuda_context & ctx, const g
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (ggml_cuda_mul_mat_choose(ctx, mm->src[0], glu, mm) != GGML_CUDA_MUL_MAT_PATH_CUBLAS ||
-            ggml_cuda_mul_mat_cublas_compute_type(ctx.device, mm->src[0], glu, mm) != GGML_TYPE_F16) {
+            ggml_cuda_mul_mat_cublas_compute_type(ctx.device, mm->src[0], glu, mm) != GGML_TYPE_F16 ||
+            ggml_cuda_cublas_src1_needs_shifts(GGML_TYPE_F16, glu, mm)) {
         return plain();
     }
 
@@ -3308,7 +3336,7 @@ static bool ggml_cuda_glu_with_f16_copy(ggml_backend_cuda_context & ctx, const g
     }
     // a contiguous input keeps its strides through the conversion
     ggml_cuda_cublas_store_src1(ctx, glu, GGML_TYPE_F16, glu->nb[1]/sizeof(float), glu->nb[2]/sizeof(float),
-        glu->nb[3]/sizeof(float), ggml_is_contiguous_2(glu));
+        glu->nb[3]/sizeof(float), ggml_is_contiguous_2(glu), /*shifts =*/ nullptr);
     return true;
 }
 

@@ -37,6 +37,13 @@ typedef void (*to_fp16_rows_cuda_t)(const void * x, half * y,
 
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type);
 
+// f32 to f16 for a matmul input that can leave the f16 range: a row with such values is scaled by 2^-shifts[row] first,
+//   the other rows convert as usual with a shift of 0. The rows of y are packed.
+void ggml_cuda_f32_to_fp16_shift_rows(const float * x, half * y, int32_t * shifts,
+    int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, int64_t s1, int64_t s2, int64_t s3, cudaStream_t stream);
+// scales the packed rows of the matmul output back by 2^shifts[row]
+void ggml_cuda_unshift_rows(float * x, const int32_t * shifts, int64_t ne0, int64_t nrows, cudaStream_t stream);
+
 template<typename dst_t, typename src_t>
  __host__ __device__ inline dst_t ggml_cuda_cast(src_t x) {
     if constexpr (std::is_same_v<dst_t, src_t>) {
