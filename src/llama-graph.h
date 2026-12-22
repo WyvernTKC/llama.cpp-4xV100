@@ -1039,8 +1039,8 @@ struct llm_graph_params {
             ubatch.is_mixed()   == other.ubatch.is_mixed() &&
             (
                 (!ubatch.token && !other.ubatch.token) ||
-                (!ubatch.embd  && !other.ubatch.embd)  ||
-                (ubatch.token && other.ubatch.token && ubatch.embd && other.ubatch.embd)
+                (!ubatch.has_embd() && !other.ubatch.has_embd()) ||
+                (ubatch.token && other.ubatch.token && ubatch.has_embd() && other.ubatch.has_embd())
             ) &&
             (!ubatch.embd_state == !other.ubatch.embd_state) &&
             (!ubatch.state_row  == !other.ubatch.state_row);
@@ -1541,6 +1541,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il) const;
 
+    void build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const;
+
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
     ggml_tensor * build_attn(
@@ -1570,7 +1572,8 @@ struct llm_graph_context {
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
                     int   il,
-            ggml_tensor * mask = nullptr) const;
+            ggml_tensor * mask  = nullptr,
+            ggml_tensor * top_k = nullptr) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 

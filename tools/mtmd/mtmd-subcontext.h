@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "mtmd-impl.h"
@@ -59,6 +60,14 @@ struct mtmd_backends {
     ggml_backend_sched_eval_callback cb_eval           = nullptr;
     void *                           cb_eval_user_data = nullptr;
     bool                             released          = false;
+
+    size_t output_size = 0;
+    std::shared_ptr<ggml_backend_buffer> output_buf;
+    ggml_tallocr output_alloc = {};
+
+    // a split encoder returns its output in host memory: the text model it feeds is split too and reads it from there
+    bool device_output() const { return backend != backend_cpu && n_split == 1; }
+    void reserve_output();
 
     // reallocations of a graph with the same size as the previous one, the GGML_SCHED_NO_REALLOC builds abort on them
     int32_t n_reallocs_unexpected = 0;
@@ -165,10 +174,27 @@ struct mtmd_subctx_kokoro_io {
     std::vector<float> * out1 = nullptr; // STAGE_F0N: energy
 };
 
+struct mtmd_output {
+    std::vector<float> host;
+    size_t n_elements = 0;
+    ggml_context_ptr ctx;
+    std::shared_ptr<ggml_backend_buffer> buf;
+    ggml_tensor * tensor = nullptr;
+
+    void release_buffer() {
+        tensor = nullptr;
+        buf.reset();
+    }
+
+    bool store(mtmd_backends & backends, ggml_tensor * src);
+    float * data();
+};
+
 struct mtmd_subctx_encode_params {
     int n_threads = 1;
     const mtmd_image_f32_batch * imgs = nullptr;
     std::vector<float> * out_embd = nullptr;
+    mtmd_output * output = nullptr;
 
     // for audio gen, imgs has exactly one entry: hidden state from backbone (GEN_CODE) or unused (GEN_WAV)
     mtmd_subctx_gen_process gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_UNKNOWN;
@@ -259,7 +285,7 @@ struct mtmd_subcontext {
 
     // TODO: remove encode_image() and always use batched version
     bool encode_image(int n_threads, const mtmd_image_f32 * img, std::vector<float> & out_vec);
-    bool encode_batch(int n_threads, const mtmd_image_f32_batch * imgs, std::vector<float> & out_batch_embd);
+    bool encode_batch(int n_threads, const mtmd_image_f32_batch * imgs, std::vector<float> & out_batch_embd, mtmd_output * output = nullptr);
 
     // n_frames_max is the maximum number of encoder frames per encode() call, free the result with delete
     mtmd_subctx_enc_state * enc_state_init(int32_t n_frames_max);

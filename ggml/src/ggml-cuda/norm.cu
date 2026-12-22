@@ -104,7 +104,7 @@ static __global__ void norm_mul_add_f32(
 }
 
 template <int block_size>
-static __global__ void group_norm_f32(const float * x, float * dst, const int group_size, const int ne_elements, const float eps) {
+static __global__ void __launch_bounds__(block_size, 1) group_norm_f32(const float * x, float * dst, const int group_size, const int ne_elements, const float eps) {
     // blockIdx.x: num_groups idx
     // threadIdx.x: block_size idx
     const int start =     blockIdx.x*group_size + threadIdx.x;
@@ -1872,7 +1872,7 @@ static __global__ void rms_norm_gated_f32(const float * x, const float * gate, f
 }
 
 template <int block_size>
-static __global__ void rms_norm_back_f32(
+static __global__ void __launch_bounds__(block_size, 1) rms_norm_back_f32(
         const float * grad, const float * xf, float * dst, const int ncols, const float eps) {
     const int row = blockIdx.x*blockDim.y + threadIdx.y;
     const int tid = threadIdx.x;
@@ -1959,7 +1959,7 @@ static __global__ void rms_norm_back_f32(
 // }
 
 template <int block_size>
-static __global__ void l2_norm_f32(
+static __global__ void __launch_bounds__(block_size, 1) l2_norm_f32(
         const float * x, float * dst, const int ncols, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps) {
     const int nrows = gridDim.x;

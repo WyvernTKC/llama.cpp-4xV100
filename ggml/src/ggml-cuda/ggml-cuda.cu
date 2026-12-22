@@ -41,6 +41,7 @@
 #include "ggml-cuda/kq-mask.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
+#include "ggml-cuda/mm-small-k.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
@@ -360,6 +361,13 @@ static ggml_cuda_device_info ggml_cuda_init() {
         GGML_LOG_INFO("%s: emulating %d virtual device(s) on %d physical device(s) (GGML_CUDA_DEVICES)\n",
                       __func__, info.device_count, info.physical_device_count);
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    CUDA_CHECK(cudaDriverGetVersion(&info.driver_version));
+    CUDA_CHECK(cudaRuntimeGetVersion(&info.runtime_version));
+    GGML_LOG_INFO("%s: driver %d.%d, runtime %d.%d\n", __func__,
+                  info.driver_version / 1000, info.driver_version % 1000 / 10,
+                  info.runtime_version / 1000, info.runtime_version % 1000 / 10);
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     total_vram = 0;
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -3126,6 +3134,7 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
 
 enum ggml_cuda_mul_mat_path {
     GGML_CUDA_MUL_MAT_PATH_CUBLAS,
+    GGML_CUDA_MUL_MAT_PATH_SHORT_ROWS,
     GGML_CUDA_MUL_MAT_PATH_SMALL_K,
     GGML_CUDA_MUL_MAT_PATH_MMVF,
     GGML_CUDA_MUL_MAT_PATH_MMVF_TRANSPOSED,
@@ -3140,8 +3149,8 @@ static ggml_cuda_mul_mat_path ggml_cuda_mul_mat_choose(ggml_backend_cuda_context
     GGML_TENSOR_BINARY_OP_LOCALS
 
     // rows of a few values (the weighted sum of a depth mix): one thread per row beats a warp per row and batched cuBLAS
-    if (ggml_cuda_should_use_mul_mat_small_k(src0, src1, dst)) {
-        return GGML_CUDA_MUL_MAT_PATH_SMALL_K;
+    if (ggml_cuda_should_use_mul_mat_short_rows(src0, src1, dst)) {
+        return GGML_CUDA_MUL_MAT_PATH_SHORT_ROWS;
     }
 
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
@@ -3172,6 +3181,10 @@ static ggml_cuda_mul_mat_path ggml_cuda_mul_mat_choose(ggml_backend_cuda_context
             && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)
             && ggml_cuda_should_use_mmvf(src1, src0->type, cc, warp_size, /*ne11 =*/ 1, /*mul_mat_id =*/ false)) {
         return GGML_CUDA_MUL_MAT_PATH_MMVF_TRANSPOSED;
+    }
+    // a tiny inner dimension and few rows over many columns (the hyper-connection stream mix): one thread per column
+    if (ggml_cuda_should_use_mm_small_k(src0, src1, dst)) {
+        return GGML_CUDA_MUL_MAT_PATH_SMALL_K;
     }
     if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         return GGML_CUDA_MUL_MAT_PATH_MMF;
@@ -3218,6 +3231,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             break;
         case GGML_CUDA_MUL_MAT_PATH_SMALL_K:
             ggml_cuda_mul_mat_small_k(ctx, src0, src1, dst);
+            break;
+        case GGML_CUDA_MUL_MAT_PATH_SHORT_ROWS:
+            ggml_cuda_mul_mat_short_rows(ctx, src0, src1, dst);
             break;
         case GGML_CUDA_MUL_MAT_PATH_MMVF:
             ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
@@ -4487,13 +4503,8 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
 static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGraph_t cuda_graph, int device) {
     std::vector<ggml_cuda_graph_cluster> clusters;
-    static const bool runtime_affected = [] {
-        int version = 0;
-        CUDA_CHECK(cudaRuntimeGetVersion(&version));
-        // TODO: upper bound once fixed in the CUDA runtime
-        return version >= 11080;
-    }();
-    if (!runtime_affected || ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_HOPPER) {
+    // TODO: upper bound once fixed in the CUDA runtime
+    if (ggml_cuda_info().runtime_version < 11080 || ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_HOPPER) {
         return clusters;
     }
     size_t n_nodes = 0;
@@ -7970,7 +7981,7 @@ static int ggml_cuda_try_fuse_cont_small_k(ggml_backend_cuda_context * cuda_ctx,
     const ggml_tensor * view = cont->src[0];
     if (mm->src[0] != cont || mm->src[1] == cont || view == nullptr || view->type != GGML_TYPE_F32 || cont->type != GGML_TYPE_F32 ||
             !ggml_are_same_shape(view, cont) || ggml_cuda_op_mul_mat_use_fwht(mm) || ggml_cuda_mm_is_ext(mm) ||
-            ggml_cuda_mul_mat_choose(*cuda_ctx, cont, mm->src[1], mm) != GGML_CUDA_MUL_MAT_PATH_SMALL_K) {
+            ggml_cuda_mul_mat_choose(*cuda_ctx, cont, mm->src[1], mm) != GGML_CUDA_MUL_MAT_PATH_SHORT_ROWS) {
         return 0;
     }
     ggml_tensor x = *cont;
@@ -7983,10 +7994,10 @@ static int ggml_cuda_try_fuse_cont_small_k(ggml_backend_cuda_context * cuda_ctx,
     //   copy of it, of op NONE (see ggml_cuda_fusion_src_is_fixed): checked here too, whatever the range check skips. Same
     //   for y.
     if (ggml_cuda_tensors_overlap(mm, view) || ggml_cuda_tensors_overlap(mm, mm->src[1]) ||
-            !ggml_cuda_should_use_mul_mat_small_k(&x, mm->src[1], mm) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1)) {
+            !ggml_cuda_should_use_mul_mat_short_rows(&x, mm->src[1], mm) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1)) {
         return 0;
     }
-    ggml_cuda_mul_mat_small_k(*cuda_ctx, &x, mm->src[1], mm);
+    ggml_cuda_mul_mat_short_rows(*cuda_ctx, &x, mm->src[1], mm);
     return 1;
 }
 

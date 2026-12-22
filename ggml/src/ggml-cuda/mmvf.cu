@@ -2792,7 +2792,7 @@ static __global__ void mul_mat_f32_small_k(
     }
 }
 
-bool ggml_cuda_should_use_mul_mat_small_k(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+bool ggml_cuda_should_use_mul_mat_short_rows(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         src0->ne[0] <= MMF_SMALL_K_MAX && src1->ne[1] <= MMF_SMALL_K_MAX_COLS && src0->ne[1] >= 64 &&
         src1->nb[0] == sizeof(float) && src0->nb[0] % sizeof(float) == 0 && src0->nb[1] % sizeof(float) == 0 &&
@@ -2802,8 +2802,8 @@ bool ggml_cuda_should_use_mul_mat_small_k(const ggml_tensor * src0, const ggml_t
         src1->ne[2] <= 65535 && src1->ne[3] <= 65535;
 }
 
-void ggml_cuda_mul_mat_small_k(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    GGML_ASSERT(ggml_cuda_should_use_mul_mat_small_k(src0, src1, dst));
+void ggml_cuda_mul_mat_short_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_cuda_should_use_mul_mat_short_rows(src0, src1, dst));
 
     const int64_t ts = sizeof(float);
     const int k_x   = src0->ne[0];

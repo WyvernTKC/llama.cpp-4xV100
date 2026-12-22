@@ -1126,7 +1126,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     cb(pre_mix, "hc_pre_init", -1);
 
     // an image batch from mtmd has no token ids to key the engram n-grams on
-    const bool is_media = ubatch.embd != nullptr;
+    const bool is_media = ubatch.has_embd();
 
     for (int il = 0; il < n_layer; ++il) {
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {

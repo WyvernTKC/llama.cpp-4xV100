@@ -1,4 +1,5 @@
 #include "llama-batch.h"
+#include "llama-ext.h"
 
 #include "llama-impl.h"
 #include "llama-vocab.h"
@@ -11,6 +12,45 @@
 #include <cstring>
 #include <algorithm>
 #include <sstream>
+
+static void copy_embd_rows(const ggml_tensor * src, int64_t i_src, ggml_tensor * dst, int64_t i_dst, int64_t n) {
+    GGML_ASSERT(src->ne[0] == dst->ne[0] && src->type == dst->type);
+    const size_t size = n*src->nb[1];
+    if (!src->buffer || ggml_backend_buffer_is_host(src->buffer)) {
+        ggml_backend_tensor_set(dst, (const char *) src->data + i_src*src->nb[1], i_dst*dst->nb[1], size);
+    } else if (ggml_backend_buffer_is_host(dst->buffer)) {
+        ggml_backend_tensor_get(src, (char *) dst->data + i_dst*dst->nb[1], i_src*src->nb[1], size);
+    } else {
+        ggml_context_ptr ctx(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+        auto * from = ggml_view_2d(ctx.get(), const_cast<ggml_tensor *>(src), src->ne[0], n, src->nb[1], i_src*src->nb[1]);
+        auto * to   = ggml_view_2d(ctx.get(), dst, dst->ne[0], n, dst->nb[1], i_dst*dst->nb[1]);
+        GGML_ASSERT(ggml_backend_view_init(from) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(ggml_backend_view_init(to)   == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_copy(from, to);
+    }
+}
+
+void llama_ubatch::set_input_embd(ggml_tensor * dst) const {
+    if (embd) {
+        ggml_backend_tensor_set(dst, embd, 0, ggml_nbytes(dst));
+        return;
+    }
+
+    const auto & idxs = data->batch_idxs;
+    GGML_ASSERT(data->embd_tensor && idxs.size() == n_tokens);
+    for (uint32_t i = 0; i < n_tokens;) {
+        if (is_mixed() && !type[i]) {
+            ++i;
+            continue;
+        }
+        uint32_t end = i + 1;
+        while (end < n_tokens && (!is_mixed() || type[end]) && idxs[end] == idxs[end - 1] + 1) {
+            ++end;
+        }
+        copy_embd_rows(data->embd_tensor, idxs[i], dst, i, end - i);
+        i = end;
+    }
+}
 
 std::vector<llama_ubatch_span> llama_ubatch_get_spans(const llama_ubatch & ubatch) {
     std::vector<llama_ubatch_span> res;
@@ -152,7 +192,9 @@ bool llama_batch_allocr::init(
     }
 
     // a mixed batch packs only the embd rows, so spread them to one row per entry; otherwise batch.embd reads batch_inp.embd as is
-    if (mixed) {
+    if (batch_inp.embd_tensor) {
+        embd_tensor = batch_inp.embd_tensor;
+    } else if (mixed) {
         embd_vec.assign((size_t) n_tok*n_embd, 0.0f);
         for (int32_t i = 0; i < n_tok; ++i) {
             if (is_embd_vec[i]) {
@@ -301,7 +343,7 @@ bool llama_batch_allocr::init(
     batch.n_tokens = n_tok;
     batch.token    = has_token ? token_vec.data() : nullptr;
     // embd is not copied unless mixed: batch_inp outlives every use of it, which is inside the encode/decode call
-    batch.embd     = has_embd  ? (mixed ? embd_vec.data() : const_cast<float *>(batch_inp.embd.data())) : nullptr;
+    batch.embd     = has_embd && !embd_tensor ? (mixed ? embd_vec.data() : const_cast<float *>(batch_inp.embd.data())) : nullptr;
     batch.pos      = pos.data();
     batch.n_seq_id = n_seq_id.data();
     batch.seq_id   = seq_id.data();
@@ -917,6 +959,7 @@ void llama_batch_allocr::clear() {
     n_outputs = 0;
 
     batch = {};
+    embd_tensor = nullptr;
 
     token_vec   .clear();
     embd_vec    .clear();
@@ -969,6 +1012,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const bool mixed     = mixed_batch && n_embd_rows > 0 && n_embd_rows < n_tokens;
     const bool use_token = batch.token && !(mixed_batch && n_embd_rows == n_tokens);
     const bool use_embd  = batch.embd  && !(mixed_batch && n_embd_rows == 0);
+    if (embd_tensor && (!mixed_batch || n_embd_rows > 0)) {
+        udata->embd_tensor = embd_tensor;
+    }
     const bool has_state = !state_off.empty();
     const bool has_row   = !state_row.empty();
 
@@ -1290,6 +1336,10 @@ llama_batch_ext::llama_batch_ext(llama_context * ctx) :
         mem(llama_get_memory(ctx)),
         n_vocab(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)))),
         n_pos_per_embd(llama_get_model(ctx)->hparams.n_pos_per_embd()) {
+    const auto * model = llama_get_model(ctx);
+    if (model->hparams.n_layer() > 0) {
+        embd_dev = model->dev_layer(0);
+    }
     clear();
 }
 
@@ -1318,6 +1368,7 @@ void llama_batch_ext::clear() {
     state .clear();
     span_types.clear();
     n_embd = 0;
+    embd_tensor = nullptr;
 }
 
 int32_t llama_batch_ext::add_token(llama_seq_id seq_id) {
@@ -1406,6 +1457,13 @@ bool llama_batch_ext::set_token_embd_parts(int32_t idx, const float * const * pa
     }
 
     t.has_embd = true;
+    if (embd_tensor) {
+        for (size_t k = 0; k < n_parts; ++k) {
+            const size_t size = n_part*sizeof(float);
+            ggml_backend_tensor_set(embd_tensor, parts[k], idx*embd_tensor->nb[1] + k*size, size);
+        }
+        return true;
+    }
     t.embd_off = embd.size();
     for (size_t k = 0; k < n_parts; ++k) {
         embd.insert(embd.end(), parts[k], parts[k] + n_part);
@@ -1551,6 +1609,57 @@ int32_t llama_batch_ext_add_embd(llama_batch_ext * batch, llama_seq_id seq_id, l
         return -2;
     }
     return idx;
+}
+
+int32_t llama_batch_ext_add_embd_tensor(llama_batch_ext * batch, llama_seq_id seq_id, const ggml_tensor * src, int32_t offset, int32_t n_tokens) {
+    if (!src || !src->data || src->type != GGML_TYPE_F32 || !ggml_is_matrix(src) ||
+            src->ne[0] != (int64_t) batch->n_embd_inp || src->nb[1] != batch->n_embd_inp*sizeof(float) || !ggml_is_contiguous(src) ||
+            (batch->n_embd && batch->n_embd != batch->n_embd_inp) ||
+            offset < 0 || n_tokens <= 0 || (int64_t) offset + n_tokens > src->ne[1]) {
+        return -2;
+    }
+    if (seq_id < 0 || seq_id >= batch->n_seq_max) {
+        return -3;
+    }
+    const int32_t first = batch->tokens.size();
+    if ((size_t) n_tokens > batch->n_tokens_max - first) {
+        return -1;
+    }
+
+    if (!batch->embd_buf) {
+        ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+        ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, src->ne[0], batch->n_tokens_max);
+        auto * dev = batch->embd_dev;
+        auto * buft = dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_META
+                ? ggml_backend_dev_buffer_type(dev) : ggml_backend_cpu_buffer_type();
+        batch->embd_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+        if (!batch->embd_buf) {
+            batch->embd_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+        }
+        if (!batch->embd_buf) {
+            return -4;
+        }
+        batch->embd_ctx = std::move(ctx);
+    }
+
+    // keep the same row indices as the batch, including gaps for text tokens
+    if (!batch->embd_tensor) {
+        auto * dst = ggml_get_first_tensor(batch->embd_ctx.get());
+        for (int32_t i = 0; i < first; ++i) {
+            const auto & t = batch->tokens[i];
+            if (t.has_embd) {
+                ggml_backend_tensor_set(dst, batch->embd.data() + t.embd_off, i*dst->nb[1], dst->nb[1]);
+            }
+        }
+        batch->embd_tensor = dst;
+        batch->n_embd = batch->n_embd_inp;
+    }
+    copy_embd_rows(src, offset, batch->embd_tensor, first, n_tokens);
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const int32_t idx = batch->add_token(seq_id);
+        batch->tokens[idx].has_embd = true;
+    }
+    return first;
 }
 
 int32_t llama_batch_ext_add_embd_parts(llama_batch_ext * batch, llama_seq_id seq_id,

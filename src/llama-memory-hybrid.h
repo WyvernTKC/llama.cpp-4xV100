@@ -40,7 +40,10 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                            /* K/V of the sparse attention layers in a mapped file in this dir */
+               const char * attn_mmap_dir = nullptr,
+    const layer_filter_cb & filter_attn_mmap = nullptr);
 
     ~llama_memory_hybrid() = default;
 
@@ -73,6 +76,8 @@ public:
     bool seq_rs_view(llama_seq_id seq_id, int32_t n_back) override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+
+    uint32_t n_layers_in_file() const override;
 
     // state write/load
 

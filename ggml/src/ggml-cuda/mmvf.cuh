@@ -2,8 +2,8 @@
 
 #define MMVF_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVF kernels.
 
-#define MMF_SMALL_K_MAX      16 // max. row length of src0 for ggml_cuda_mul_mat_small_k
-#define MMF_SMALL_K_MAX_COLS  8 // max. src1 columns for ggml_cuda_mul_mat_small_k
+#define MMF_SMALL_K_MAX      16 // max. row length of src0 for ggml_cuda_mul_mat_short_rows
+#define MMF_SMALL_K_MAX_COLS  8 // max. src1 columns for ggml_cuda_mul_mat_short_rows
 
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
     const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
@@ -49,8 +49,8 @@ void ggml_cuda_mul_mat_vec_f_concat(ggml_backend_cuda_context & ctx, const ggml_
         ggml_tensor * dst, bool norm_a = false, float eps = 0.0f);
 
 // f32 matrix products with rows of at most MMF_SMALL_K_MAX: one thread per row of src0, which can be a transposed view
-bool ggml_cuda_should_use_mul_mat_small_k(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
-void ggml_cuda_mul_mat_small_k(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+bool ggml_cuda_should_use_mul_mat_short_rows(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+void ggml_cuda_mul_mat_short_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
 // Inkling 2's loop gate of one token in the launch of its gain and forget products (the short rows of
 //   mul_mat_vec_f_short_rows): out = (c - tanh(wf*y)*c) + tanh(wg*y)*m per row, as the tanh gate after them computes it.
