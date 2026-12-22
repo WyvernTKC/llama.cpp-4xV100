@@ -3230,6 +3230,29 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext_causal(512, 1, { 8, 1}, 8192, 6, ranges));
         test_cases.emplace_back(new test_flash_attn_ext_causal(512, 1, { 8, 2}, 4096, 5, ranges));
     }
+    // Volta verify kernel at head size 128 (fattn-volta-verify128.cuh): 2-4 and 5-8 tokens, 8 Q heads per K/V head. The same
+    //     set again, plus a window below the end of the keys and one around it, whose tiles the splits skip
+    for (int64_t nb : {2, 3, 4, 5, 8}) {
+        for (int64_t kv : {1024, 8192, 12288}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, { 8, 1}, 4096, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 2}, 4096, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 80, { 8, 1}, 4096, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 8192, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 8192, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+    test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128, 1, { 8, 1}, 4096, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    for (int64_t nb : {4, 7}) {
+        for (bool ranges : { false, true }) {
+            for (int64_t offset : { 0, 3300, 7001 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_window(128, 128, 1, { 8, 1}, 8192, nb, 2048, offset, GGML_TYPE_F16, ranges, ranges ? 2048 : 0));
+            }
+            test_cases.emplace_back(new test_flash_attn_ext_causal(128, 1, { 8, 1}, 8192, nb, ranges));
+            test_cases.emplace_back(new test_flash_attn_ext_causal(128, 1, { 8, 1}, 10240, nb, ranges, 2048));
+            test_cases.emplace_back(new test_flash_attn_ext_causal(128, 1, { 8, 2}, 4096, nb, ranges));
+        }
+    }
     // head size 128 at each group size
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, { 8, 1}, 1024, 700, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, { 6, 1}, 1024, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
@@ -3940,6 +3963,13 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     //     256, 6 q heads on 1 kv head), Sage-A1.5 (256, 4 on 1), gemma-4-31B full attention (512, 8 on 1), Muse-Glimmer-30B
     //     (128, 8 on 1)
     for (int64_t kv : {1024, 2048, 4096, 8192, 32768, 131072}) {
+        // Muse-Glimmer verifies 2-4 tokens, its sliding-window layers 2048 cells of the ring
+        for (int64_t nb : {2, 3, 4, 8}) {
+            test_cases.emplace_back(new test_flash_attn_ext_causal(128, 1, {8, 1}, kv, nb, true));
+            if (kv > 2048) {
+                test_cases.emplace_back(new test_flash_attn_ext_causal(128, 1, {8, 1}, kv, nb, true, 2048));
+            }
+        }
         for (int64_t nb : {1, 2, 5, 6}) {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {4, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));

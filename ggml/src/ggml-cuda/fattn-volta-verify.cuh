@@ -535,23 +535,12 @@ static __global__ void __launch_bounds__(NTH, 1) flash_attn_ext_volta_verify(con
 
 } // namespace fattn_volta_verify
 
-// FLASH_ATTN_EXT cases the kernel above takes: Volta, 2 to 8 tokens, head size 256, 6 Q heads per K/V head, F32 Q, F16
-// K/V, an F16 mask broadcast over the heads with one stream per Q stream (KV ranges allowed), no sinks/softcap/ALiBi/
-// kv_rows/chunk lists/relative positions/LSE/sparse n_kv_max, the KV length a multiple of FATTN_KQ_STRIDE, 16-byte
-// aligned rows, and at least GGML_CUDA_FATTN_VOLTA_VERIFY keys x tokens (default 12288, 0 = off).
-// V100 at 150 W, 1 K/V head, F16, us per call with the combine against the kernels it replaces (tile with 2 Q heads per
-// block below 16k keys, MMA padded to 8 heads above): 5 tokens 38.4 -> 21.6 at 4k keys, 65.9 -> 36.0 at 8k, 119.5 -> 80.6
-// at 32k, 324.9 -> 242.1 at 128k; 6 tokens the same; 2 tokens 36.8 -> 31.1 at 8k, 246.5 -> 229.7 at 128k. Its cost is
-// about the same for 2 and 8 tokens (17.6 and 19.8 at 1k keys) while that of the other kernels grows with the tokens, so
-// the limit is on keys x tokens: 2 tokens 19.1 -> 18.9 at 4k and 28.0 -> 25.2 at 6k, 3 tokens 21.2 -> 19.1 at 3k and
-// 28.1 -> 19.4 at 4k, 5 tokens 16.4 -> 18.3 at 1k and 24.4 -> 18.9 at 2k. A few-token ubatch sees the cache in steps of
-// LLAMA_KV_PAD_SMALL (1024) cells and both kernels stop at the end of the keys, so a view of 2k cells holds 1k to 2k
-// keys: 5 tokens there are even. One token stays on the tile kernel.
-static bool ggml_cuda_fattn_volta_verify_applies(const int cc, const ggml_tensor * dst) {
-    static const int64_t min_kv_tok = [] {
-        const char * env = getenv("GGML_CUDA_FATTN_VOLTA_VERIFY");
-        return env != nullptr ? (int64_t) atoll(env) : fattn_volta_verify::MIN_KV_TOK_DEFAULT;
-    }();
+// The FLASH_ATTN_EXT cases of the Volta verify kernels (head sizes 128, 256, 512): 2 to max_tok tokens, head size D, G Q heads
+// per K/V head, F32 Q, F16 K/V (V may be a view of K or not), an F16 mask broadcast over the heads with one stream per Q
+// stream (KV ranges allowed), no sinks/softcap/ALiBi/kv_rows/chunk lists/relative positions/LSE/sparse n_kv_max, the KV
+// length a multiple of FATTN_KQ_STRIDE, 16-byte aligned rows, and at least min_kv_tok keys x tokens (0 = none).
+static bool ggml_cuda_fattn_volta_verify_shape_ok(const int cc, const ggml_tensor * dst, const int64_t D, const int64_t G,
+        const int64_t max_tok, const int64_t min_kv_tok) {
     if (min_kv_tok <= 0 || !volta_mma_available(cc)) {
         return false;
     }
@@ -576,8 +565,7 @@ static bool ggml_cuda_fattn_volta_verify_applies(const int cc, const ggml_tensor
     if (Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16) {
         return false;
     }
-    using namespace fattn_volta_verify;
-    if (Q->ne[0] != D || K->ne[0] != D || V->ne[0] != D || Q->ne[1] < 2 || Q->ne[1] > MAX_TOK) {
+    if (Q->ne[0] != D || K->ne[0] != D || V->ne[0] != D || Q->ne[1] < 2 || Q->ne[1] > max_tok) {
         return false;
     }
     if (K->ne[2] == 0 || Q->ne[2] != G*K->ne[2] || V->ne[2] != K->ne[2] || V->ne[1] != K->ne[1] || Q->ne[3] > 65535 ||
@@ -603,6 +591,24 @@ static bool ggml_cuda_fattn_volta_verify_applies(const int cc, const ggml_tensor
         }
     }
     return true;
+}
+
+// 2 to 8 tokens, 6 Q heads per K/V head, at least GGML_CUDA_FATTN_VOLTA_VERIFY keys x tokens (default 12288, 0 = off).
+// V100 at 150 W, 1 K/V head, F16, us per call with the combine against the kernels it replaces (tile with 2 Q heads per
+// block below 16k keys, MMA padded to 8 heads above): 5 tokens 38.4 -> 21.6 at 4k keys, 65.9 -> 36.0 at 8k, 119.5 -> 80.6
+// at 32k, 324.9 -> 242.1 at 128k; 6 tokens the same; 2 tokens 36.8 -> 31.1 at 8k, 246.5 -> 229.7 at 128k. Its cost is
+// about the same for 2 and 8 tokens (17.6 and 19.8 at 1k keys) while that of the other kernels grows with the tokens, so
+// the limit is on keys x tokens: 2 tokens 19.1 -> 18.9 at 4k and 28.0 -> 25.2 at 6k, 3 tokens 21.2 -> 19.1 at 3k and
+// 28.1 -> 19.4 at 4k, 5 tokens 16.4 -> 18.3 at 1k and 24.4 -> 18.9 at 2k. A few-token ubatch sees the cache in steps of
+// LLAMA_KV_PAD_SMALL (1024) cells and both kernels stop at the end of the keys, so a view of 2k cells holds 1k to 2k
+// keys: 5 tokens there are even. One token stays on the tile kernel.
+static bool ggml_cuda_fattn_volta_verify_applies(const int cc, const ggml_tensor * dst) {
+    using namespace fattn_volta_verify;
+    static const int64_t min_kv_tok = [] {
+        const char * env = getenv("GGML_CUDA_FATTN_VOLTA_VERIFY");
+        return env != nullptr ? (int64_t) atoll(env) : MIN_KV_TOK_DEFAULT;
+    }();
+    return ggml_cuda_fattn_volta_verify_shape_ok(cc, dst, D, G, MAX_TOK, min_kv_tok);
 }
 
 static void ggml_cuda_flash_attn_ext_volta_verify(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

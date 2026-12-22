@@ -476,66 +476,15 @@ static __global__ void __launch_bounds__(NTH, 1) flash_attn_ext_volta_verify512(
 
 } // namespace fattn_volta_verify512
 
-// FLASH_ATTN_EXT cases the kernel above takes: Volta, 2 to 6 tokens, head size 512, 8 Q heads per K/V head, F32 Q, F16
-// K/V (V may be a view of K or not), an F16 mask broadcast over the heads with one stream per Q stream (KV ranges allowed),
-// no sinks/softcap/ALiBi/kv_rows/chunk lists/relative positions/LSE/sparse n_kv_max, the KV length a multiple of
-// FATTN_KQ_STRIDE, 16-byte aligned rows, and at least GGML_CUDA_FATTN_VOLTA_VERIFY512 keys x tokens (0 = off).
+// 2 to 6 tokens, 8 Q heads per K/V head, at least GGML_CUDA_FATTN_VOLTA_VERIFY512 keys x tokens (0 = off), see
+// ggml_cuda_fattn_volta_verify_shape_ok.
 static bool ggml_cuda_fattn_volta_verify512_applies(const int cc, const ggml_tensor * dst) {
+    using namespace fattn_volta_verify512;
     static const int64_t min_kv_tok = [] {
         const char * env = getenv("GGML_CUDA_FATTN_VOLTA_VERIFY512");
-        return env != nullptr ? (int64_t) atoll(env) : fattn_volta_verify512::MIN_KV_TOK_DEFAULT;
+        return env != nullptr ? (int64_t) atoll(env) : MIN_KV_TOK_DEFAULT;
     }();
-    if (min_kv_tok <= 0 || !volta_mma_available(cc)) {
-        return false;
-    }
-    const ggml_tensor * Q      = dst->src[0];
-    const ggml_tensor * K      = dst->src[1];
-    const ggml_tensor * V      = dst->src[2];
-    const ggml_tensor * mask   = dst->src[3];
-    const ggml_tensor * ranges = dst->src[6];
-    // src[4] sinks, src[5] kv_rows, src[6] KV ranges (fine), src[7] chunk list, src[8]/src[9] relative positions
-    if (!mask || dst->src[4] || dst->src[5] || dst->src[7] || dst->src[8] || dst->src[9] || ggml_flash_attn_ext_has_bias(dst)) {
-        return false;
-    }
-    float max_bias      = 0.0f;
-    float logit_softcap = 0.0f;
-    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
-    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
-    // op_params[4] n_kv_max (sparse), [6] chunked mask, [7] LSE row
-    if (max_bias != 0.0f || logit_softcap != 0.0f || ggml_get_op_params_i32(dst, 4) != 0 ||
-            ggml_get_op_params_i32(dst, 6) != 0 || ggml_get_op_params_i32(dst, 7) != 0) {
-        return false;
-    }
-    if (Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16) {
-        return false;
-    }
-    using namespace fattn_volta_verify512;
-    if (Q->ne[0] != D || K->ne[0] != D || V->ne[0] != D || Q->ne[1] < 2 || Q->ne[1] > MAX_TOK) {
-        return false;
-    }
-    if (K->ne[2] == 0 || Q->ne[2] != G*K->ne[2] || V->ne[2] != K->ne[2] || V->ne[1] != K->ne[1] || Q->ne[3] > 65535 ||
-            K->ne[3] != Q->ne[3] || V->ne[3] != Q->ne[3] || mask->ne[2] != 1 || mask->ne[3] != Q->ne[3]) {
-        return false;
-    }
-    if (K->ne[1]*Q->ne[1] < min_kv_tok || K->ne[1] % FATTN_KQ_STRIDE != 0 || K->ne[1] > INT_MAX || mask->ne[0] < K->ne[1] ||
-            mask->ne[1] < Q->ne[1]) {
-        return false;
-    }
-    if (ranges != nullptr && (ranges->type != GGML_TYPE_I32 || !ggml_is_contiguous(ranges) || ranges->ne[0] != 3 ||
-            ranges->ne[1] != mask->ne[1] || ranges->ne[2] != 1 || ranges->ne[3] != mask->ne[3])) {
-        return false;
-    }
-    for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if ((uintptr_t) t->data % 16 != 0 || t->nb[0] != ggml_type_size(t->type)) {
-            return false;
-        }
-        for (int i = 1; i < GGML_MAX_DIMS; ++i) {
-            if (t->nb[i] % 16 != 0) {
-                return false;
-            }
-        }
-    }
-    return true;
+    return ggml_cuda_fattn_volta_verify_shape_ok(cc, dst, D, G, MAX_TOK, min_kv_tok);
 }
 
 static void ggml_cuda_flash_attn_ext_volta_verify512(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
