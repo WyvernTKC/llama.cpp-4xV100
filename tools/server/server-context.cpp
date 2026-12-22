@@ -590,7 +590,7 @@ struct server_slot {
     int32_t            smpl_prefilter_k = 0; // its k
     bool               smpl_raw_logits  = false; // the raw logits are copied too, see update_raw_logits
 
-    // A lazy grammar that has triggered constrains the whole vocab, so from then on the outputs need their raw logits
+    // A grammar constrains the whole vocab (a lazy one once it has triggered), so the outputs need their raw logits
     //   besides the prefilter's cut, and a replay of accepted draft tokens may trigger it again. The prefilter stays:
     //   setting another sampler makes the context reserve its graphs again (about a second with -sm tensor).
     void update_raw_logits() {

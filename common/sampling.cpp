@@ -135,7 +135,8 @@ struct common_sampler {
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
+    // whole_vocab: a grammar is about to mask the candidates, so the ones that a backend top-k left are not enough
+    void set_logits(struct llama_context * ctx, int idx, bool whole_vocab) {
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -145,10 +146,10 @@ struct common_sampler {
 
         const int n_vocab = llama_vocab_n_tokens(vocab);
 
-        // a backend top-k cut the output, but a lazy grammar that has triggered constrains the whole vocab: the raw
-        //   logits, copied as common_sampler_needs_raw_logits asks
+        // a backend top-k cut the output, but the grammar picks among the whole vocab: the raw logits, copied as
+        //   common_sampler_needs_raw_logits asks
         const float * raw_logits = nullptr;
-        if ((sampled_probs || sampled_logits) && grmr && llama_sampler_grammar_constrains(grmr)) {
+        if (whole_vocab && (sampled_probs || sampled_logits) && grmr && llama_sampler_grammar_constrains(grmr)) {
             raw_logits = llama_get_raw_logits_ith(ctx, idx);
             GGML_ASSERT(raw_logits != nullptr && "a grammar constrains an output cut by the backend without its raw logits");
         }
@@ -561,7 +562,7 @@ struct common_sampler * common_sampler_init(
         /* .rbudget     = */ rbudget,
         /* .chain       = */ chain,
         /* .prev        = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
-        /* .prefilter_k = */ (grmr && llama_sampler_grammar_constrains(grmr)) || n_bias_lower < 0 ? 0 : common_sampler_compute_prefilter_k(params, n_bias_lower),
+        /* .prefilter_k = */ n_bias_lower < 0 ? 0 : common_sampler_compute_prefilter_k(params, n_bias_lower),
         /* .cur         = */ {},
         /* .cur_p       = */ {},
         // mix it, the chain and the draft are seeded from this one too
@@ -763,7 +764,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    // the chain alone picks the token first, and it only ever picks from the cut of a backend top-k: the whole vocab is
+    //   gone through only for a token that the grammar rejects
+    gsmpl->set_logits(ctx, idx, /* whole_vocab = */ grammar_first);
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
@@ -817,7 +820,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // resampling:
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
-    gsmpl->set_logits(ctx, idx);
+    gsmpl->set_logits(ctx, idx, /* whole_vocab = */ true);
 
     llama_sampler_apply(rbudget,  &cur_p);
 

@@ -2158,6 +2158,67 @@ static void test_raw_logits(const test_params & params) {
     printf("backend raw logits test PASSED\n");
 }
 
+// a grammar over the cut of a backend top-k (common_sampler_prefilter_k): the same tokens as over the whole vocab, for a
+//   grammar that takes every pick of the chain and for one that rejects most of them
+static void test_grammar_prefilter(const test_params & params) {
+    const llama_seq_id seq_id = 0;
+    const llama_vocab * vocab = llama_model_get_vocab(params.model.get());
+
+    for (const char * gbnf : { "root ::= .*", "root ::= [a-f ]*" }) {
+        for (const float temp : { 0.0f, 0.8f }) {
+            std::vector<llama_token> ref;
+            for (const bool cut : { false, true }) {
+                common_params_sampling sp;
+                sp.seed     = 42;
+                sp.top_k    = 8;
+                sp.temp     = temp;
+                sp.samplers = {COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE};
+                sp.grammar  = {COMMON_GRAMMAR_TYPE_USER, gbnf};
+                common_sampler_ptr smpl(common_sampler_init(params.model.get(), sp));
+
+                const int32_t k = common_sampler_prefilter_k(smpl.get());
+                GGML_ASSERT(k == sp.top_k);
+                GGML_ASSERT(common_sampler_needs_raw_logits(smpl.get(), false));
+
+                llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+                llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(k));
+                std::vector<llama_sampler_seq_config> configs;
+                if (cut) {
+                    configs.push_back({ seq_id, chain.get() });
+                }
+                test_context test_ctx(params, configs);
+                llama_context * ctx = test_ctx.ctx.get();
+                llama_set_sampler_raw_logits(ctx, seq_id, cut);
+
+                GGML_ASSERT(test_ctx.decode({{ seq_id, "The capital of France is" }}));
+
+                std::vector<llama_token> out;
+                std::string text;
+                for (int i = 0; i < 24; ++i) {
+                    const int32_t idx = test_ctx.idx_for_seq(seq_id);
+                    GGML_ASSERT(llama_get_sampled_logits_count_ith(ctx, idx) == (uint32_t) (cut ? k : llama_vocab_n_tokens(vocab)));
+                    const llama_token id = common_sampler_sample(smpl.get(), ctx, idx);
+                    common_sampler_accept(smpl.get(), id, true);
+                    out.push_back(id);
+                    if (llama_vocab_is_eog(vocab, id)) {
+                        break;
+                    }
+                    text += test_ctx.token_to_piece(id, false);
+                    GGML_ASSERT(test_ctx.decode_token(id, seq_id));
+                }
+                printf("grammar '%s' temp %.1f %s: %zu tokens '%s'\n", gbnf, temp, cut ? "top-k" : "whole", out.size(), text.c_str());
+                if (cut) {
+                    GGML_ASSERT(out == ref);
+                } else {
+                    ref = out;
+                }
+            }
+        }
+    }
+
+    printf("grammar over a backend top-k test PASSED\n");
+}
+
 struct backend_test_case {
     std::string name;
     void (*fn)(const test_params &);
@@ -2191,6 +2252,7 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_multi_output_sampling_chain",         test_multi_output_sampling_chain,      true },
     { "test_multi_output_cpu_suffix",             test_multi_output_cpu_suffix,          true },
     { "test_raw_logits",                          test_raw_logits,                       true },
+    { "test_grammar_prefilter",                   test_grammar_prefilter,                true },
 };
 
 // TODO: add usage, examples
