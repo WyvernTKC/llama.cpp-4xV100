@@ -1446,7 +1446,7 @@ static __global__ void mul_mat_vec_q(
     // bound for the rows of a block past the last one; with ids the channels are the used experts, a row stride apart
     const uint32_t nrows_dst = gdn_rows ? fusion.gdn_nrows : sib2_rows ? fusion.sib2_nrows : sib_rows ? fusion.sib_nrows :
         ncols_dst == 1 && ids ? stride_channel_dst : stride_col_dst;
-    const uint32_t col_stride_dst = sib_rows || sib2_rows ? nrows_dst : stride_col_dst;
+    const uint32_t col_stride_dst = fusion.cat_stride != 0 ? fusion.cat_stride : sib_rows || sib2_rows ? nrows_dst : stride_col_dst;
 
     // sum up partial sums and write back result
 #pragma unroll
@@ -3490,6 +3490,15 @@ static void ggml_cuda_mul_mat_vec_q_impl(
             fusion_local.sib2_x     = fusion->sib2->data;
             fusion_local.sib2_dst   = (float *) fusion->sib2_dst->data;
             fusion_local.sib2_nrows = (uint32_t) fusion->sib2->ne[1];
+        }
+        if (fusion->cat) {
+            GGML_ASSERT(!ids && fusion->sib && !fusion->gate && !fusion->gdn_x && src1_rot == 0);
+            GGML_ASSERT(fusion->cat->type == GGML_TYPE_F32 && ggml_is_contiguous(fusion->cat) && ggml_nrows(fusion->cat) == ne1 &&
+                fusion->cat->ne[0] == ne0 + fusion->sib->ne[1] + (fusion->sib2 ? fusion->sib2->ne[1] : 0));
+            dst_d                   = (float *) fusion->cat->data;
+            fusion_local.sib_dst    = dst_d + ne0;
+            fusion_local.sib2_dst   = fusion->sib2 ? fusion_local.sib_dst + fusion->sib->ne[1] : nullptr;
+            fusion_local.cat_stride = (uint32_t) fusion->cat->ne[0];
         }
         if (fusion->sib_y) {
             GGML_ASSERT(fusion->sib_out && !fusion->gate && !fusion->x_bias && !fusion->x_scale && !fusion->x_sigmoid && !fusion->sib_gate);

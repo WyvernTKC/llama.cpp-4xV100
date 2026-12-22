@@ -705,6 +705,9 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    // mmvq without ids: the CONCAT along the rows of the products of src0, sib and sib2, written there instead of into dst,
+    //   sib_dst and sib2_dst
+    ggml_tensor * cat = nullptr;
     // mmvf, one token: src1 is the gated output norm of a gated delta net layer, rms_norm(norm_x)*norm_w*silu(norm_z)
     //   over rows of 128, which the launch computes from norm_x as it reads it instead of reading src1, see
     //   ggml_cuda_mul_mat_vec_f_norm_gated
@@ -744,6 +747,7 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * shared_gate = nullptr;
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
+    uint32_t cat_stride = 0; // mmvq without ids: see ggml_cuda_mm_fusion_args_host::cat
 };
 
 // The convolution in the epilogue of a one-token mmvq (ggml_cuda_gdn_conv_fold) and the topk_moe in the last block of a
