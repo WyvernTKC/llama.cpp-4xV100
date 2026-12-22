@@ -5110,7 +5110,8 @@ bool llama_context::state_read_buf_reserve(ggml_backend_dev_t dev, size_t n_byte
     }
     // pinning costs ~0.3 ms per MiB (more once the OS runs out of zeroed pages): with a state that grows with its
     //   tokens (a prompt cache save), an exact fit would be pinned again for every slightly longer one
-    const size_t n_alloc = GGML_PAD(std::max(n_bytes + n_bytes/4, n_cur + n_cur/2), 16u << 20);
+    // the alignment has to be a size_t: with 16u << 20 the mask of GGML_PAD cuts the size to 32 bits
+    const size_t n_alloc = GGML_PAD(std::max(n_bytes + n_bytes/4, n_cur + n_cur/2), (size_t) 16 << 20);
     // freeing pinned memory waits for the device: the old buffer goes at the next synchronize()
     ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft, n_alloc));
     if (!buf) {

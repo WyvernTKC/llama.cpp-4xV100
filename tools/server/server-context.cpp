@@ -430,12 +430,18 @@ struct server_slot {
         size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, flags);
         size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, flags) : 0;
 
-        // see server_prompt_cache::save_async; the size follows the flags (an async save stores repeated KV head rows)
+        // see server_prompt_cache::save_async; an async save stores repeated KV head rows, so its own size is checked too
         if (prompt_cache.save_async > 0 && cur_size_tgt + cur_size_dft <= prompt_cache.save_async_max) {
-            flags = LLAMA_STATE_SEQ_FLAGS_ASYNC;
+            const llama_state_seq_flags flags_async = LLAMA_STATE_SEQ_FLAGS_ASYNC;
 
-            cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, flags);
-            cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, flags) : 0;
+            const size_t size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, flags_async);
+            const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, flags_async) : 0;
+
+            if (size_tgt + size_dft <= prompt_cache.save_async_max) {
+                flags        = flags_async;
+                cur_size_tgt = size_tgt;
+                cur_size_dft = size_dft;
+            }
         }
 
         const size_t cur_size = cur_size_tgt + cur_size_dft;
