@@ -134,8 +134,16 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
-    ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+    // under -sm tensor the head is split over the vocab dim, but top-k reads whole rows. gather the logits first.
+    ggml_tensor * logits = res->t_logits;
+    if (g.cparams.n_tp_dev > 1) {
+        logits = ggml_cont(ctx0, logits);
+        logits->flags |= GGML_TENSOR_FLAG_MIRRORED;
+        ggml_format_name(logits, "dflash2_logits_mirrored");
+    }
+
+    ggml_tensor * candidates  = ggml_top_k(ctx0, logits, top_k);
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
