@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -120,7 +121,8 @@ struct common_sampler {
 
     ring_buffer<llama_token> prev;
 
-    int32_t prefilter_k = 0; // see common_sampler_prefilter_k
+    int32_t prefilter_k     = 0;    // see common_sampler_prefilter_k
+    float   prefilter_min_p = 0.0f; // > 0: a min-p reads the cut, which is enough only if its last candidate is below the threshold
 
     std::vector<llama_token_data> cur;
 
@@ -133,6 +135,12 @@ struct common_sampler {
         prev.clear();
 
         llama_sampler_reset(chain);
+    }
+
+    // a cut that ends above the min-p threshold: other tokens of the vocab may pass it too
+    bool min_p_passes_cut(const float * logits, uint32_t n) const {
+        const auto [lo, hi] = std::minmax_element(logits, logits + n);
+        return !(*lo < std::max(-FLT_MAX, *hi) + logf(prefilter_min_p)); // as in llama_sampler_min_p_apply
     }
 
     // whole_vocab: a grammar is about to mask the candidates, so the ones that a backend top-k left are not enough
@@ -153,6 +161,11 @@ struct common_sampler {
             raw_logits = llama_get_raw_logits_ith(ctx, idx);
             GGML_ASSERT(raw_logits != nullptr && "a grammar constrains an output cut by the backend without its raw logits");
         }
+        if (!raw_logits && prefilter_min_p > 0.0f && sampled_logits &&
+                min_p_passes_cut(sampled_logits, llama_get_sampled_logits_count_ith(ctx, idx))) {
+            raw_logits = llama_get_raw_logits_ith(ctx, idx);
+            GGML_ASSERT(raw_logits != nullptr && "min-p needs more than the backend cut and there are no raw logits");
+        }
 
         if (raw_logits) {
             cur.resize(n_vocab);
@@ -170,6 +183,10 @@ struct common_sampler {
             cur.resize(sampled_logits_count);
             for (uint32_t i = 0; i < sampled_logits_count; i++) {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
+            }
+            if (prefilter_min_p > 0.0f) {
+                // min-p keeps the order: that of the vocab, so the same seed draws the same token as without the cut
+                std::sort(cur.begin(), cur.end(), [](const auto & a, const auto & b) { return a.id < b.id; });
             }
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
@@ -219,8 +236,13 @@ std::string common_params_sampling::print() const {
 //   keep the order of the logits (a plain temperature) or only lower the logits of a bounded set of tokens
 //   (penalties, negative biases), each of which widens the cut by that many tokens. Past the top-k every sampler
 //   only sees its k tokens, so they are all in the cut.
-static int32_t common_sampler_compute_prefilter_k(const struct common_params_sampling & params, int32_t n_bias_lower) {
-    constexpr int32_t k_max = 1024;
+// A chain without top-k may start with a min-p. It has no bound on the tokens it keeps, but nearly always they are few:
+//   min_p is set then, and set_logits takes the whole vocab for an output where the cut is not enough.
+static int32_t common_sampler_compute_prefilter_k(const struct common_params_sampling & params, int32_t n_bias_lower, float & min_p) {
+    constexpr int32_t k_max   = 1024;
+    constexpr int32_t k_min_p = 64;
+
+    bool temp_first = false;
 
     if (params.mirostat != 0) {
         return 0;
@@ -256,11 +278,12 @@ static int32_t common_sampler_compute_prefilter_k(const struct common_params_sam
                 if (params.dynatemp_range > 0.0f) {
                     return 0;
                 }
+                temp_first = true;
                 break;
             case COMMON_SAMPLER_TYPE_TOP_K:
                 {
                     if (params.top_k <= 0) {
-                        return 0;
+                        break;
                     }
                     const int32_t k = params.top_k + n_extra;
                     return k <= k_max ? k : 0;
@@ -277,7 +300,11 @@ static int32_t common_sampler_compute_prefilter_k(const struct common_params_sam
                 break;
             case COMMON_SAMPLER_TYPE_MIN_P:
                 if (params.min_p > 0.0f) {
-                    return 0;
+                    if (n_extra > 0 || temp_first || params.min_keep > k_min_p || params.backend_sampling) {
+                        return 0;
+                    }
+                    min_p = params.min_p;
+                    return k_min_p;
                 }
                 break;
             case COMMON_SAMPLER_TYPE_XTC:
@@ -556,13 +583,17 @@ struct common_sampler * common_sampler_init(
         params.backend_sampling = false;
     }
 
+    float prefilter_min_p = 0.0f;
+    const int32_t prefilter_k = n_bias_lower < 0 ? 0 : common_sampler_compute_prefilter_k(params, n_bias_lower, prefilter_min_p);
+
     auto * result = new common_sampler {
         /* .params      = */ params,
         /* .grmr        = */ grmr,
         /* .rbudget     = */ rbudget,
         /* .chain       = */ chain,
         /* .prev        = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
-        /* .prefilter_k = */ n_bias_lower < 0 ? 0 : common_sampler_compute_prefilter_k(params, n_bias_lower),
+        /* .prefilter_k = */ prefilter_k,
+        /* .prefilter_min_p = */ prefilter_min_p,
         /* .cur         = */ {},
         /* .cur_p       = */ {},
         // mix it, the chain and the draft are seeded from this one too
@@ -649,6 +680,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .chain       = */ llama_sampler_clone(gsmpl->chain),
         /* .prev        = */ gsmpl->prev,
         /* .prefilter_k = */ gsmpl->prefilter_k,
+        /* .prefilter_min_p = */ gsmpl->prefilter_min_p,
         /* .cur         = */ gsmpl->cur,
         /* .cur_p       = */ gsmpl->cur_p,
         /* .rng         = */ gsmpl->rng,
@@ -670,6 +702,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->params      = src->params;
     dst->prev        = src->prev;
     dst->prefilter_k = src->prefilter_k;
+    dst->prefilter_min_p = src->prefilter_min_p;
     dst->cur         = src->cur;
     dst->cur_p       = src->cur_p;
     dst->cur_p.data  = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
@@ -736,10 +769,13 @@ int32_t common_sampler_prefilter_k(const struct common_sampler * gsmpl) {
 }
 
 bool common_sampler_needs_raw_logits(const struct common_sampler * gsmpl, bool replay) {
-    if (!gsmpl || !gsmpl->grmr || gsmpl->prefilter_k == 0) {
+    if (!gsmpl || gsmpl->prefilter_k == 0) {
         return false;
     }
-    return replay || llama_sampler_grammar_constrains(gsmpl->grmr);
+    if (gsmpl->prefilter_min_p > 0.0f) {
+        return true;
+    }
+    return gsmpl->grmr && (replay || llama_sampler_grammar_constrains(gsmpl->grmr));
 }
 
 // The next output of a draft batch cannot be sampled: a lazy grammar triggered on a token of this batch, so it

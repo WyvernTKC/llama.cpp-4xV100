@@ -58,12 +58,13 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 // the number of top logits that the chain can ever select from, so a backend top-k of this size in front of it
 //   changes nothing; 0 if the chain needs every logit (positive biases, samplers ahead of top-k that look at the
 //   whole distribution, ...). A reasoning budget does not: the token it forces is added to the cut. Neither does a
-//   grammar: the chain picks from the cut, and only a pick that the grammar rejects needs the raw logits as well
+//   grammar: the chain picks from the cut, and only a pick that the grammar rejects needs the raw logits as well.
+//   Without a top-k but with a min-p, the cut is enough for nearly every output and the raw logits serve the others
 int32_t common_sampler_prefilter_k(const struct common_sampler * gsmpl);
 
 // whether the next outputs need their raw logits copied besides the backend top-k (llama_set_sampler_raw_logits):
 //   a grammar constrains the output (a lazy one once it has triggered), or a replay of accepted draft tokens (after a
-//   checkpoint restore) may trigger it before its last output
+//   checkpoint restore) may trigger it before its last output, or a min-p may keep more tokens than the cut has
 bool common_sampler_needs_raw_logits(const struct common_sampler * gsmpl, bool replay);
 
 // extended sampling implementation:

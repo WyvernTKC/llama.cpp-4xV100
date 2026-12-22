@@ -2219,6 +2219,76 @@ static void test_grammar_prefilter(const test_params & params) {
     printf("grammar over a backend top-k test PASSED\n");
 }
 
+// a min-p without a top-k over the cut of a backend top-k: the same tokens as over the whole vocab, for a threshold that
+//   the cut reaches and for one far below it, where every output takes the raw logits
+static void test_min_p_prefilter(const test_params & params) {
+    const llama_seq_id seq_id = 0;
+    const llama_vocab * vocab = llama_model_get_vocab(params.model.get());
+
+    for (const float min_p : { 0.2f, 0.005f, 1e-6f }) {
+        std::vector<llama_token> ref;
+        int n_short = 0;
+        for (const bool cut : { false, true }) {
+            common_params_sampling sp;
+            sp.seed     = 42;
+            sp.top_k    = 0;
+            sp.top_p    = 1.0f;
+            sp.min_p    = min_p;
+            sp.temp     = 1.0f;
+            common_sampler_ptr smpl(common_sampler_init(params.model.get(), sp));
+
+            const int32_t k = common_sampler_prefilter_k(smpl.get());
+            GGML_ASSERT(k > 0);
+            GGML_ASSERT(common_sampler_needs_raw_logits(smpl.get(), false));
+
+            llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+            llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(k));
+            std::vector<llama_sampler_seq_config> configs;
+            if (cut) {
+                configs.push_back({ seq_id, chain.get() });
+            }
+            test_context test_ctx(params, configs);
+            llama_context * ctx = test_ctx.ctx.get();
+            llama_set_sampler_raw_logits(ctx, seq_id, cut);
+
+            GGML_ASSERT(test_ctx.decode({{ seq_id, "Once upon a time" }}));
+
+            std::vector<llama_token> out;
+            for (int i = 0; i < 48; ++i) {
+                const int32_t idx = test_ctx.idx_for_seq(seq_id);
+                GGML_ASSERT(llama_get_sampled_logits_count_ith(ctx, idx) == (uint32_t) (cut ? k : llama_vocab_n_tokens(vocab)));
+                const llama_token id = common_sampler_sample(smpl.get(), ctx, idx);
+                n_short += cut && common_sampler_get_candidates(smpl.get(), false)->size > (size_t) k;
+                common_sampler_accept(smpl.get(), id, true);
+                out.push_back(id);
+                if (llama_vocab_is_eog(vocab, id)) {
+                    break;
+                }
+                GGML_ASSERT(test_ctx.decode_token(id, seq_id));
+            }
+            if (cut) {
+                printf("min-p %g: %zu tokens, %d with more candidates than the cut\n", min_p, out.size(), n_short);
+                GGML_ASSERT(out == ref);
+                GGML_ASSERT(min_p > 1e-3f || n_short > 0);
+            } else {
+                ref = out;
+            }
+        }
+    }
+
+    // samplers ahead of the min-p that change which tokens it keeps: no cut
+    common_params_sampling sp;
+    sp.top_k          = 0;
+    sp.top_p          = 1.0f;
+    sp.min_p          = 0.05f;
+    sp.penalty_last_n = 64;
+    sp.penalty_repeat = 1.1f;
+    common_sampler_ptr smpl(common_sampler_init(params.model.get(), sp));
+    GGML_ASSERT(common_sampler_prefilter_k(smpl.get()) == 0);
+
+    printf("min-p over a backend top-k test PASSED\n");
+}
+
 struct backend_test_case {
     std::string name;
     void (*fn)(const test_params &);
@@ -2253,6 +2323,7 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_multi_output_cpu_suffix",             test_multi_output_cpu_suffix,          true },
     { "test_raw_logits",                          test_raw_logits,                       true },
     { "test_grammar_prefilter",                   test_grammar_prefilter,                true },
+    { "test_min_p_prefilter",                     test_min_p_prefilter,                  true },
 };
 
 // TODO: add usage, examples
