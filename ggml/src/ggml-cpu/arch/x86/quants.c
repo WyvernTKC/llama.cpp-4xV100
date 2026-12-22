@@ -1585,7 +1585,33 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
     const block_q5_1 * GGML_RESTRICT x = vx;
     const block_q8_1 * GGML_RESTRICT y = vy;
 
-#if defined(__AVX2__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__F16C__)
+    // the same float operations in the same order as the AVX2 code, so the same bits
+    __m256 acc   = _mm256_setzero_ps();
+    __m128 summs = _mm_setzero_ps();
+
+    for (; ib < nb; ++ib) {
+        _mm_prefetch((const char *) (x + ib) + 1024, _MM_HINT_T0);
+
+        // d*d in lane 0, m*s in lane 1
+        const __m128i hx = _mm_castps_si128(_mm_load_ss((const float *) &x[ib].d));
+        const __m128i hy = _mm_castps_si128(_mm_load_ss((const float *) &y[ib].d));
+        const __m128  dm = _mm_mul_ps(_mm_cvtph_ps(hx), _mm_cvtph_ps(hy));
+
+        __mmask32 qh;
+        memcpy(&qh, x[ib].qh, sizeof(qh));
+        __m256i qx = bytes_from_nibbles_32(x[ib].qs);
+        qx = _mm256_mask_add_epi8(qx, qh, qx, _mm256_set1_epi8(0x10));
+
+        const __m256i qy = _mm256_loadu_si256((const __m256i *)y[ib].qs);
+        const __m256  q  = mul_sum_us8_pairs_float(qx, qy);
+
+        acc   = _mm256_fmadd_ps(q, _mm256_broadcastss_ps(dm), acc);
+        summs = _mm_add_ps(summs, dm);
+    }
+
+    *s = hsum_float_8(acc) + _mm_cvtss_f32(_mm_movehdup_ps(summs));
+#elif defined(__AVX2__)
     // Initialize accumulator with zeros
     __m256 acc = _mm256_setzero_ps();
 

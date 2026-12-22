@@ -667,6 +667,47 @@ static uint32_t ggml_get_numa_affinity(void) {
 }
 #endif
 
+// GGML_NUMA_EXPERTS=1 (Windows, two NUMA nodes with CPUs): the CUDA host buffer puts the first half of the rows of each
+// expert on the first node and the rest on the second (ggml_cuda_expert_cpu_place). MUL_MAT_ID threads take the rows on
+// their own node first.
+static uint64_t g_numa_experts_cpus = 0; // CPUs of the first node, 0: off
+
+static void ggml_numa_experts_init(void) {
+#if defined(_WIN32)
+    const char * env = getenv("GGML_NUMA_EXPERTS");
+    ULONG highest = 0;
+    if (env == NULL || atoi(env) == 0 || !GetNumaHighestNodeNumber(&highest)) {
+        return;
+    }
+    uint64_t first = 0;
+    int n_nodes = 0;
+    for (ULONG n = 0; n <= highest; n++) {
+        GROUP_AFFINITY ga = {0};
+        if (!GetNumaNodeProcessorMaskEx((USHORT) n, &ga) || ga.Mask == 0) {
+            continue;
+        }
+        if (ga.Group != 0) {
+            return;
+        }
+        if (n_nodes++ == 0) {
+            first = (uint64_t) ga.Mask;
+        }
+    }
+    if (n_nodes == 2) {
+        g_numa_experts_cpus = first;
+    }
+#endif
+}
+
+// 0 or 1: the node this thread runs on now
+static int ggml_numa_experts_node(void) {
+#if defined(_WIN32)
+    return (g_numa_experts_cpus >> GetCurrentProcessorNumber()) & 1 ? 0 : 1;
+#else
+    return 0;
+#endif
+}
+
 void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
     if (g_state.numa.n_nodes > 0) {
         fprintf(stderr, "ggml_numa_init: NUMA already initialized\n");
@@ -1798,8 +1839,13 @@ static void ggml_compute_forward_mul_mat_id(
     struct mmid_row_mapping * matrix_rows = // [n_as][ids->ne[0]*ids->ne[1]]
         incr_ptr_aligned(&wdata_cur, n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping), sizeof(int64_t));
 
-    char (*atomic_current_chunk)[CACHE_LINE_SIZE] = // [n_as]
-        incr_ptr_aligned(&wdata_cur, CACHE_LINE_SIZE * n_as, CACHE_LINE_SIZE);
+    // the tiled code takes K-quant experts from 8 rows on
+    const bool numa_rows = g_numa_experts_cpus != 0 && nth > 1 && ne01 >= 64 && (ids->ne[1] < 8 || ggml_tiled_wdata_size(nth, dst) == 0);
+
+    const int n_ctr = numa_rows ? 2*n_as : n_as; // one per half of the rows
+
+    char (*atomic_current_chunk)[CACHE_LINE_SIZE] = // [n_ctr]
+        incr_ptr_aligned(&wdata_cur, CACHE_LINE_SIZE * n_ctr, CACHE_LINE_SIZE);
 
     // Tiled matmul (see tiled.h); per-thread work buffers, 0 bytes when disabled. The
     // reservation is unconditional, the per expert eligibility is decided at dispatch time
@@ -1871,12 +1917,51 @@ static void ggml_compute_forward_mul_mat_id(
     }
 
     // reset current_chunk
-    for (int cur_a = ith; cur_a < n_as; cur_a += nth) {
-        atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
-        *current_chunk_ctr = nth;
+    for (int i = ith; i < n_ctr; i += nth) {
+        atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + i);
+        *current_chunk_ctr = numa_rows ? 0 : nth;
     }
 
     ggml_barrier(params->threadpool);
+
+    if (numa_rows) {
+        const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+        const int node = ggml_numa_experts_node();
+
+        // pass 0: the rows on this node, of all experts; pass 1: help the other node
+        for (int pass = 0; pass < 2; ++pass) {
+            const int     half = node ^ pass;
+            const int64_t r0   = half == 0 ? 0 : ne01/2;
+            const int64_t r1   = half == 0 ? ne01/2 : ne01;
+
+            for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+                const int64_t cne1 = matrix_row_counts[cur_a];
+                if (cne1 == 0) {
+                    continue;
+                }
+
+                // about 64 KiB of weights per chunk and whole cache lines of dst
+                const int64_t dr = GGML_PAD(MAX(1, (int64_t) (65536/(nb01*cne1))), 16);
+                atomic_int * ctr = (atomic_int *)(atomic_current_chunk + 2*cur_a + half);
+
+                while (true) {
+                    const int64_t start = r0 + dr*atomic_fetch_add_explicit(ctr, 1, memory_order_relaxed);
+                    if (start >= r1) {
+                        break;
+                    }
+                    ggml_compute_forward_mul_mat_id_one_chunk(
+                        dst, src0, src1, ids, cur_a,
+                        start, MIN(start + dr, r1), 0, cne1,
+                        (const char *) src0->data + cur_a*nb02, matrix_rows, row_size, src1_cont, wdata
+                    );
+                }
+            }
+        }
+
+        ggml_compute_forward_mul_mat_id_scale(params, dst);
+        return;
+    }
 
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
@@ -3156,7 +3241,7 @@ struct ggml_cplan ggml_graph_plan(
                         // matrix_rows
                         cur += n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping) + sizeof(int64_t);
                         // atomic_current_chunk
-                        cur += CACHE_LINE_SIZE*n_as + CACHE_LINE_SIZE;
+                        cur += CACHE_LINE_SIZE*n_as*2 + CACHE_LINE_SIZE;
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
@@ -4127,6 +4212,8 @@ void ggml_cpu_init(void) {
     static bool is_first_call = true;
 
     if (is_first_call) {
+        ggml_numa_experts_init();
+
         // initialize GELU, Quick GELU, SILU and EXP F32 tables
         {
             const uint64_t t_start = ggml_time_us(); UNUSED(t_start);

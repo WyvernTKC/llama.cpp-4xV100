@@ -41,6 +41,9 @@ void ggml_cuda_expert_cache_gather(ggml_backend_cuda_context & ctx, const ggml_t
 void ggml_cuda_expert_cache_gather_group(ggml_backend_cuda_context & ctx, const ggml_tensor * const * pools, int n,
     const ggml_tensor * ids, ggml_tensor * ids_remap, const ggml_cuda_expert_cpu_args * cpu = nullptr);
 
+// Pins [base, base + size) for access from every device; true if it is already pinned.
+bool ggml_cuda_expert_cache_register_host(const void * base, size_t size);
+
 // Host memory in [base, base + size) that ggml_cuda_expert_cache_create registered for device access: unregistered and
 //   forgotten (its buffer is going away). False if it registered none.
 bool ggml_cuda_expert_cache_unregister_host(const void * base, size_t size);

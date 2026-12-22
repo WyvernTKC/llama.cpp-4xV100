@@ -185,15 +185,23 @@ static bool expert_cpu_ksplit() {
 
 // ---- NUMA placement of the host experts ----
 
-bool ggml_cuda_expert_cpu_place(const ggml_tensor * t) {
+// GGML_NUMA_EXPERTS=1: the CPU backend computes the host experts (MUL_MAT_ID in ggml-cpu.c), whose threads take the first
+//   half of the rows of an expert on the first node and the rest on the second. GGML_CUDA_EXPERT_CPU goes first.
+static bool expert_cpu_numa_rows() {
+    static const bool on = !ggml_cuda_expert_cpu_enabled() && expert_cpu_env_f("GGML_NUMA_EXPERTS", 0.0f) != 0.0f;
+    return on;
+}
+
+// touches the pages of an expert weight first on the node that reads them
+static bool expert_cpu_place_pages(const ggml_tensor * t) {
     static const bool place = expert_cpu_env_f("GGML_CUDA_EXPERT_CPU_PLACE", 1.0f) != 0.0f;
     const expert_cpu_topology & topo = expert_cpu_topo();
-    if (!ggml_cuda_expert_cpu_enabled() || !place || topo.n_nodes < 2 || t->data == nullptr || t->ne[2] <= 1 ||
+    if (!(expert_cpu_numa_rows() || (ggml_cuda_expert_cpu_enabled() && place)) || topo.n_nodes < 2 || t->data == nullptr || t->ne[2] <= 1 ||
             !ggml_is_contiguous(t) || strstr(t->name, "_exps.weight") == nullptr) {
         return false;
     }
     // down is split by K: device-major it is one piece of every row per device (ggml_backend_meta_dm), even split assumed
-    const int     n_pieces     = strstr(t->name, "ffn_down_exps") != nullptr ? ggml_cuda_info().device_count : 1;
+    const int     n_pieces     = !expert_cpu_numa_rows() && strstr(t->name, "ffn_down_exps") != nullptr ? ggml_cuda_info().device_count : 1;
     const size_t  expert_bytes = t->nb[2];
     const int64_t n_rows       = t->ne[1];
     if (expert_bytes % n_pieces != 0 || (expert_bytes / n_pieces) % n_rows != 0) {
@@ -241,13 +249,42 @@ bool ggml_cuda_expert_cpu_place(const ggml_tensor * t) {
 
 // A host buffer of 1 GiB or more (the host experts) is committed but not touched, so ggml_cuda_expert_cpu_place can put
 //   the pages of its expert weights on their nodes before the loader writes them; the expert cache pins it later
-//   (expert_cache_register_host).
+//   (expert_cache_register_host). With GGML_NUMA_EXPERTS there may be no expert cache: it is pinned when its last tensor
+//   is placed, and only a buffer of 8 GiB or more is taken, which is never a compute buffer.
 static std::mutex                                g_host_mutex;
 static std::vector<std::pair<void *, size_t>>    g_host_bufs;
 
+bool ggml_cuda_expert_cpu_place(const ggml_tensor * t) {
+    const bool placed = expert_cpu_place_pages(t);
+    if (!expert_cpu_numa_rows() || t->data == nullptr) {
+        return placed;
+    }
+    const char * end = (const char *) t->data + ggml_nbytes(t);
+    std::pair<void *, size_t> buf = {nullptr, 0};
+    {
+        std::lock_guard<std::mutex> lock(g_host_mutex);
+        for (const std::pair<void *, size_t> & b : g_host_bufs) {
+            const char * buf_end = (const char *) b.first + b.second;
+            if (end > (const char *) b.first && end <= buf_end && buf_end - end < 64) {
+                buf = b;
+            }
+        }
+    }
+    if (buf.first != nullptr) {
+        const int64_t t0 = expert_cpu_now_us();
+        if (ggml_cuda_expert_cache_register_host(buf.first, buf.second)) {
+            GGML_LOG_INFO("%s: %.2f GiB of host memory pinned in %.1f s\n", __func__, buf.second/1073741824.0, (expert_cpu_now_us() - t0)/1e6);
+        } else {
+            GGML_LOG_WARN("%s: the host experts are not pinned, their copies to the GPUs will be slow\n", __func__);
+        }
+    }
+    return placed;
+}
+
 void * ggml_cuda_expert_cpu_host_alloc(size_t size) {
     static const bool place = expert_cpu_env_f("GGML_CUDA_EXPERT_CPU_PLACE", 1.0f) != 0.0f;
-    if (!ggml_cuda_expert_cpu_enabled() || !place || size < (1ull << 30) || expert_cpu_topo().n_nodes < 2) {
+    const bool want = expert_cpu_numa_rows() ? size >= (8ull << 30) : ggml_cuda_expert_cpu_enabled() && place && size >= (1ull << 30);
+    if (!want || expert_cpu_topo().n_nodes < 2) {
         return nullptr;
     }
     void * p = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -258,8 +295,8 @@ void * ggml_cuda_expert_cpu_host_alloc(size_t size) {
     }
     std::lock_guard<std::mutex> lock(g_host_mutex);
     g_host_bufs.push_back({p, size});
-    GGML_LOG_INFO("%s: %.2f GiB of host memory placed on the NUMA nodes by first touch, pinned by the expert cache\n", __func__,
-        size/1073741824.0);
+    GGML_LOG_INFO("%s: %.2f GiB of host memory placed on the NUMA nodes by first touch%s\n", __func__, size/1073741824.0,
+        expert_cpu_numa_rows() ? "" : ", pinned by the expert cache");
     return p;
 }
 

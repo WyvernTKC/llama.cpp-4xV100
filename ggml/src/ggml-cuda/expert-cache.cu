@@ -943,6 +943,10 @@ static const char * expert_cache_register_host(const void * buf, size_t size, co
     return dev_base != nullptr ? dev_base + (p - wbase) : nullptr;
 }
 
+bool ggml_cuda_expert_cache_register_host(const void * base, size_t size) {
+    return expert_cache_register_host(base, size, base, size) != nullptr;
+}
+
 bool ggml_cuda_expert_cache_unregister_host(const void * base, size_t size) {
     std::lock_guard<std::mutex> lock(g_host_regs_mutex);
     bool any = false;
