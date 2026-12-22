@@ -39,6 +39,9 @@ bool ggml_cuda_mul_mat_vec_q_glu_sibling(const ggml_tensor * x, const ggml_tenso
 //   it); else it reads only the q8_1 copy, made or found before the launch, so dst may lie over src1
 bool ggml_cuda_mul_mat_vec_q_reads_f32_src1(const ggml_tensor * src0, const ggml_tensor * dst);
 
+// whether the MUL_MAT w*y of a verify batch runs as mul_mat_vec_q8_0_ring (mmvq-ring.cu), alone or with sibling rows: it reads y as f32
+bool ggml_cuda_mul_mat_vec_q_ring(const ggml_tensor * w, const ggml_tensor * y);
+
 void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 

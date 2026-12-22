@@ -7813,6 +7813,9 @@ static void ggml_cuda_q8_1_request(ggml_backend_cuda_context * cuda_ctx, const g
             const bool mmvq = n->op == GGML_OP_MUL_MAT ?
                 ggml_cuda_mul_mat_choose(*cuda_ctx, n->src[0], y, n) == GGML_CUDA_MUL_MAT_PATH_MMVQ && !ggml_cuda_op_mul_mat_use_fwht(n) :
                 ggml_is_quantized(n->src[0]->type) && n->ne[2] <= get_mmvq_mmid_max_batch(n->src[0]->type, cc);
+            if (mmvq && n->op == GGML_OP_MUL_MAT && ggml_cuda_mul_mat_vec_q_ring(n->src[0], y)) {
+                return; // it reads the f32 values
+            }
             if (mmvq) {
                 // all of t as one row, or its rows as the tokens of a batch when a row needs no q8_1 padding (an MMVQ
                 //   batch reads its rows at the padded stride)
@@ -15349,6 +15352,7 @@ void ggml_cuda_spin_init(int device) {
         ggml_cuda_spin_set_norm(cfg);
         ggml_cuda_spin_set_expert_cpu(cfg);
         ggml_cuda_spin_set_mmvq(cfg);
+        ggml_cuda_spin_set_mmvq_ring(cfg);
     });
 }
 
@@ -15359,6 +15363,7 @@ void ggml_cuda_spin_print() {
         "rms_norm_pre_add_ar_f32 (q8_1 blocks)", "rms_norm_pre_add_ar_split_f32", "ggml_cuda_ar_kernel", "mul_mat_vec_f_router",
         "hc_post_blocks_sync", "row_split_reduce", "rms_norm_pre_add_f32 (q8_1 blocks)", "rms_norm_add_rms_norm_f32 (q8_1 blocks)",
         "expert_cpu_wait_add", "rms_norm_add_rms_norm_ar_split_f32", "mul_mat_vec_q (q8_1 copy)",
+        "mul_mat_vec_q8_0_ring",
     };
     if (ggml_cuda_spin_records == nullptr) {
         return;

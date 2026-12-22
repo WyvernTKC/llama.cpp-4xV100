@@ -162,7 +162,15 @@ static __device__ __forceinline__ void ggml_cuda_syncwarp() {
 //   per k head, then per head, the count of the blocks done reading them, for the last one to store the new inputs
 #define GGML_CUDA_GDN_OWNER_HEADS    512
 #define GGML_CUDA_GDN_OWNERS         (GGML_CUDA_Q8_1_SLOTS + 2*32*GGML_CUDA_Q8_1_GROUP_COUNT)
-#define GGML_CUDA_BLOCK_FLAGS        (GGML_CUDA_GDN_OWNERS + 2*GGML_CUDA_GDN_OWNER_HEADS)
+// mul_mat_vec_q8_0_ring: a launch number per block group, then the lines (uint4) in which the K ranges of a row group meet, for up to
+//   GGML_CUDA_MMVQ_RING_GROUPS row groups per block group from 2 of the 3 K ranges
+#define GGML_CUDA_MMVQ_RING_BLOCKS     26
+#define GGML_CUDA_MMVQ_RING_GROUPS     64
+#define GGML_CUDA_MMVQ_RING_LINE_COUNT 22
+#define GGML_CUDA_MMVQ_RING_EPOCH      (GGML_CUDA_GDN_OWNERS + 2*GGML_CUDA_GDN_OWNER_HEADS)
+#define GGML_CUDA_MMVQ_RING_LINES      (GGML_CUDA_MMVQ_RING_EPOCH + 32)
+#define GGML_CUDA_BLOCK_FLAGS          (GGML_CUDA_MMVQ_RING_LINES + GGML_CUDA_MMVQ_RING_BLOCKS*GGML_CUDA_MMVQ_RING_GROUPS*2*GGML_CUDA_MMVQ_RING_LINE_COUNT*4)
+static_assert(GGML_CUDA_MMVQ_RING_LINES % 4 == 0, "the ring lines are 128-bit");
 static_assert(GGML_CUDA_Q8_1_SLOTS % 2 == 0, "the q8_1 slots are 64-bit");
 
 [[noreturn]]

@@ -8142,7 +8142,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_mul_mat_sibling_rows(GGML_TYPE_Q8_0, 10240, 320, 4, 0, n_tokens));
         test_cases.emplace_back(new test_mul_mat_sibling_rows(GGML_TYPE_Q8_0, 2560, 2560, 1536, 12, n_tokens));
     }
-    test_cases.emplace_back(new test_mul_mat_sibling_rows(GGML_TYPE_Q8_0, 5376, 2048, 1024, 1024, 6));
+    // the rows of gemma-4-31B per device in a verify batch: Q, K and V, gate and up; on Volta 5-8 tokens take the ring kernel
+    for (int64_t n_tokens : { 4, 5, 6, 7, 8 }) {
+        test_cases.emplace_back(new test_mul_mat_sibling_rows(GGML_TYPE_Q8_0, 5376, 2048, 1024, 1024, n_tokens));
+        test_cases.emplace_back(new test_mul_mat_sibling_rows(GGML_TYPE_Q8_0, 5376, 5376, 5376, 0,    n_tokens));
+    }
+    test_cases.emplace_back(new test_mul_mat_sibling_rows(GGML_TYPE_Q8_0, 5376, 216, 1032, 208, 7));
+    test_cases.emplace_back(new test_mul_mat_sibling_rows(GGML_TYPE_Q8_0, 5376, 2048, 1024, 1024, 7, 0, true));
     test_cases.emplace_back(new test_mul_mat_sibling_rows(GGML_TYPE_Q8_0, 2560, 2560, 12, 12, 3));
     for (int64_t n_tokens : {1, 2, 4, 8, 16}) {
         test_cases.emplace_back(new test_mul_mat_sibling_rows(GGML_TYPE_Q8_0, 3072, 768, 2304, 1152, n_tokens, 0, true));

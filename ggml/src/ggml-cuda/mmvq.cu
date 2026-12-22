@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "mmvq.cuh"
+#include "mmvq-ring.cuh"
 #include "allreduce-p2p.cuh"
 #include "quantize.cuh"
 #include "spin.cuh"
@@ -18,6 +19,11 @@
 #include <type_traits>
 
 GGML_CUDA_SPIN_SETTER(mmvq)
+
+// The tokens from which mul_mat_vec_q8_0_ring is faster: its time stays the same for 4 to 8, that of mul_mat_vec_q grows. An output matrix takes
+//   several launches of the ring kernel (gemma-4-31B, 65536 rows per device: +5% at 5 tokens, +3% at 6, -4% at 7).
+#define MMVQ_RING_MIN_COLS       5
+#define MMVQ_RING_MIN_COLS_PARTS 7
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
 // has little exposed latency left to hide and the extra requests cost more than they save.
@@ -3579,6 +3585,30 @@ static void ggml_cuda_mul_mat_vec_q_impl(
         }
     }
 
+    if (!ids && src1_rot == 0 && ggml_cuda_mul_mat_vec_q_ring(src0, src1)) {
+        const int stride_dst = fusion_local.cat_stride != 0 ? (int) fusion_local.cat_stride : (int) (nb1/ts_dst);
+        ggml_cuda_mmvq_ring_mat mats[3] = {{ src0->data, dst_d, (int) ne01, stride_dst }};
+        int     n_mats = 1;
+        int64_t nrows  = ne01;
+        // it reads src1 while it writes dst
+        bool ok = !ggml_cuda_tensors_overlap(fusion && fusion->cat ? fusion->cat : dst, src1);
+        if (fusion) {
+            const ggml_tensor * sib_dst[2] = { fusion->sib_dst, fusion->sib2_dst };
+            const ggml_tensor * sib_x[2]   = { fusion->sib,     fusion->sib2 };
+            float *             sib_d[2]   = { fusion_local.sib_dst, fusion_local.sib2_dst };
+            for (int i = 0; i < 2 && sib_x[i] != nullptr; ++i) {
+                const int n = (int) sib_x[i]->ne[1];
+                mats[n_mats++] = { sib_x[i]->data, sib_d[i], n, fusion_local.cat_stride != 0 ? stride_dst : n };
+                nrows += n;
+                ok = ok && ggml_cuda_mul_mat_vec_q_ring(sib_x[i], src1) && !ggml_cuda_tensors_overlap(sib_dst[i], src1);
+            }
+        }
+        if (ok && ggml_cuda_mmvq_ring_rows_ok(n_mats, nrows)) {
+            ggml_cuda_mmvq_ring(mats, n_mats, nb01, (const float *) src1->data, (int) (nb11/ts_src1), (int) ne11, ctx.block_flags_get(), stream);
+            return;
+        }
+    }
+
     // a short q8_0 row (and with ids q4_0 / q4_1) quantizes its own part of src1, see mul_mat_vec_q_short
     {
         const int     cc            = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -3757,6 +3787,18 @@ bool ggml_cuda_mul_mat_vec_q_moe_sibling(const ggml_tensor * src0, const ggml_te
         ggml_nrows(sib) == sib->ne[1] &&
         sib_y->type == GGML_TYPE_F32 && ggml_is_contiguous(sib_y) && ggml_nelements(sib_y) == src0->ne[0] &&
         !ggml_cuda_mul_mat_vec_q_short_sibling(src0, src1, ids, sib, sib_y);
+}
+
+// GGML_CUDA_NO_MMVQ_RING=1 turns it off
+bool ggml_cuda_mul_mat_vec_q_ring(const ggml_tensor * w, const ggml_tensor * y) {
+    static const bool disabled = getenv("GGML_CUDA_NO_MMVQ_RING") != nullptr;
+    const auto & info = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    return !disabled && w->type == GGML_TYPE_Q8_0 && y->type == GGML_TYPE_F32 && w->ne[0] == GGML_CUDA_MMVQ_RING_K &&
+        y->ne[1] >= (w->ne[1] <= GGML_CUDA_MMVQ_RING_MAX_ROWS ? MMVQ_RING_MIN_COLS : MMVQ_RING_MIN_COLS_PARTS) &&
+        y->ne[1] <= MMVQ_MAX_BATCH_SIZE && ggml_nrows(w) == w->ne[1] && ggml_nrows(y) == y->ne[1] &&
+        info.cc == GGML_CUDA_CC_VOLTA && info.nsm >= 3*GGML_CUDA_MMVQ_RING_BLOCKS && info.physical_share_count <= 1 &&
+        ggml_cuda_mmvq_ring_rows_ok(1, w->ne[1]) && (uintptr_t) w->data % 16 == 0 && w->nb[1] % 16 == 0 &&
+        (uintptr_t) y->data % 16 == 0 && y->nb[1] % 16 == 0;
 }
 
 bool ggml_cuda_mul_mat_vec_q_reads_f32_src1(const ggml_tensor * src0, const ggml_tensor * dst) {

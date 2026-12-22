@@ -2129,6 +2129,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 4096, 6, 4096, {1, 1}, {1, 1}));
 
+    // long q8_0 rows in a verify batch (gemma-4-31B's down projection per device), few rows, and more than a launch of the ring kernel takes
+    for (int64_t n : { 4, 5, 6, 7, 8 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 5376, n, 5376, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 208,   7, 5376, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 300,   7, 5376, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 13320, 7, 5376, {1, 1}, {1, 1}));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
