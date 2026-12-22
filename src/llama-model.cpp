@@ -888,12 +888,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
             if (std::regex_match(tensor_name, pattern_ssm_a_weight) || std::regex_match(tensor_name, pattern_ssm_dt) ||
                     std::regex_match(tensor_name, pattern_ssm_norm) || std::regex_match(tensor_name, pattern_r_cache) ||
-                    std::regex_match(tensor_name, pattern_s_cache)) {
+                    std::regex_match(tensor_name, pattern_s_cache) || std::regex_match(tensor_name, pattern_spk_cache) ||
+                    std::regex_match(tensor_name, pattern_spv_cache) || std::regex_match(tensor_name, pattern_spgb_cache)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
-            }
-            if (std::regex_match(tensor_name, pattern_spk_cache) || std::regex_match(tensor_name, pattern_spv_cache) ||
-                    std::regex_match(tensor_name, pattern_spgb_cache)) {
-                GGML_ABORT("%s: the NemoChonk rollback replay has no -sm tensor split", tensor->name);
             }
         }
         // page statistics of page-sparse decode [4*d, n_head_kv, n_page] go with the K cache: split by kv head where
@@ -1270,11 +1267,28 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
             // the conv weight [d_conv, channels] and its state, [d_conv - 1, channels] per cell
             if (std::regex_match(tensor_name, pattern_ssm_conv1d) || std::regex_match(tensor_name, pattern_r_cache)) {
-                const int64_t taps = std::regex_match(tensor_name, pattern_r_cache) ? hparams.ssm_d_conv - 1 : 1;
-                if (tensor->ne[axis] != taps * h * (dk*(1 + r) + dv*r)) {
-                    GGML_ABORT("%s: the NemoChonk rollback replay has no -sm tensor split", tensor->name);
+                const int64_t taps     = std::regex_match(tensor_name, pattern_r_cache) ? hparams.ssm_d_conv - 1 : 1;
+                const int64_t channels = h * (dk*(1 + r) + dv*r);
+                if (tensor->ne[axis] != taps * channels) {
+                    // replay: [channels, window + pending] per cell, every column is a [q|k|v] block
+                    GGML_ASSERT(tensor->ne[axis] % channels == 0);
+                    std::vector<std::pair<int64_t, uint32_t>> segments;
+                    for (int64_t col = 0; col < tensor->ne[axis] / channels; col++) {
+                        segments.push_back({h*dk, 1 + r});
+                        segments.push_back({h*dv, r});
+                    }
+                    return segments;
                 }
                 return {{taps*h*dk, 1 + r}, {taps*h*dv, r}};
+            }
+            // replay pending inputs, per step: k and the padded v [d_k, h], then the gates and betas [h]
+            if (std::regex_match(tensor_name, pattern_spk_cache) || std::regex_match(tensor_name, pattern_spv_cache)) {
+                GGML_ASSERT(tensor->ne[axis] % (h*dk) == 0);
+                return {{h*dk, uint32_t(tensor->ne[axis] / (h*dk))}};
+            }
+            if (std::regex_match(tensor_name, pattern_spgb_cache)) {
+                GGML_ASSERT(tensor->ne[axis] % h == 0);
+                return {{h, uint32_t(tensor->ne[axis] / h)}};
             }
         }
         if (is_inkling2 && std::regex_match(tensor_name, pattern_s_cache)) {
@@ -1585,11 +1599,24 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return {g*dk, g*dv};
             }
             if (std::regex_match(tensor_name, pattern_r_cache)) {
-                GGML_ASSERT(segments.size() == 2);
-                return {dc*g*dk, dc*g*dv};
+                if (segments.size() == 2) {
+                    return {dc*g*dk, dc*g*dv};
+                }
+                // replay: one conv column after the other
+                std::vector<int64_t> ret;
+                for (size_t is = 0; is < segments.size(); is++) {
+                    ret.push_back(g*(is % 2 == 0 ? dk : dv));
+                }
+                return ret;
             }
             if (std::regex_match(tensor_name, pattern_s_cache)) {
                 return {g*dk*dk};
+            }
+            if (std::regex_match(tensor_name, pattern_spk_cache) || std::regex_match(tensor_name, pattern_spv_cache)) {
+                return {g*dk};
+            }
+            if (std::regex_match(tensor_name, pattern_spgb_cache)) {
+                return {g};
             }
             if (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_kv_weight)) {
                 const bool is_v = tensor_name.find(".attn_v") != std::string::npos;

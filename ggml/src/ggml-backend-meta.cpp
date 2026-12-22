@@ -2547,6 +2547,31 @@ struct ggml_backend_meta_ss_resolver {
     ggml_backend_meta_split_state (*leaf)(void * ud, const ggml_tensor * tensor);
 };
 
+// segments that are the same block several times over (the conv columns of a NemoChonk replay row): one segment that
+//   repeats, so that a reshape or view that takes the blocks apart finds the split inside a block
+static void ggml_backend_meta_merge_repeated_segments(ggml_backend_meta_split_state & ss, size_t n_bufs) {
+    for (uint32_t len = 1; len <= ss.n_segments/2; len++) {
+        bool repeats = ss.n_segments % len == 0;
+        for (size_t s = len; repeats && s < ss.n_segments; s++) {
+            repeats = ss.nr[s] == ss.nr[s - len] &&
+                std::equal(ss.ne + s*n_bufs, ss.ne + (s + 1)*n_bufs, ss.ne + (s - len)*n_bufs);
+        }
+        if (!repeats) {
+            continue;
+        }
+        for (size_t j = 0; j < n_bufs; j++) {
+            int64_t ne = 0;
+            for (size_t s = 0; s < len; s++) {
+                ne += ss.ne[s*n_bufs + j]*ss.nr[s];
+            }
+            ss.ne[j] = ne;
+        }
+        ss.nr[0]      = ss.n_segments/len;
+        ss.n_segments = 1;
+        return;
+    }
+}
+
 static struct ggml_backend_meta_split_state ggml_backend_meta_derive_split_state(
         const ggml_backend_meta_ss_resolver & res, const struct ggml_tensor * tensor, bool assume_sync, bool & sync_dependent) {
     // FIXME Currently this function preserves/erases the information in n_segments and nr in an inconsistent way.
@@ -3222,6 +3247,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_derive_split_state
             if (res.soft && src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
                 return ss_unknown;
             }
+            ggml_backend_meta_merge_repeated_segments(src_ss[i], n_bufs);
             GGML_ASSERT(src_ss[i].axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
         }
 

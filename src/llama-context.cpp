@@ -208,6 +208,16 @@ llama_context::llama_context(
         cparams.n_rs_seq = 0;
     }
 
+    // -sm tensor splits every conv column of a NemoChonk replay row in 2 segments, and a split holds 16
+    if (model.arch == LLM_ARCH_NEMOCHONK && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        const uint32_t n_rs_max = 8 - hparams.ssm_d_conv;
+        if (cparams.n_rs_seq > n_rs_max) {
+            LLAMA_LOG_WARN("%s: n_rs_seq = %u is too long for -sm tensor, using %u: longer drafts are slow, each needs a checkpoint\n",
+                    __func__, cparams.n_rs_seq, n_rs_max);
+            cparams.n_rs_seq = n_rs_max;
+        }
+    }
+
     // TODO: consider a dedicated llm_arch_supports_rs_replay helper for the delta-net architecture list
     // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
     cparams.rs_replay = cparams.n_rs_seq > 0 && (
