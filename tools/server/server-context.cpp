@@ -1351,6 +1351,7 @@ public:
 
     // --image-model: the parts of a text-to-image model around the loaded backbone
     std::unique_ptr<server_image_model> image_model;
+    json image_info; // see server_routes::images_info
 
     bool load_image_model() {
         const std::string & path = params_base.image_model;
@@ -1394,11 +1395,56 @@ public:
 
         SRV_INF("loaded the image model in %.2f s, weights %.2f MiB, compute %.2f MiB\n", (ggml_time_us() - t_start)/1e6,
             image_model->size_weights()/1048576.0, image_model->size_compute()/1048576.0);
+
+        // stays valid while the model sleeps
+        if (image_info.empty()) {
+            const std::string size = std::to_string(image_model->size());
+            image_info = {
+                {"model",    std::filesystem::path(path).filename().string()},
+                {"size",     size + "x" + size},
+                {"can_edit", can_edit_images()},
+                {"tasks",    json::array()},
+            };
+            for (const auto & task : server_image_task::all()) {
+                image_info["tasks"].push_back(task.name);
+            }
+        }
         return true;
     }
 
+    bool can_edit_images() const {
+        return image_model && image_model->can_edit() && mctx && mtmd_support_vision(mctx);
+    }
+
+    // text and media of a prompt from position 0, returns the next position
+    llama_pos process_image_prompt(const server_slot & slot, const server_tokens & tokens) {
+        common_batch batch(ctx_tgt);
+        llama_pos pos = 0;
+        const auto flush = [&]() {
+            if (batch.size() > 0 && llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                throw std::runtime_error("failed to process the prompt");
+            }
+            batch.clear();
+        };
+        for (size_t i = 0; i < tokens.size(); ) {
+            if (tokens[i] != LLAMA_TOKEN_NULL) {
+                batch.add(tokens[i++], pos++, slot.id, false);
+                continue;
+            }
+            flush();
+            const auto & chunk = tokens.find_chunk(i);
+            if (mtmd_helper_eval_chunk_single(mctx, ctx_tgt, chunk.get(), pos, slot.id, llama_n_batch(ctx_tgt), false, &pos) != 0) {
+                throw std::runtime_error("failed to process the source picture");
+            }
+            i += mtmd_input_chunk_get_n_tokens(chunk.get());
+        }
+        flush();
+        return pos;
+    }
+
     // one picture: the prompt, then one pass over the code rows, which see each other in both directions
-    std::unique_ptr<server_task_result_image> generate_image(server_slot & slot, const llama_tokens & tokens, const std::string & prompt, uint32_t seed) {
+    std::unique_ptr<server_task_result_image> generate_image(server_slot & slot, const server_tokens & tokens, const struct server_task::image & inp) {
+        const uint32_t seed = inp.seed;
         slot.prompt_clear();
 
         const bool causal = llama_get_causal_attn(ctx_tgt);
@@ -1415,16 +1461,9 @@ public:
             const auto    state   = image_model->draw_state(seed);
             const auto    rows    = image_model->embed(state);
 
-            common_batch batch(ctx_tgt);
-            llama_pos pos = 0;
-            for (const llama_token token : tokens) {
-                batch.add(token, pos++, slot.id, false);
-            }
-            if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
-                throw std::runtime_error("failed to process the prompt");
-            }
+            llama_pos pos = process_image_prompt(slot, tokens);
 
-            batch.clear();
+            common_batch batch(ctx_tgt);
             for (int32_t i = 0; i < n_code; i++, pos++) {
                 const llama_pos pos_row[GGML_MROPE_SECTIONS] = { pos, pos, pos, 0 };
                 batch.add_embd({ rows.data() + (size_t) i*n_embd, 1, (size_t) n_embd }, pos_row, slot.id, false);
@@ -1442,7 +1481,8 @@ public:
             const auto codes = image_model->sample(image_model->logits(state, hidden), seed);
             const int64_t t_head = ggml_time_us();
 
-            res->rgb  = image_model->decode(codes, image_model->encode_text(prompt));
+            const auto text = image_model->encode_text(inp.prompt);
+            res->rgb  = inp.source.empty() ? image_model->decode(codes, text) : image_model->decode(codes, text, inp.source, inp.edit_id);
             res->size = image_model->size();
             res->seed = seed;
             res->n_prompt = (int32_t) tokens.size();
@@ -4369,7 +4409,7 @@ private:
                         break;
                     }
                     try {
-                        auto res = generate_image(*slot, task.tokens.get_text_tokens(), task.image.prompt, task.image.seed);
+                        auto res = generate_image(*slot, task.tokens, task.image);
                         SLT_INF(*slot, "image, %d prompt tokens, seed %u: backbone %.1f ms, head %.1f ms, decoder %.1f ms\n",
                             res->n_prompt, res->seed, res->t_backbone_ms, res->t_head_ms, res->t_decoder_ms);
                         res->id    = task.id;
@@ -7828,7 +7868,11 @@ void server_routes::init_routes() {
     };
 
     this->post_images_oai = [this](const server_http_req & req) {
-        return handle_images_impl(req);
+        return handle_images_impl(req, false);
+    };
+
+    this->post_images_edits_oai = [this](const server_http_req & req) {
+        return handle_images_impl(req, true);
     };
 
     const auto handle_decision = [this](const server_http_req & req, const server_decision_context & decision) {
@@ -8426,7 +8470,59 @@ json server_routes::tts_info() const {
     };
 }
 
-std::unique_ptr<server_res_generator> server_routes::handle_images_impl(const server_http_req & req) {
+json server_routes::images_info() const {
+    return ctx_server.image_info;
+}
+
+bool server_routes::run_images(const json & body, bool is_edit, const std::function<bool()> & should_stop, json & result, std::string & error) {
+    const server_http_req req { {}, {}, is_edit ? "/v1/images/edits" : "/v1/images/generations", "", body.dump(), {}, should_stop };
+    std::unique_ptr<server_res_generator> res;
+    try {
+        res = handle_images_impl(req, is_edit);
+    } catch (const std::exception & e) {
+        error = e.what();
+        return false;
+    }
+    if (res->status != 200) {
+        error = res->data;
+        return false;
+    }
+    if (res->data.empty()) {
+        error = "cancelled";
+        return false;
+    }
+    result = json::parse(res->data);
+    return true;
+}
+
+// the picture to edit: an uploaded file, or "image" / "images" in the forms of the OpenAI API
+static std::vector<raw_buffer> get_source_pictures(const server_http_req & req, const json & body, const common_params & params) {
+    std::vector<raw_buffer> files;
+    for (const auto & [name, file] : req.files) {
+        if (name == "image" || name.rfind("image[", 0) == 0) {
+            files.push_back(file.data);
+        }
+    }
+    const std::function<void(const json &)> add = [&](const json & value) {
+        if (value.is_array()) {
+            for (const auto & item : value) {
+                add(item);
+            }
+        } else if (value.is_object()) {
+            add(value.contains("image_url") ? value.at("image_url") : json_value(value, "url", json()));
+        } else if (value.is_string()) {
+            handle_media(files, value.get<std::string>(), params.media_path, params.media_allow_private_urls);
+        }
+    };
+    for (const char * key : { "image", "images" }) {
+        if (body.contains(key)) {
+            add(body.at(key));
+        }
+    }
+    return files;
+}
+
+std::unique_ptr<server_res_generator> server_routes::handle_images_impl(const server_http_req & req, bool is_edit) {
     auto res = create_response();
     if (!ctx_server.image_model) {
         res->error(format_error_response("This server does not generate images. Start it with an image model (`--image-model`)", ERROR_TYPE_NOT_SUPPORTED));
@@ -8437,9 +8533,41 @@ std::unique_ptr<server_res_generator> server_routes::handle_images_impl(const se
         res->error(format_error_response(message, ERROR_TYPE_INVALID_REQUEST));
     };
 
-    const json body = json::parse(req.body);
-    const std::string prompt = json_value(body, "prompt", std::string());
-    if (string_strip(prompt).empty()) {
+    json body = json::parse(req.body);
+    // form fields arrive as strings
+    for (const char * key : { "n", "seed" }) {
+        if (body.contains(key) && body[key].is_string()) {
+            body[key] = std::stoll(body[key].get<std::string>());
+        }
+    }
+    if (body.contains("stream") && body["stream"].is_string()) {
+        body["stream"] = body["stream"] == "true";
+    }
+
+    std::string prompt = json_value(body, "prompt", std::string());
+
+    const server_image_task * edit = nullptr;
+    if (is_edit) {
+        if (!ctx_server.can_edit_images()) {
+            res->error(format_error_response("This server does not edit images. It needs the vision encoder of the backbone (`--mmproj`) and an image model with the editing decoder", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+        const std::string name = json_value(body, "task", std::string("free"));
+        edit = server_image_task::find(name);
+        if (edit == nullptr) {
+            std::string names;
+            for (const auto & task : server_image_task::all()) {
+                names += (names.empty() ? "" : ", ") + std::string(task.name);
+            }
+            invalid("\"task\" must be one of: " + names);
+            return res;
+        }
+        if (req.files.count("mask") > 0 || (body.contains("mask") && !body.at("mask").is_null())) {
+            invalid("\"mask\" is not supported, the model edits the whole picture");
+            return res;
+        }
+    }
+    if ((!edit || edit->needs_prompt) && string_strip(prompt).empty()) {
         invalid("\"prompt\" must be a non-empty string");
         return res;
     }
@@ -8470,13 +8598,39 @@ std::unique_ptr<server_res_generator> server_routes::handle_images_impl(const se
     const int64_t seed_in = json_value(body, "seed", (int64_t) -1);
     const uint32_t seed   = seed_in < 0 ? std::random_device{}() : (uint32_t) seed_in;
 
+    std::vector<uint8_t> source;
+    if (is_edit) {
+        const auto files = get_source_pictures(req, body, params);
+        if (files.size() != 1) {
+            invalid(files.empty() ? "\"image\" is missing, the picture to edit" : "only one picture can be edited at a time");
+            return res;
+        }
+        const auto media = mtmd_helper_bitmap_init_from_buf(ctx_server.mctx, files[0].data(), files[0].size(), false, ctx_server.init_opt);
+        const mtmd_helper::video_ptr video(media.video_ctx);
+        const mtmd::bitmap bitmap(media.bitmap);
+        if (!bitmap.ptr || video || mtmd_bitmap_is_audio(bitmap.ptr.get())) {
+            invalid("\"image\" cannot be read as a picture");
+            return res;
+        }
+        source = server_image_prepare(bitmap.data(), (int32_t) bitmap.nx(), (int32_t) bitmap.ny(), image_model.size(), edit->name);
+    }
+
     // the chat format around the prompt, which is cut to the length used in training
-    llama_tokens tokens;
+    server_tokens tokens({}, is_edit);
     {
+        std::string text_backbone = prompt;
+        if (is_edit) {
+            const auto fill = [&](std::string text) {
+                string_replace_all(text, "{prompt}", prompt);
+                return text;
+            };
+            text_backbone = fill(edit->instruction);
+            prompt        = fill(edit->text);
+        }
         const std::string marker = "{prompt}";
         common_chat_msg msg;
         msg.role    = "user";
-        msg.content = image_model.prompt_template();
+        msg.content = is_edit ? get_media_marker() + marker : image_model.prompt_template();
         common_chat_templates_inputs inputs;
         inputs.messages              = { msg };
         inputs.add_generation_prompt = true;
@@ -8488,14 +8642,30 @@ std::unique_ptr<server_res_generator> server_routes::handle_images_impl(const se
             res->error(format_error_response("the chat template of the backbone dropped the prompt", ERROR_TYPE_SERVER));
             return res;
         }
-        llama_tokens part = common_tokenize(ctx_server.vocab, prompt, false, false);
+        llama_tokens part = common_tokenize(ctx_server.vocab, text_backbone, false, false);
         if ((int32_t) part.size() > image_model.n_prompt_max()) {
             part.resize(image_model.n_prompt_max());
         }
-        tokens = common_tokenize(ctx_server.vocab, text.substr(0, pos), false, true);
-        const llama_tokens tail = common_tokenize(ctx_server.vocab, text.substr(pos + marker.size()), false, true);
-        tokens.insert(tokens.end(), part.begin(), part.end());
-        tokens.insert(tokens.end(), tail.begin(), tail.end());
+        const std::string head = text.substr(0, pos);
+        if (is_edit) {
+            const mtmd::bitmap bitmap(image_model.size(), image_model.size(), source.data());
+            const mtmd_bitmap * bitmap_ptr = bitmap.ptr.get();
+            const mtmd_input_text inp = { head.data(), head.size(), /* add_special */ false, /* parse_special */ true };
+            mtmd::input_chunks chunks(mtmd_input_chunks_init());
+            if (mtmd_tokenize(ctx_server.mctx, chunks.ptr.get(), &inp, &bitmap_ptr, 1) != 0) {
+                res->error(format_error_response("failed to tokenize the source picture", ERROR_TYPE_SERVER));
+                return res;
+            }
+            tokens = server_tokens(chunks, true);
+        } else {
+            tokens = server_tokens(common_tokenize(ctx_server.vocab, head, false, true), false);
+        }
+        for (const llama_token token : part) {
+            tokens.push_back(token);
+        }
+        for (const llama_token token : common_tokenize(ctx_server.vocab, text.substr(pos + marker.size()), false, true)) {
+            tokens.push_back(token);
+        }
     }
     if ((int32_t) tokens.size() + image_model.n_code() > meta->slot_n_ctx) {
         invalid("the prompt and the image tokens do not fit in the context (-c)");
@@ -8508,9 +8678,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_images_impl(const se
         for (int32_t i = 0; i < n_images; i++) {
             server_task task(SERVER_TASK_TYPE_IMAGE);
             task.id           = rd.get_new_id();
-            task.tokens       = server_tokens(tokens, false);
+            task.tokens       = tokens.clone();
             task.image.prompt = prompt;
             task.image.seed   = seed + (uint32_t) i;
+            if (is_edit) {
+                task.image.source  = source;
+                task.image.edit_id = edit->decoder_id;
+            }
             tasks.push_back(std::move(task));
         }
         rd.post_tasks(std::move(tasks));

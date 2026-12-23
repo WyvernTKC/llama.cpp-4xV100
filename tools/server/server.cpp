@@ -6,6 +6,7 @@
 #include "server-cors-proxy.h"
 #include "server-stream.h"
 #include "server-tools.h"
+#include "server-mcp-image.h"
 #include "server-mcp-music.h"
 
 #include "arg.h"
@@ -220,6 +221,8 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/audio/speech",             ex_wrapper(routes.post_speech_oai));
     ctx_http.post("/v1/images/generations",    ex_wrapper(routes.post_images_oai));
     ctx_http.post("/images/generations",       ex_wrapper(routes.post_images_oai));
+    ctx_http.post("/v1/images/edits",          ex_wrapper(routes.post_images_edits_oai));
+    ctx_http.post("/images/edits",             ex_wrapper(routes.post_images_edits_oai));
     ctx_http.ws  ("/v1/realtime",              routes.ws_realtime);
     ctx_http.post("/v1/messages",              ex_wrapper(routes.post_anthropic_messages)); // anthropic messages API
     ctx_http.post("/infill",                   ex_wrapper(routes.post_infill));
@@ -617,6 +620,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_tts                    = models_routes->proxy_post;
     routes.post_speech_oai             = models_routes->proxy_post;
     routes.post_images_oai             = models_routes->proxy_post;
+    routes.post_images_edits_oai       = models_routes->proxy_post;
     routes.ws_realtime                 = models_routes->proxy_ws;
     routes.post_anthropic_messages     = models_routes->proxy_post;
     routes.post_anthropic_count_tokens = models_routes->proxy_post;
@@ -810,6 +814,17 @@ static int server_run_instance(common_params & params, server_role & role, commo
     if (params.mcp_music) {
         mcp_music = std::make_unique<server_mcp_music>(params, routes);
         mcp_music->register_routes(ctx_http);
+    }
+
+    // MCP picture tools for an image model (--enable-mcp-images), same place
+    std::unique_ptr<server_mcp_image> mcp_images;
+    if (params.mcp_images) {
+        if (params.mcp_music || params.image_model.empty()) {
+            SRV_ERR("%s", "--enable-mcp-images needs --image-model and does not go with --enable-mcp-music, both serve /mcp\n");
+            return 1;
+        }
+        mcp_images = std::make_unique<server_mcp_image>(params, routes);
+        mcp_images->register_routes(ctx_http);
     }
 
     // setup clean up function, to be called before exit

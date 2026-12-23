@@ -752,6 +752,10 @@ struct common_params {
     bool        mcp_music     = false;
     std::string mcp_music_dir;        // where generated songs are saved as WAV files (empty: kept in memory only)
 
+    // MCP server endpoint (/mcp) for pictures with an image model (--image-model)
+    bool        mcp_images     = false;
+    std::string mcp_images_dir;       // where the pictures are saved as PNG files (empty: kept in memory only)
+
     // router server configs
     std::string models_dir    = "";     // directory containing models for the router server
     std::string models_preset = "";     // directory containing model presets for the router server

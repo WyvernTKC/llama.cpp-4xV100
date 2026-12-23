@@ -207,7 +207,7 @@ struct server_image_model::impl {
         std::vector<ggml_tensor *> inp;
         ggml_tensor * out = nullptr;
     };
-    stage st_embed, st_head, st_text, st_dec;
+    stage st_embed, st_head, st_text, st_dec, st_edit;
 
     ~impl() {
         if (parked) {
@@ -437,40 +437,87 @@ struct server_image_model::impl {
             return layer_norm(ctx, "clip.ln_final", x);
         });
 
-        // rows: class, picture patches (all start from the mask token), codes, text
-        build(st_dec, "decoder", [&](ggml_context * ctx, stage & st) {
-            ggml_tensor * codes = input(ctx, st, GGML_TYPE_I32, n_code, 1);
-            ggml_tensor * text  = input(ctx, st, GGML_TYPE_F32, n_embd_clip, n_ctx_clip);
-            codes = ggml_reshape_1d(ctx, codes, n_code);
+        build(st_dec, "decoder", [&](ggml_context * ctx, stage & st) { return build_decoder(ctx, st, false); });
+        if (can_edit()) {
+            build(st_edit, "edit decoder", [&](ggml_context * ctx, stage & st) { return build_decoder(ctx, st, true); });
+        }
+    }
 
-            ggml_tensor * pos = get("dec.positional_embedding");
-            const int64_t width = pos->ne[0];
-            const int64_t n_pat = (int64_t) n_grid*n_grid;
-            ggml_tensor * cls = ggml_add(ctx, ggml_view_2d(ctx, pos, width, 1, pos->nb[1], 0), get("dec.class_embedding"));
-            ggml_tensor * pat = ggml_add(ctx, ggml_view_2d(ctx, pos, width, n_pat, pos->nb[1], pos->nb[1]), get("dec.mask_token"));
-            ggml_tensor * lat = linear(ctx, "dec.decoder_embed", ggml_get_rows(ctx, get("dec.codebook"), codes));
-            lat  = ggml_add(ctx, lat, get("dec.latent_token_positional_embedding"));
-            text = ggml_add(ctx, linear(ctx, "dec.text_guidance_proj", text), get("dec.text_guidance_positional_embedding"));
+    bool can_edit() const {
+        return tensors.count("dec.cond_task.weight") > 0;
+    }
 
-            ggml_tensor * x = ggml_concat(ctx, ggml_concat(ctx, cls, pat, 1), ggml_concat(ctx, lat, text, 1), 1);
-            x = layer_norm(ctx, "dec.ln_pre", x);
-            for (int il = 0; il < dec_layers; il++) {
-                x = block(ctx, "dec.transformer." + std::to_string(il), x, dec_heads, nullptr, false);
+    // picture features of the source of an edit, one row per patch
+    ggml_tensor * build_source(ggml_context * ctx, ggml_tensor * source, ggml_tensor * task) const {
+        ggml_tensor * x = source; // [side, side, 3]
+        for (const int i : { 0, 2, 4, 6 }) {
+            const std::string name = "dec.cond_in." + std::to_string(i);
+            ggml_tensor * bias = get(name + ".bias");
+            const int pad = i == 6 ? 0 : 1;
+            x = ggml_conv_2d(ctx, get(name + ".weight"), x, 2, 2, pad, pad, 1, 1);
+            x = ggml_add(ctx, x, ggml_reshape_3d(ctx, bias, 1, 1, bias->ne[0]));
+            if (i != 6) {
+                x = ggml_gelu_erf(ctx, x);
             }
-            x = ggml_view_2d(ctx, x, width, n_pat, x->nb[1], x->nb[1]);
-            x = linear(ctx, "dec.ffn.0", layer_norm(ctx, "dec.ln_post", x)); // [3*patch*patch, n_pat]
+        }
+        x = ggml_reshape_2d(ctx, x, x->ne[0]*x->ne[1], x->ne[2]);
+        x = ggml_cont(ctx, ggml_transpose(ctx, x));
+        return ggml_add(ctx, x, ggml_get_rows(ctx, get("dec.cond_task.weight"), task));
+    }
 
-            // patches to pixels: (3*patch), patch row, grid column, grid row -> 3, column, row
+    // rows: class, picture patches (all start from the mask token), codes, text
+    ggml_tensor * build_decoder(ggml_context * ctx, stage & st, bool edit) const {
+        ggml_tensor * codes = input(ctx, st, GGML_TYPE_I32, n_code, 1);
+        ggml_tensor * text  = input(ctx, st, GGML_TYPE_F32, n_embd_clip, n_ctx_clip);
+        codes = ggml_reshape_1d(ctx, codes, n_code);
+
+        ggml_tensor * pos = get("dec.positional_embedding");
+        const int64_t width = pos->ne[0];
+        const int64_t n_pat = (int64_t) n_grid*n_grid;
+        ggml_tensor * cls = ggml_add(ctx, ggml_view_2d(ctx, pos, width, 1, pos->nb[1], 0), get("dec.class_embedding"));
+        ggml_tensor * pat = ggml_add(ctx, ggml_view_2d(ctx, pos, width, n_pat, pos->nb[1], pos->nb[1]), get("dec.mask_token"));
+        ggml_tensor * lat = linear(ctx, "dec.decoder_embed", ggml_get_rows(ctx, get("dec.codebook"), codes));
+        lat  = ggml_add(ctx, lat, get("dec.latent_token_positional_embedding"));
+        text = ggml_add(ctx, linear(ctx, "dec.text_guidance_proj", text), get("dec.text_guidance_positional_embedding"));
+
+        ggml_tensor * src = nullptr;
+        if (edit) {
             const int64_t side = (int64_t) n_grid*patch;
-            x = ggml_reshape_4d(ctx, x, 3*patch, patch, n_grid, n_grid);
-            x = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
-            x = ggml_reshape_3d(ctx, x, 3, side, side);
-            x = ggml_cont(ctx, ggml_permute(ctx, x, 2, 0, 1, 3)); // [side, side, 3]
-            x = ggml_conv_2d(ctx, get("dec.conv_out.weight"), x, 1, 1, 1, 1, 1, 1);
-            x = ggml_add(ctx, x, ggml_reshape_3d(ctx, get("dec.conv_out.bias"), 1, 1, 3));
-            x = ggml_cont(ctx, ggml_permute(ctx, x, 1, 2, 0, 3)); // [3, side, side]
-            return ggml_clamp(ctx, x, 0.0f, 1.0f);
-        });
+            ggml_tensor * source = input(ctx, st, GGML_TYPE_F32, side, side*3);
+            ggml_tensor * task   = input(ctx, st, GGML_TYPE_I32, 1, 1);
+            src = build_source(ctx, ggml_reshape_3d(ctx, source, side, side, 3), ggml_reshape_1d(ctx, task, 1));
+        }
+
+        ggml_tensor * x = ggml_concat(ctx, ggml_concat(ctx, cls, pat, 1), ggml_concat(ctx, lat, text, 1), 1);
+        x = layer_norm(ctx, "dec.ln_pre", x);
+        for (int il = 0; il < dec_layers; il++) {
+            ggml_tensor * inp = x;
+            x = block(ctx, "dec.transformer." + std::to_string(il), x, dec_heads, nullptr, false);
+            if (edit && (il + 1) % 4 == 0) {
+                // each patch row: a share of it is replaced by a share of the source features
+                const std::string name = "dec.cond_gates." + std::to_string(il/4);
+                const auto rows = [&](ggml_tensor * t, int64_t first, int64_t n) {
+                    return ggml_view_2d(ctx, t, width, n, t->nb[1], first*t->nb[1]);
+                };
+                ggml_tensor * keep = ggml_sigmoid(ctx, ggml_neg(ctx, linear(ctx, name + ".gx", rows(inp, 1, n_pat))));
+                ggml_tensor * let  = ggml_sigmoid(ctx, linear(ctx, name + ".gc", src));
+                ggml_tensor * hq   = ggml_add(ctx, ggml_mul(ctx, rows(x, 1, n_pat), keep), ggml_mul(ctx, linear(ctx, name + ".proj", src), let));
+                x = ggml_concat(ctx, ggml_concat(ctx, rows(x, 0, 1), hq, 1), rows(x, 1 + n_pat, x->ne[1] - 1 - n_pat), 1);
+            }
+        }
+        x = ggml_view_2d(ctx, x, width, n_pat, x->nb[1], x->nb[1]);
+        x = linear(ctx, "dec.ffn.0", layer_norm(ctx, "dec.ln_post", x)); // [3*patch*patch, n_pat]
+
+        // patches to pixels: (3*patch), patch row, grid column, grid row -> 3, column, row
+        const int64_t side = (int64_t) n_grid*patch;
+        x = ggml_reshape_4d(ctx, x, 3*patch, patch, n_grid, n_grid);
+        x = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
+        x = ggml_reshape_3d(ctx, x, 3, side, side);
+        x = ggml_cont(ctx, ggml_permute(ctx, x, 2, 0, 1, 3)); // [side, side, 3]
+        x = ggml_conv_2d(ctx, get("dec.conv_out.weight"), x, 1, 1, 1, 1, 1, 1);
+        x = ggml_add(ctx, x, ggml_reshape_3d(ctx, get("dec.conv_out.bias"), 1, 1, 3));
+        x = ggml_cont(ctx, ggml_permute(ctx, x, 1, 2, 0, 3)); // [3, side, side]
+        return ggml_clamp(ctx, x, 0.0f, 1.0f);
     }
 
     template <typename T>
@@ -516,6 +563,8 @@ int32_t server_image_model::n_embd()       const { return pimpl->n_embd; }
 int32_t server_image_model::size()         const { return pimpl->n_grid*pimpl->patch; }
 int32_t server_image_model::n_prompt_max() const { return pimpl->n_prompt_max; }
 
+bool    server_image_model::can_edit()     const { return pimpl->can_edit(); }
+
 const std::string & server_image_model::prompt_template() const { return pimpl->prompt_template; }
 
 size_t server_image_model::size_weights() const {
@@ -524,7 +573,7 @@ size_t server_image_model::size_weights() const {
 
 size_t server_image_model::size_compute() const {
     size_t res = 0;
-    for (const impl::stage * st : { &pimpl->st_embed, &pimpl->st_head, &pimpl->st_text, &pimpl->st_dec }) {
+    for (const impl::stage * st : { &pimpl->st_embed, &pimpl->st_head, &pimpl->st_text, &pimpl->st_dec, &pimpl->st_edit }) {
         res += st->galloc ? ggml_gallocr_get_buffer_size(st->galloc.get(), 0) : 0;
     }
     return res;
@@ -636,6 +685,23 @@ std::vector<float> server_image_model::decode(const std::vector<int32_t> & codes
     return pimpl->run(g);
 }
 
+std::vector<float> server_image_model::decode(const std::vector<int32_t> & codes, const std::vector<float> & text, const std::vector<uint8_t> & source, int32_t task) {
+    impl::stage & g = pimpl->st_edit;
+    const size_t n = (size_t) size()*size();
+    if (!can_edit() || source.size() != n*3) {
+        throw std::runtime_error("the image model cannot read this source picture");
+    }
+    std::vector<float> planes(n*3);
+    for (size_t i = 0; i < n*3; i++) {
+        planes[(i % 3)*n + i/3] = (float) source[i]/255.0f;
+    }
+    impl::set(g.inp[0], codes);
+    impl::set(g.inp[1], text);
+    impl::set(g.inp[2], planes);
+    impl::set(g.inp[3], std::vector<int32_t> { task });
+    return pimpl->run(g);
+}
+
 bool server_image_model::park() {
     impl & m = *pimpl;
     if (!m.buf || ggml_backend_buffer_is_host(m.buf.get())) {
@@ -654,6 +720,7 @@ bool server_image_model::park() {
     m.st_head  = {};
     m.st_text  = {};
     m.st_dec   = {};
+    m.st_edit  = {};
     m.backend.reset();
     return true;
 }
@@ -676,6 +743,128 @@ bool server_image_model::unpark() {
         return false;
     }
     return true;
+}
+
+//
+// edits
+//
+
+const std::vector<server_image_task> & server_image_task::all() {
+    // instructions and texts used in training, the first wording of each task
+    static const std::vector<server_image_task> tasks = {
+        { "edges",      "Generate an image that follows this soft edge map. {prompt}", "{prompt}", 1, true },
+        { "depth",      "Generate an image with this depth map. {prompt}",             "{prompt}", 2, true },
+        { "colorize",   "Colorize this black-and-white photo.", "Colorize this black-and-white photo.", 3, false },
+        { "anime",      "Edit the image: Convert this image into a clean modern anime illustration, keep the same composition.",
+                        "Convert this image into a clean modern anime illustration, keep the same composition.", 4, false },
+        { "ghibli",     "Edit the image: Transform this photo into a Studio Ghibli style anime illustration, keep the same composition and subjects.",
+                        "Transform this photo into a Studio Ghibli style anime illustration, keep the same composition and subjects.", 4, false },
+        { "watercolor", "Edit the image: Repaint this entire image as a loose watercolor painting on paper: soft washes, bleeding edges, visible paper "
+                        "texture, light pencil lines. Keep the same composition, people and objects in the same places.",
+                        "Repaint this entire image as a loose watercolor painting on paper: soft washes, bleeding edges, visible paper "
+                        "texture, light pencil lines. Keep the same composition, people and objects in the same places.", 4, false },
+        { "free",       "Edit the image: {prompt}", "{prompt}", 4, true },
+    };
+    return tasks;
+}
+
+const server_image_task * server_image_task::find(const std::string & name) {
+    for (const server_image_task & task : all()) {
+        if (name == task.name) {
+            return &task;
+        }
+    }
+    return nullptr;
+}
+
+// one direction of the bicubic resize of Pillow, with its fixed point rounding: n_in samples to n_out, for n_line lines
+static std::vector<uint8_t> resize_lines(const std::vector<uint8_t> & in, int32_t n_in, int32_t n_out, int32_t n_line, bool vertical) {
+    const auto cubic = [](double x) {
+        const double a = -0.5;
+        x = std::fabs(x);
+        return x < 1.0 ? ((a + 2.0)*x - (a + 3.0))*x*x + 1.0 : x < 2.0 ? (((x - 5.0)*x + 8.0)*x - 4.0)*a : 0.0;
+    };
+    // distance in values between two samples of a line, and between two lines
+    const size_t step_in  = vertical ? (size_t) n_line*3 : 3;
+    const size_t step_out = step_in;
+    const size_t line_in  = vertical ? 3 : (size_t) n_in*3;
+    const size_t line_out = vertical ? 3 : (size_t) n_out*3;
+
+    std::vector<uint8_t> out((size_t) n_out*n_line*3);
+    const double scale   = (double) n_in/n_out;
+    const double fscale  = std::max(1.0, scale);
+    const double support = 2.0*fscale;
+    std::vector<double>  weights;
+    std::vector<int32_t> fixed;
+    for (int32_t i = 0; i < n_out; i++) {
+        const double  center = (i + 0.5)*scale;
+        const int32_t first  = std::max(0,    (int32_t) (center - support + 0.5));
+        const int32_t last   = std::min(n_in, (int32_t) (center + support + 0.5));
+        weights.clear();
+        double sum = 0.0;
+        for (int32_t j = first; j < last; j++) {
+            weights.push_back(cubic((j - center + 0.5)/fscale));
+            sum += weights.back();
+        }
+        fixed.clear();
+        for (const double w : weights) {
+            const double v = w/sum*(1 << 22);
+            fixed.push_back((int32_t) (v < 0 ? v - 0.5 : v + 0.5));
+        }
+        for (int32_t line = 0; line < n_line; line++) {
+            for (int c = 0; c < 3; c++) {
+                const uint8_t * src = in.data() + line*line_in + first*step_in + c;
+                int32_t acc = 1 << 21;
+                for (size_t k = 0; k < fixed.size(); k++) {
+                    acc += src[k*step_in]*fixed[k];
+                }
+                out[line*line_out + i*step_out + c] = (uint8_t) std::min(255, std::max(0, acc >> 22));
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<uint8_t> server_image_prepare(const uint8_t * rgb, int32_t width, int32_t height, int32_t size, const std::string & task) {
+    GGML_ASSERT(width > 0 && height > 0 && size > 0);
+    std::vector<uint8_t> pic(rgb, rgb + (size_t) width*height*3);
+    if (width != size || height != size) {
+        const double  s = (double) size/std::min(width, height);
+        const int32_t w = std::max(size, (int32_t) std::nearbyint(width*s));
+        const int32_t h = std::max(size, (int32_t) std::nearbyint(height*s));
+        if (w != width) {
+            pic = resize_lines(pic, width, w, height, false);
+        }
+        if (h != height) {
+            pic = resize_lines(pic, height, h, w, true);
+        }
+        std::vector<uint8_t> square((size_t) size*size*3);
+        const int32_t left = (w - size)/2;
+        const int32_t top  = (h - size)/2;
+        for (int32_t y = 0; y < size; y++) {
+            memcpy(square.data() + (size_t) y*size*3, pic.data() + ((size_t) (top + y)*w + left)*3, (size_t) size*3);
+        }
+        pic = std::move(square);
+    }
+    if (task == "colorize") {
+        for (size_t i = 0; i < pic.size(); i += 3) {
+            const double grey = std::nearbyint(0.299*pic[i] + 0.587*pic[i + 1] + 0.114*pic[i + 2]);
+            pic[i] = pic[i + 1] = pic[i + 2] = (uint8_t) std::min(255.0, grey);
+        }
+    }
+    if (task == "edges") {
+        // a drawing with dark lines on a bright background is inverted
+        uint64_t sum = 0;
+        for (const uint8_t v : pic) {
+            sum += v;
+        }
+        if (sum > 128*pic.size()) {
+            for (uint8_t & v : pic) {
+                v = 255 - v;
+            }
+        }
+    }
+    return pic;
 }
 
 //

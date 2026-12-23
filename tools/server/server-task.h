@@ -291,8 +291,12 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_IMAGE, the chat formatted prompt is in tokens
     struct image {
-        std::string prompt;
+        std::string prompt; // what the decoder reads
         uint32_t    seed = 0;
+
+        // an edit: the pixels of the source picture, also a media chunk of tokens, and the id of its kind for the decoder
+        std::vector<uint8_t> source;
+        int32_t              edit_id = 0;
     };
     image image;
 

@@ -143,6 +143,7 @@ struct server_routes {
     server_http_context::handler_t post_tts;
     server_http_context::handler_t post_speech_oai;
     server_http_context::handler_t post_images_oai;
+    server_http_context::handler_t post_images_edits_oai;
     server_http_context::handler_t post_systemone;
     server_http_context::handler_t post_decision;
     server_http_context::handler_t get_lora_adapters;
@@ -155,6 +156,10 @@ struct server_routes {
     // should_stop cancels; on success audio holds the WAV/PCM bytes, else error the reason
     bool run_tts(const json & body, const std::shared_ptr<server_tts_progress> & progress,
                  const std::function<bool()> & should_stop, std::string & audio, std::string & error);
+    // name, picture size and kinds of edits of the image model
+    json images_info() const;
+    // make or edit pictures from a request body of the images endpoints outside of an HTTP request (MCP), blocks until done
+    bool run_images(const json & body, bool is_edit, const std::function<bool()> & should_stop, json & result, std::string & error);
     // sample rate, channels, context size and model name of an audio generation model, {} if there is none
     json tts_info() const;
 
@@ -171,7 +176,7 @@ private:
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);
     std::unique_ptr<server_res_generator> handle_embeddings_impl(const server_http_req & req, task_response_type res_type);
     std::unique_ptr<server_res_generator> handle_rerank_impl(const server_http_req & req);
-    std::unique_ptr<server_res_generator> handle_images_impl(const server_http_req & req);
+    std::unique_ptr<server_res_generator> handle_images_impl(const server_http_req & req, bool is_edit);
     std::unique_ptr<server_res_generator> handle_tts_impl(const server_http_req & req, json body,
                                                           std::shared_ptr<server_tts_progress> progress = nullptr);
     std::unique_ptr<server_res_generator> handle_count_tokens(const server_http_req & req, task_response_type res_type);

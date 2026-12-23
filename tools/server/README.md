@@ -184,6 +184,8 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-cb, --cont-batching, -nocb, --no-cont-batching` | whether to enable continuous batching (a.k.a dynamic batching) (default: enabled)<br/>(env: LLAMA_ARG_CONT_BATCHING) |
 | `-mm, --mmproj FILE` | path to a multimodal projector file. see tools/mtmd/README.md<br/>note: if -hf is used, this argument can be omitted<br/>(env: LLAMA_ARG_MMPROJ) |
 | `--image-model FILE` | image head and decoder of a text-to-image model whose backbone is given with -m (Jeveration, see conversion/jeveration.py),<br/>enables POST /v1/images/generations<br/>(env: LLAMA_ARG_IMAGE_MODEL) |
+| `--enable-mcp-images` | serve an MCP endpoint at /mcp (streamable HTTP) with picture tools (generate_image, edit_image, get_image, list_images,<br/>delete_images) for the model loaded with --image-model, so that a chat model can make and edit pictures as a tool;<br/>pictures are served at /mcp/images/<id>.png (default: disabled)<br/>(env: LLAMA_ARG_MCP_IMAGES) |
+| `--mcp-images-dir PATH` | with --enable-mcp-images: directory where the pictures are saved as PNG files (default: none, pictures stay in memory)<br/>(env: LLAMA_ARG_MCP_IMAGES_DIR) |
 | `-mmu, --mmproj-url URL` | URL to a multimodal projector file. see tools/mtmd/README.md<br/>(env: LLAMA_ARG_MMPROJ_URL) |
 | `--mmproj-auto, --no-mmproj, --no-mmproj-auto` | whether to use multimodal projector file (if available), useful when using -hf (default: enabled)<br/>(env: LLAMA_ARG_MMPROJ_AUTO) |
 | `--mmproj-offload, --no-mmproj-offload` | whether to enable GPU offloading for multimodal projector (default: enabled)<br/>(env: LLAMA_ARG_MMPROJ_OFFLOAD) |
@@ -1786,6 +1788,46 @@ curl http://127.0.0.1:8080/v1/images/generations \
 ```
 
 The language model of an image model is trained for pictures only, do not expect useful text from the chat endpoints. Pictures are made one after another, and text generation of other slots waits for the picture in progress.
+
+### POST `/v1/images/edits`: OpenAI-compatible Images API
+
+Makes a new picture from an existing one. On top of the files for `/v1/images/generations` it needs the vision encoder of the backbone (`--mmproj`) and an image model with the editing decoder. That decoder is written when the folder also has `source_decoder512.pt`:
+
+```shell
+python convert_hf_to_gguf.py path/to/folder/base --mmproj --outtype f16 --outfile mmproj-jeveration-F16.gguf
+python -m conversion.jeveration path/to/folder jeveration-image-F16.gguf
+llama-server -m jeveration-Q8_0.gguf --image-model jeveration-image-F16.gguf --mmproj mmproj-jeveration-F16.gguf -c 1024 -ub 512
+```
+
+*Options:* those of `/v1/images/generations`, sent as JSON or as form data, and
+
+`image`: The picture to edit. A file in form data, or in JSON a data URL, a URL or base64 text. It is cut to a square around its center. Only one picture is accepted, and `mask` is rejected because the model repaints the whole picture.
+
+`task`: What to do with the picture. Default: `free`
+
+| `task` | `image` | `prompt` |
+| --- | --- | --- |
+| `anime`, `ghibli`, `watercolor` | a photo | not used |
+| `colorize` | a black-and-white photo | not used |
+| `edges` | a line drawing or an edge map | the picture to make from it |
+| `depth` | a depth map, bright is near | the picture to make from it |
+| `free` | any | the change to make, for example `Turn this image into pixel art.` |
+
+`free` is the weakest one: it can change the look of a picture, but often fails to add or remove single things.
+
+*Examples:*
+
+```shell
+curl http://127.0.0.1:8080/v1/images/edits \
+    -F image=@photo.jpg -F task=watercolor \
+    | jq -r '.data[0].b64_json' | base64 -d > picture.png
+```
+
+### MCP tools for pictures
+
+With `--enable-mcp-images` the server also answers MCP clients at `/mcp`, so that a chat model on another server can make pictures as a tool. The tools are `generate_image`, `edit_image` (when the server can edit), `get_image`, `list_images` and `delete_images`. They return the pictures and their URLs (`/mcp/images/<id>.png`). `edit_image` also takes the id of a picture made before.
+
+Pictures stay in memory unless `--mcp-images-dir` names a folder for them. In the web UI, add `http://<host>:<port>/mcp` as an MCP server.
 
 ### POST `/v1/responses`: OpenAI-compatible Responses API
 

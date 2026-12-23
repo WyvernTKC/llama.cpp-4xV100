@@ -17,11 +17,12 @@ from .qwen import Qwen3_5TextModel
 
 # Jeveration: text to image in one pass of Qwen3.5-4B, https://github.com/Carol-lyh/Jeveration
 #
-# The checkpoint folder holds jeveration.pt and decoder512.pt. The public models it builds on are read from its
-# subfolders (base, tatitok, clip) or downloaded.
+# The checkpoint folder holds jeveration.pt, decoder512.pt and, for image editing, source_decoder512.pt. The public models
+# it builds on are read from its subfolders (base, tatitok, clip) or downloaded.
 #
 #   python convert_hf_to_gguf.py <folder> --outtype q8_0       the backbone with the LoRA merged, for -m
 #   python -m conversion.jeveration <folder> image.gguf        image head, decoder and CLIP text tower, for --image-model
+#   python convert_hf_to_gguf.py <folder>/base --mmproj        vision encoder that reads the picture to edit, for --mmproj
 
 BACKBONE  = ("Qwen/Qwen3.5-4B", "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a")
 TATITOK   = ("turkeyju/tokenizer_tatitok_bl128_vq", "7650d466a955c754265d20e57513518a4e049f00")
@@ -130,7 +131,15 @@ def write_image_model(dir_model: Path, fname_out: Path, f32: bool) -> None:
     add("inp.codebook", (codebook.half().float() - mean) / std, full=True)
 
     dec = torch.load(dir_model / "decoder512.pt", map_location="cpu", mmap=True, weights_only=True)
-    for name, t in dec.get("ema_plain", dec).items():
+    dec = dict(dec.get("ema_plain", dec))
+    if (path := dir_model / "source_decoder512.pt").is_file():
+        # the same decoder with a branch that reads the source picture of an edit
+        src = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
+        src = src.get("ema_plain", src)
+        if any(name not in src or not torch.equal(src[name], t) for name, t in dec.items()):
+            raise ValueError("the two decoders do not share their weights")
+        dec.update({name: t for name, t in src.items() if name.startswith("cond_")})
+    for name, t in dec.items():
         if name.startswith("transformer."):
             count("dec", name.split(".")[1])
             name = name.replace("in_proj_weight", "in_proj.weight").replace("in_proj_bias", "in_proj.bias")
@@ -140,7 +149,7 @@ def write_image_model(dir_model: Path, fname_out: Path, f32: bool) -> None:
             t = t.reshape(1, -1)
         add("dec." + name, t, full=name.startswith("conv_out"))
     patch = vq["vit_dec_patch_size"]
-    n_grid = round((dec.get("ema_plain", dec)["positional_embedding"].shape[0] - 1) ** 0.5)
+    n_grid = round((dec["positional_embedding"].shape[0] - 1) ** 0.5)
 
     dir_clip = _part(dir_model, "clip", CLIP_TEXT, ["open_clip_model.safetensors", "vocab.json", "merges.txt"])
     with safe_open(dir_clip / "open_clip_model.safetensors", "pt") as f:

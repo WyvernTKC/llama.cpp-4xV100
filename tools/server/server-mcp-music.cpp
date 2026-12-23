@@ -1,5 +1,6 @@
 #include "server-mcp-music.h"
 
+#include "server-mcp-http.h"
 #include "server-common.h"
 #include "server-context.h"
 #include "server-task.h"
@@ -32,13 +33,7 @@
 
 namespace fs = std::filesystem;
 
-// MCP over streamable HTTP, spec revisions this endpoint speaks (newest first)
-static const char * k_protocol_versions[] = { "2025-06-18", "2025-03-26", "2024-11-05" };
-
-static constexpr int    k_rpc_parse_error      = -32700;
-static constexpr int    k_rpc_invalid_request  = -32600;
-static constexpr int    k_rpc_method_not_found = -32601;
-static constexpr int    k_rpc_invalid_params   = -32602;
+using namespace mcp_http;
 
 // MiniMax-Music3 makes 25 audio frames per second (n_predict counts frames)
 static constexpr double k_frames_per_second = 25.0;
@@ -56,19 +51,6 @@ static constexpr int    k_list_max          = 200;
 static double now_seconds() {
     using namespace std::chrono;
     return duration<double>(steady_clock::now().time_since_epoch()).count();
-}
-
-static std::string local_time(const char * fmt) {
-    const std::time_t t = std::time(nullptr);
-    std::tm tm {};
-#ifdef _WIN32
-    localtime_s(&tm, &t);
-#else
-    localtime_r(&t, &tm);
-#endif
-    char buf[64];
-    std::strftime(buf, sizeof(buf), fmt, &tm);
-    return buf;
 }
 
 static double round2(double v) {
@@ -117,27 +99,6 @@ static bool parse_wav(const std::string & b, wav_info & w) {
     return w.sample_rate > 0 && w.channels > 0 && w.bits > 0;
 }
 
-static std::string trim(const std::string & s) {
-    const size_t a = s.find_first_not_of(" \t\r\n");
-    if (a == std::string::npos) {
-        return "";
-    }
-    const size_t b = s.find_last_not_of(" \t\r\n");
-    return s.substr(a, b - a + 1);
-}
-
-// cut at a character boundary of UTF-8 text
-static std::string utf8_prefix(const std::string & s, size_t max_bytes) {
-    if (s.size() <= max_bytes) {
-        return s;
-    }
-    size_t n = max_bytes;
-    while (n > 0 && ((uint8_t) s[n] & 0xC0) == 0x80) {
-        n--;
-    }
-    return s.substr(0, n);
-}
-
 // a title from the first sung line, else from the start of the caption
 static std::string default_title(const std::string & caption, const std::string & lyrics) {
     std::istringstream in(lyrics);
@@ -154,69 +115,6 @@ static std::string default_title(const std::string & caption, const std::string 
         t = t.substr(0, nl);
     }
     return t.empty() ? "Untitled" : utf8_prefix(t, 60);
-}
-
-static std::string file_slug(const std::string & title) {
-    std::string out;
-    for (const char c : title) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
-            out += c;
-        } else if ((c == ' ' || c == '.') && !out.empty() && out.back() != '-') {
-            out += '-';
-        }
-        if (out.size() >= 40) {
-            break;
-        }
-    }
-    while (!out.empty() && out.back() == '-') {
-        out.pop_back();
-    }
-    return out.empty() ? "song" : out;
-}
-
-static std::string header_value(const std::map<std::string, std::string> & headers, const std::string & name) {
-    for (const auto & [k, v] : headers) {
-        if (k.size() == name.size() && std::equal(k.begin(), k.end(), name.begin(), [](char a, char b) {
-                return std::tolower((unsigned char) a) == std::tolower((unsigned char) b);
-            })) {
-            return v;
-        }
-    }
-    return "";
-}
-
-static json rpc_result(const json & id, const json & result) {
-    return { {"jsonrpc", "2.0"}, {"id", id}, {"result", result} };
-}
-
-static json rpc_error(const json & id, int code, const std::string & message) {
-    return { {"jsonrpc", "2.0"}, {"id", id}, {"error", { {"code", code}, {"message", message} }} };
-}
-
-static json text_content(const std::string & text) {
-    return { {"type", "text"}, {"text", text} };
-}
-
-static json tool_error(const std::string & message) {
-    json content = json::array();
-    content.push_back(text_content(message));
-    return { {"content", content}, {"isError", true} };
-}
-
-static std::string sse_message(const json & msg) {
-    return "event: message\ndata: " + msg.dump() + "\n\n";
-}
-
-// the message of an error that server_routes::run_tts returns as the JSON body of the /tts error
-static std::string error_message(const std::string & err) {
-    const json j = json::parse_no_throw(err);
-    if (!j.is_discarded() && j.is_object()) {
-        const json e = j.contains("error") ? j.at("error") : j;
-        if (e.is_object() && e.contains("message") && e.at("message").is_string()) {
-            return e.at("message").get<std::string>();
-        }
-    }
-    return err;
 }
 
 struct music_song {
@@ -266,7 +164,7 @@ struct music_job {
 using music_job_ptr  = std::shared_ptr<music_job>;
 using music_song_ptr = std::shared_ptr<music_song>;
 
-struct server_mcp_music::impl {
+struct server_mcp_music::impl : mcp_http::handler {
     server_routes & routes;
     fs::path        dir;
     std::string     instance;  // 4 hex digits, so ids of one run do not repeat those of another
@@ -396,7 +294,7 @@ struct server_mcp_music::impl {
         std::lock_guard<std::mutex> lk(mtx);
         s->id = "song-" + instance + "-" + std::to_string(++n_songs);
         if (!dir.empty()) {
-            const fs::path path = dir / fs::u8path(local_time("%Y%m%d-%H%M%S") + "_" + s->id + "_" + file_slug(s->title) + ".wav");
+            const fs::path path = dir / fs::u8path(local_time("%Y%m%d-%H%M%S") + "_" + s->id + "_" + file_slug(s->title, "song") + ".wav");
             std::ofstream f(path, std::ios::binary);
             if (f && f.write(audio.data(), (std::streamsize) audio.size())) {
                 s->file = path.u8string();
@@ -640,16 +538,7 @@ struct server_mcp_music::impl {
     // MCP
     //
 
-    json initialize_result(const json & params, const std::string & base_url) const {
-        std::string version = k_protocol_versions[0];
-        if (params.is_object() && params.contains("protocolVersion") && params.at("protocolVersion").is_string()) {
-            const std::string requested = params.at("protocolVersion").get<std::string>();
-            for (const char * v : k_protocol_versions) {
-                if (requested == v) {
-                    version = requested;
-                }
-            }
-        }
+    json initialize_result(const json & params) const override {
         const json info = routes.tts_info();
         const std::string model = json_value(info, "model", std::string("a music model"));
         std::string instructions =
@@ -666,15 +555,11 @@ struct server_mcp_music::impl {
             instructions += " Songs stay in memory only, until the server stops or delete_song removes them.";
         }
         return {
-            {"protocolVersion", version},
+            {"protocolVersion", protocol_version(params)},
             {"capabilities",    { {"tools", { {"listChanged", false} }} }},
             {"serverInfo",      { {"name", "llama-server-music"}, {"title", "llama.cpp music server"}, {"version", std::string(llama_build_info())} }},
             {"instructions",    instructions},
         };
-    }
-
-    static json annotations(bool read_only, bool destructive) {
-        return { {"readOnlyHint", read_only}, {"destructiveHint", destructive}, {"idempotentHint", read_only}, {"openWorldHint", false} };
     }
 
     static json return_audio_schema() {
@@ -682,7 +567,7 @@ struct server_mcp_music::impl {
                  {"description", "true returns the WAV so the chat can play it; false returns only the description and url."} };
     }
 
-    json tools_list() const {
+    json tools_list() const override {
         json tools = json::array();
 
         json gen_props = {
@@ -1053,32 +938,95 @@ struct server_mcp_music::impl {
         }
         return true;
     }
+
+    json call(const mcp_http::tool_call & c, server_http_res_ptr & stream) override {
+        const json &        id       = c.id;
+        const std::string & name     = c.name;
+        const json &        args     = c.args;
+        const std::string & base_url = c.base_url;
+        if (name != "generate_song") {
+            const json result = call_tool(name, args, base_url);
+            if (result.is_null()) {
+                return rpc_error(id, k_rpc_invalid_params, "unknown tool: " + name);
+            }
+            return rpc_result(id, result);
+        }
+
+        std::string error;
+        const music_job_ptr j = queue_song(args, error);
+        if (!j) {
+            return rpc_result(id, tool_error(error));
+        }
+        const bool with_audio = json_value(args, "return_audio", true);
+
+        if (!c.allow_stream) {
+            if (!wait_job(j, c.should_stop)) {
+                return rpc_result(id, tool_error(j->id + " is still running: job_status reports it, get_latest_song fetches the song"));
+            }
+            std::lock_guard<std::mutex> lk(mtx);
+            return rpc_result(id, job_result(*j, base_url, with_audio));
+        }
+
+        // stream: progress notifications (with a progressToken) or keep-alive comments, then the result
+        const json token = c.progress_token;
+        auto res = std::make_unique<server_http_res>();
+        res->status       = 200;
+        res->content_type = "text/event-stream";
+        res->headers["Cache-Control"]                 = "no-cache";
+        res->headers["Access-Control-Expose-Headers"] = "Mcp-Session-Id";
+        struct stream_state {
+            double last_progress  = 0;
+            double last_keepalive = 0;
+            double t0             = now_seconds();
+            bool   first          = true;
+            bool   ended          = false;
+        };
+        auto st = std::make_shared<stream_state>();
+        res->next = [this, j, id, token, base_url, with_audio, st](std::string & output) -> bool {
+            if (st->ended) {
+                return false;
+            }
+            std::unique_lock<std::mutex> lk(mtx);
+            if (!st->first && !j->finished() && !stopping) {
+                cv.wait_for(lk, std::chrono::seconds(1));
+            }
+            st->first = false;
+            if (j->finished() || stopping) {
+                const json result = j->finished() ? job_result(*j, base_url, with_audio)
+                                                  : tool_error("the server is shutting down");
+                lk.unlock();
+                output    = sse_message(rpc_result(id, result));
+                st->ended = true;
+                return false;
+            }
+            const double now = now_seconds();
+            if (token.is_null()) {
+                if (now - st->last_keepalive >= 10.0) {
+                    output = ": waiting\n\n";
+                    st->last_keepalive = now;
+                }
+                return true;
+            }
+            const progress_report r = report(*j);
+            // the spec wants the progress to rise with every notification
+            const double progress = std::max(r.percent, st->last_progress + 0.001);
+            st->last_progress = progress;
+            output = sse_message({
+                {"jsonrpc", "2.0"},
+                {"method",  "notifications/progress"},
+                {"params",  { {"progressToken", token}, {"progress", progress}, {"total", 100}, {"message", r.text},
+                              {"_meta", { {"sdcpp/progress", r.state} }} }},
+            });
+            return true;
+        };
+        stream = std::move(res);
+        return json(nullptr);
+    }
 };
 
 //
 // HTTP
 //
-
-static server_http_res_ptr json_response(int status, const std::string & body) {
-    auto res = std::make_unique<server_http_res>();
-    res->status       = status;
-    res->content_type = "application/json; charset=utf-8";
-    res->data         = body;
-    res->headers["Access-Control-Expose-Headers"] = "Mcp-Session-Id";
-    return res;
-}
-
-static std::string base_url_of(const server_http_req & req) {
-    std::string host  = header_value(req.headers, "Host");
-    std::string proto = header_value(req.headers, "X-Forwarded-Proto");
-    if (proto.empty()) {
-        proto = "http";
-    }
-    if (host.empty()) {
-        host = "localhost";
-    }
-    return proto + "://" + host;
-}
 
 server_mcp_music::server_mcp_music(const common_params & params, server_routes & routes)
     : pimpl(std::make_unique<impl>(params, routes)) {}
@@ -1087,179 +1035,7 @@ server_mcp_music::~server_mcp_music() = default;
 
 void server_mcp_music::register_routes(const server_http_context & ctx_http) {
     impl * m = pimpl.get();
-
-    ctx_http.post("/mcp", [m](const server_http_req & req) -> server_http_res_ptr {
-        const json message = json::parse_no_throw(req.body);
-        if (message.is_discarded()) {
-            return json_response(400, rpc_error(nullptr, k_rpc_parse_error, "parse error").dump());
-        }
-        const std::string base_url    = base_url_of(req);
-        const bool        accepts_sse = header_value(req.headers, "Accept").find("text/event-stream") != std::string::npos;
-
-        // one request; a batch (array) is answered request by request, without streaming
-        auto dispatch = [&](const json & msg, bool allow_stream, server_http_res_ptr * stream_res) -> json {
-            if (!msg.is_object() || !msg.contains("method") || !msg.at("method").is_string()) {
-                return rpc_error(msg.is_object() && msg.contains("id") ? msg.at("id") : json(nullptr), k_rpc_invalid_request, "invalid request");
-            }
-            const std::string method = msg.at("method").get<std::string>();
-            const json        id     = msg.contains("id") ? msg.at("id") : json(nullptr);
-            const json        params = msg.contains("params") && msg.at("params").is_object() ? msg.at("params") : json::object();
-            if (!msg.contains("id")) {
-                return json(nullptr);  // notification: nothing to answer
-            }
-            if (method == "initialize") {
-                return rpc_result(id, m->initialize_result(params, base_url));
-            }
-            if (method == "ping") {
-                return rpc_result(id, json::object());
-            }
-            if (method == "tools/list") {
-                return rpc_result(id, m->tools_list());
-            }
-            if (method == "resources/list") {
-                return rpc_result(id, { {"resources", json::array()} });
-            }
-            if (method == "resources/templates/list") {
-                return rpc_result(id, { {"resourceTemplates", json::array()} });
-            }
-            if (method == "prompts/list") {
-                return rpc_result(id, { {"prompts", json::array()} });
-            }
-            if (method != "tools/call") {
-                return rpc_error(id, k_rpc_method_not_found, "method not found: " + method);
-            }
-            if (!params.contains("name") || !params.at("name").is_string()) {
-                return rpc_error(id, k_rpc_invalid_params, "tools/call needs a tool name");
-            }
-            const std::string name = params.at("name").get<std::string>();
-            const json args = params.contains("arguments") && params.at("arguments").is_object() ? params.at("arguments") : json::object();
-
-            if (name != "generate_song") {
-                const json result = m->call_tool(name, args, base_url);
-                if (result.is_null()) {
-                    return rpc_error(id, k_rpc_invalid_params, "unknown tool: " + name);
-                }
-                return rpc_result(id, result);
-            }
-
-            std::string error;
-            const music_job_ptr j = m->queue_song(args, error);
-            if (!j) {
-                return rpc_result(id, tool_error(error));
-            }
-            const bool with_audio = json_value(args, "return_audio", true);
-
-            if (!allow_stream) {
-                if (!m->wait_job(j, req.should_stop)) {
-                    return rpc_result(id, tool_error(j->id + " is still running: job_status reports it, get_latest_song fetches the song"));
-                }
-                std::lock_guard<std::mutex> lk(m->mtx);
-                return rpc_result(id, m->job_result(*j, base_url, with_audio));
-            }
-
-            // stream: progress notifications (with a progressToken) or keep-alive comments, then the result
-            json token = nullptr;
-            if (params.contains("_meta") && params.at("_meta").is_object() && params.at("_meta").contains("progressToken")) {
-                token = params.at("_meta").at("progressToken");
-            }
-            auto res = std::make_unique<server_http_res>();
-            res->status       = 200;
-            res->content_type = "text/event-stream";
-            res->headers["Cache-Control"]                 = "no-cache";
-            res->headers["Access-Control-Expose-Headers"] = "Mcp-Session-Id";
-            struct stream_state {
-                double last_progress  = 0;
-                double last_keepalive = 0;
-                double t0             = now_seconds();
-                bool   first          = true;
-                bool   ended          = false;
-            };
-            auto st = std::make_shared<stream_state>();
-            res->next = [m, j, id, token, base_url, with_audio, st](std::string & output) -> bool {
-                if (st->ended) {
-                    return false;
-                }
-                std::unique_lock<std::mutex> lk(m->mtx);
-                if (!st->first && !j->finished() && !m->stopping) {
-                    m->cv.wait_for(lk, std::chrono::seconds(1));
-                }
-                st->first = false;
-                if (j->finished() || m->stopping) {
-                    const json result = j->finished() ? m->job_result(*j, base_url, with_audio)
-                                                      : tool_error("the server is shutting down");
-                    lk.unlock();
-                    output    = sse_message(rpc_result(id, result));
-                    st->ended = true;
-                    return false;
-                }
-                const double now = now_seconds();
-                if (token.is_null()) {
-                    if (now - st->last_keepalive >= 10.0) {
-                        output = ": waiting\n\n";
-                        st->last_keepalive = now;
-                    }
-                    return true;
-                }
-                const impl::progress_report r = m->report(*j);
-                // the spec wants the progress to rise with every notification
-                const double progress = std::max(r.percent, st->last_progress + 0.001);
-                st->last_progress = progress;
-                output = sse_message({
-                    {"jsonrpc", "2.0"},
-                    {"method",  "notifications/progress"},
-                    {"params",  { {"progressToken", token}, {"progress", progress}, {"total", 100}, {"message", r.text},
-                                  {"_meta", { {"sdcpp/progress", r.state} }} }},
-                });
-                return true;
-            };
-            *stream_res = std::move(res);
-            return json(nullptr);
-        };
-
-        if (message.is_array()) {
-            json responses = json::array();
-            for (const auto & item : message) {
-                const json r = dispatch(item, false, nullptr);
-                if (!r.is_null()) {
-                    responses.push_back(r);
-                }
-            }
-            if (responses.empty()) {
-                return json_response(202, "");
-            }
-            return json_response(200, responses.dump());
-        }
-
-        server_http_res_ptr stream_res;
-        const json r = dispatch(message, accepts_sse, &stream_res);
-        if (stream_res) {
-            return stream_res;
-        }
-        if (r.is_null()) {
-            return json_response(202, "");
-        }
-        auto res = json_response(200, r.dump());
-        if (message.is_object() && message.contains("method") && message.at("method").is_string() &&
-            message.at("method").get<std::string>() == "initialize") {
-            std::random_device rd;
-            char sid[40];
-            snprintf(sid, sizeof(sid), "%08x%08x%08x%08x", rd(), rd(), rd(), rd());
-            res->headers["Mcp-Session-Id"] = sid;
-        }
-        return res;
-    });
-
-    // no server-initiated stream: every answer comes on the POST
-    ctx_http.get("/mcp", [](const server_http_req &) -> server_http_res_ptr {
-        auto res = json_response(405, rpc_error(nullptr, k_rpc_invalid_request, "use POST").dump());
-        res->headers["Allow"] = "POST, DELETE";
-        return res;
-    });
-
-    // the client ends its session; nothing is kept per session
-    ctx_http.del("/mcp", [](const server_http_req &) -> server_http_res_ptr {
-        return json_response(200, "");
-    });
+    mcp_http::register_routes(ctx_http, *m);
 
     ctx_http.get("/mcp/songs/:file", [m](const server_http_req & req) -> server_http_res_ptr {
         music_song_ptr s;
@@ -1275,7 +1051,7 @@ void server_mcp_music::register_routes(const server_http_context & ctx_http) {
         res->status       = 200;
         res->content_type = "audio/wav";
         res->data         = *wav;
-        res->headers["Content-Disposition"] = "inline; filename=\"" + s->id + "_" + file_slug(s->title) + ".wav\"";
+        res->headers["Content-Disposition"] = "inline; filename=\"" + s->id + "_" + file_slug(s->title, "song") + ".wav\"";
         res->headers["Cache-Control"]       = "private, max-age=86400";
         return res;
     });

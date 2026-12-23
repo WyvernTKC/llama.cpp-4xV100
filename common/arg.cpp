@@ -3679,6 +3679,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MCP_MUSIC_DIR"));
     add_opt(common_arg(
+        {"--enable-mcp-images"},
+        "serve an MCP endpoint at /mcp (streamable HTTP) with picture tools (generate_image, edit_image, get_image, list_images,\n"
+        "delete_images) for the model loaded with --image-model, so that a chat model can make and edit pictures as a tool;\n"
+        "pictures are served at /mcp/images/<id>.png (default: disabled)",
+        [](common_params & params) {
+            params.mcp_images = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MCP_IMAGES"));
+    add_opt(common_arg(
+        {"--mcp-images-dir"}, "PATH",
+        "with --enable-mcp-images: directory where the pictures are saved as PNG files (default: none, pictures stay in memory)",
+        [](common_params & params, const std::string & value) {
+            params.mcp_images_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MCP_IMAGES_DIR"));
+    add_opt(common_arg(
         {"-ag", "--agent"},
         {"-no-ag", "--no-agent"},
         "whether to enable CORS proxy and all built-in tools - do not enable in untrusted environments (default: disabled)\n"
