@@ -1276,6 +1276,10 @@ void llm_graph_input_attn_kv::set_input_sparse(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_attn_kv::can_reuse_sparse(const llama_kv_cache_context * mctx_new) const {
+    // a graph that picks pages, shrunk in place to a short cache, would pick from pages past its end
+    if (sp_page_mask && mctx_new->get_n_kv_used() < llama_sparse_pages_min_ctx()) {
+        return false;
+    }
     return sp_budget == llama_sparse_pages_budget() && sp_score == llama_sparse_pages_score() && sp_fused == llama_sparse_pages_fused() &&
         sp_ordered == llama_sparse_ordered(mctx_new) && sp_full == llama_sparse_full_refresh(mctx_new);
 }
@@ -4414,9 +4418,10 @@ ggml_tensor * llm_graph_context::build_attn(
     }
 
     // page-sparse decode: one token, flash attention, f16 mask, one stream, cache length a multiple of the page size; not
-    //   over a mask the caller gives (e.g. a top-k selection), which the page selection does not know
+    //   over a mask the caller gives (e.g. a top-k selection), which the page selection does not know. The length is that
+    //   of the ubatch, not the longer one the graph may be built for (see can_reuse_sparse)
     if (inp->sp_budget > 0 && ps && !mask_in && !kv_rows && cparams.flash_attn && !cparams.training && q->ne[2] == 1 && mask->type == GGML_TYPE_F16 &&
-            k->ne[3] == 1 && k->ne[2] % 64 == 0 && k->ne[2] >= llama_sparse_pages_min_ctx()) {
+            k->ne[3] == 1 && k->ne[2] % 64 == 0 && mctx_cur->get_n_kv_used() >= llama_sparse_pages_min_ctx()) {
         std::tie(mask, n_kv_max) = build_sparse_pages(inp, q, k, mask, ps, kq_scale, il, &chunk_list);
     }
 
