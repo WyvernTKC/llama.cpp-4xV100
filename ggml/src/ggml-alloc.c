@@ -476,6 +476,7 @@ struct hash_node {
     int n_views;
     int buffer_id;
     struct buffer_address addr;
+    int first; // place in the graph where the tensor is first seen
     bool allocated;
 };
 
@@ -492,6 +493,7 @@ struct leaf_alloc {
 struct node_alloc {
     struct tensor_alloc dst;
     struct tensor_alloc src[GGML_MAX_SRC];
+    int src_first[GGML_MAX_SRC]; // place in the graph where the source is first seen, -1 = no source
 };
 
 // the compute buffers of an allocator and of its children, see ggml_gallocr_new_child
@@ -518,6 +520,8 @@ struct ggml_gallocr {
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
+
+    bool edges_changed; // the last graph that did not fit the plan has other edges than the planned one
 };
 
 static struct ggml_gallocr_buf_pool * ggml_gallocr_buf_pool_new(int n_bufs) {
@@ -604,6 +608,10 @@ ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent) {
     galloc->buffers = galloc->pool->buffers;
 
     return galloc;
+}
+
+bool ggml_gallocr_edges_changed(ggml_gallocr_t galloc) {
+    return galloc->edges_changed;
 }
 
 bool ggml_gallocr_buf_pool_shared(ggml_gallocr_t galloc) {
@@ -904,6 +912,45 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     }
 }
 
+// number of the place in the graph where t is first seen
+static int ggml_gallocr_first_place(ggml_gallocr_t galloc, struct ggml_tensor * t, int place) {
+    const size_t i = ggml_hash_find(&galloc->hash_set, t);
+    GGML_ASSERT(i != GGML_HASHSET_FULL);
+    if (!ggml_bitset_get(galloc->hash_set.used, i)) {
+        ggml_bitset_set(galloc->hash_set.used, i);
+        galloc->hash_set.keys[i] = t;
+        galloc->hash_values[i].first = place;
+    }
+    return galloc->hash_values[i].first;
+}
+
+// The plan frees a tensor after its last reader, so it holds only for graphs with the same edges. The graphs of two
+//   branches of ggml_build_forward_select have the same tensors, but the rest of the graph reads another one of them.
+// Returns false if the edges of the graph differ from the stored ones. store = true stores them.
+static bool ggml_gallocr_compare_edges(ggml_gallocr_t galloc, struct ggml_cgraph * graph, bool store) {
+    ggml_hash_set_reset(&galloc->hash_set);
+    int place = 0;
+    for (int i = 0; i < graph->n_leafs; i++) {
+        ggml_gallocr_first_place(galloc, graph->leafs[i], place++);
+    }
+    for (int i = 0; i < graph->n_nodes; i++) {
+        struct ggml_tensor * node = graph->nodes[i];
+        int * src_first = galloc->node_allocs[i].src_first;
+        for (int j = 0; j < GGML_MAX_SRC; j++, place++) {
+            struct ggml_tensor * src = node->src[j];
+            const int first = src ? ggml_gallocr_first_place(galloc, src, place) : -1;
+            if (store) {
+                src_first[j] = first;
+            } else if (src && !src->data && first != src_first[j]) {
+                // the memory of a tensor with data is not planned here
+                return false;
+            }
+        }
+        ggml_gallocr_first_place(galloc, node, place++);
+    }
+    return true;
+}
+
 static bool ggml_gallocr_reserve_n_impl(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc) {
     size_t min_hash_size = graph->n_nodes + graph->n_leafs;
@@ -982,6 +1029,8 @@ static bool ggml_gallocr_reserve_n_impl(
             galloc->leaf_allocs[i].leaf.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
         }
     }
+
+    ggml_gallocr_compare_edges(galloc, graph, /*store*/ true);
 
     // reallocate buffers if needed
     for (int i = 0; i < galloc->n_buffers; i++) {
@@ -1103,6 +1152,8 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
 }
 
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    galloc->edges_changed = false;
+
     // an allocator that shares the buffers frees a buffer before it grows it, and leaves it freed if the growth fails
     for (int i = 0; i < galloc->n_buffers; i++) {
         if (galloc->buffers[i] == NULL) {
@@ -1147,6 +1198,14 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
                 return true;
             }
         }
+    }
+
+    if (!ggml_gallocr_compare_edges(galloc, graph, /*store*/ false)) {
+#ifndef NDEBUG
+        GGML_LOG_DEBUG("%s: graph has different edges\n", __func__);
+#endif
+        galloc->edges_changed = true;
+        return true;
     }
 
     return false;

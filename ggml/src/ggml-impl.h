@@ -886,6 +886,9 @@ struct ggml_gallocr;
 // true if another allocator uses the compute buffers of galloc, see ggml_gallocr_new_child
 bool ggml_gallocr_buf_pool_shared(struct ggml_gallocr * galloc);
 
+// true if the last graph that did not fit the plan has other edges, e.g. another branch of ggml_build_forward_select
+bool ggml_gallocr_edges_changed(struct ggml_gallocr * galloc);
+
 #ifdef __cplusplus
 }
 #endif

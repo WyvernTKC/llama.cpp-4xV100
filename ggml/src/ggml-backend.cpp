@@ -2263,7 +2263,7 @@ static void ggml_backend_sched_on_realloc(ggml_backend_sched_t sched, bool backe
         // we are interested only in situations where the graph was reallocated even though its size remained the same [GGML_SCHED_DEBUG_REALLOC]
         // example: https://github.com/ggml-org/llama.cpp/pull/17143
         // a scheduler that was never reserved (llama's graph slots) sizes its buffers by its graphs, so it grows
-        const bool unexpected = sched->reserved && !backend_ids_changed && !graph_size_changed;
+        const bool unexpected = sched->reserved && !backend_ids_changed && !graph_size_changed && !ggml_gallocr_edges_changed(sched->galloc);
 
         if (unexpected || sched->debug_realloc > 1) {
             GGML_ABORT("%s: unexpected graph reallocation (graph size = %d, nodes = %d, leafs = %d), debug_realloc = %d\n", __func__,

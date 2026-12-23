@@ -695,6 +695,32 @@ static void test_reallocation() {
     }
 }
 
+// The graphs of two branches of ggml_build_forward_select have the same tensors, but the rest of the graph reads another
+// one of them, so the memory plan of one graph does not hold for the other one
+static void test_select_branch() {
+    dummy_backend    backend = dummy_backend_init(SIZE_MAX, /*align*/ 4);
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+    for (const int idx : { 0, 1, 0, 1, 1 }) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * inp = make_input_with_size(ctx, 16);
+        std::vector<ggml_tensor *> branches = { ggml_dup(ctx, inp), ggml_dup(ctx, inp) };
+        // each branch has a reader that is not computed, so its memory is free afterwards if it is not selected
+        ggml_build_forward_order(graph, ggml_dup(ctx, branches[0]));
+        ggml_build_forward_order(graph, ggml_dup(ctx, branches[1]));
+
+        ggml_tensor * sel = ggml_build_forward_select(graph, branches.data(), 2, idx);
+        ggml_tensor * out = ggml_dup(ctx, ggml_dup(ctx, sel));
+        out = ggml_add(ctx, out, sel);
+        ggml_set_output(out);
+        ggml_build_forward_expand(graph, out);
+        assign_names(ctx);
+
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+        check_all_allocated(graph);
+        check_no_overlap(graph);
+    }
+}
+
 static void test_backend_graph_optimize(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(graph->n_nodes == 3);
     params->add_alloc_dep(params->user_data, graph->nodes[0], graph->nodes[2]);
@@ -1470,6 +1496,7 @@ int main() {
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_empty_tensors", test_empty_tensors);
     run("test_reallocation", test_reallocation);
+    run("test_select_branch", test_select_branch);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);
