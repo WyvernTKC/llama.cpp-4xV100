@@ -15,6 +15,8 @@ add_library(${TARGET} STATIC
     server-common.h
     server-decision.cpp
     server-decision.h
+    server-image.cpp
+    server-image.h
     server-context.cpp
     server-context.h
     server-realtime.cpp
@@ -41,6 +43,11 @@ target_include_directories(${TARGET} PRIVATE ../mtmd)
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
 target_link_libraries(${TARGET} PRIVATE vendor::hash)
+
+# server-image.cpp uses the unicode functions of the llama library, which its DLL does not export
+if (WIN32 AND BUILD_SHARED_LIBS)
+    target_sources(${TARGET} PRIVATE ../../src/unicode.cpp ../../src/unicode-data.cpp)
+endif()
 
 # llama-server-impl: server logic, reusable by app
 

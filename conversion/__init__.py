@@ -187,6 +187,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "LLaDAMoEModelLM": "llada",
     "LLaDAModelLM": "llada",
     "LLaMAForCausalLM": "llama",
+    "JeverationModel": "jeveration",
     "KevModel": "lev",
     "LevModel": "lev",
     "NimbleModel": "lev",

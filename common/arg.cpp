@@ -2709,6 +2709,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ"));
     add_opt(common_arg(
+        {"--image-model"}, "FILE",
+        "image head and decoder of a text-to-image model whose backbone is given with -m (Jeveration, see conversion/jeveration.py),\n"
+        "enables POST /v1/images/generations",
+        [](common_params & params, const std::string & value) {
+            params.image_model = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_IMAGE_MODEL"));
+    add_opt(common_arg(
         {"-mmu", "--mmproj-url"}, "URL",
         "URL to a multimodal projector file. see tools/mtmd/README.md",
         [](common_params & params, const std::string & value) {

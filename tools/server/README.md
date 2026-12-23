@@ -183,6 +183,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-np, --parallel N` | number of server slots (default: -1, -1 = auto)<br/>(env: LLAMA_ARG_N_PARALLEL) |
 | `-cb, --cont-batching, -nocb, --no-cont-batching` | whether to enable continuous batching (a.k.a dynamic batching) (default: enabled)<br/>(env: LLAMA_ARG_CONT_BATCHING) |
 | `-mm, --mmproj FILE` | path to a multimodal projector file. see tools/mtmd/README.md<br/>note: if -hf is used, this argument can be omitted<br/>(env: LLAMA_ARG_MMPROJ) |
+| `--image-model FILE` | image head and decoder of a text-to-image model whose backbone is given with -m (Jeveration, see conversion/jeveration.py),<br/>enables POST /v1/images/generations<br/>(env: LLAMA_ARG_IMAGE_MODEL) |
 | `-mmu, --mmproj-url URL` | URL to a multimodal projector file. see tools/mtmd/README.md<br/>(env: LLAMA_ARG_MMPROJ_URL) |
 | `--mmproj-auto, --no-mmproj, --no-mmproj-auto` | whether to use multimodal projector file (if available), useful when using -hf (default: enabled)<br/>(env: LLAMA_ARG_MMPROJ_AUTO) |
 | `--mmproj-offload, --no-mmproj-offload` | whether to enable GPU offloading for multimodal projector (default: enabled)<br/>(env: LLAMA_ARG_MMPROJ_OFFLOAD) |
@@ -1748,6 +1749,43 @@ curl http://127.0.0.1:8080/v1/audio/speech \
     -d '{"model": "tts", "input": "Hello, this is a test."}' \
     -o output.wav
 ```
+
+### POST `/v1/images/generations`: OpenAI-compatible Images API
+
+Makes pictures from a text prompt. It needs a text-to-image model of the Jeveration family: its language model is loaded with `-m`, and its image head, picture decoder and text encoder with `--image-model`. The micro batch (`-ub`) must hold the image tokens of one picture (128).
+
+Both files are made from a folder with `jeveration.pt`, `decoder512.pt` and the folders `base` (Qwen3.5-4B), `tatitok` and `clip`:
+
+```shell
+python convert_hf_to_gguf.py path/to/folder --outtype q8_0 --outfile jeveration-Q8_0.gguf
+python -m conversion.jeveration path/to/folder jeveration-image-F16.gguf
+llama-server -m jeveration-Q8_0.gguf --image-model jeveration-image-F16.gguf -c 1024 -ub 512
+```
+
+*Options:*
+
+`prompt`: What to draw. It is cut to 128 tokens, the length used in training.
+
+`n`: Number of pictures, 1 to 10. Default: `1`
+
+`seed`: Picture `i` of the request is made with `seed + i`, and the same seed gives the same picture. A random seed is used when omitted or negative.
+
+`size`: `512x512` or `auto`, the model has one picture size.
+
+`response_format`: Only `b64_json`. `output_format`: Only `png`. Other values and `stream` are rejected.
+
+*Response:* `data` has one entry per picture with the PNG file in `b64_json`, its `seed`, and the `timings` of the three stages in milliseconds.
+
+*Examples:*
+
+```shell
+curl http://127.0.0.1:8080/v1/images/generations \
+    -H "Content-Type: application/json" \
+    -d '{"prompt": "A lighthouse on a rocky cliff under a stormy sky.", "seed": 7}' \
+    | jq -r '.data[0].b64_json' | base64 -d > picture.png
+```
+
+The language model of an image model is trained for pictures only, do not expect useful text from the chat endpoints. Pictures are made one after another, and text generation of other slots waits for the picture in progress.
 
 ### POST `/v1/responses`: OpenAI-compatible Responses API
 

@@ -34,6 +34,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
+    SERVER_TASK_TYPE_IMAGE,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -287,6 +288,13 @@ struct server_task {
         std::vector<int32_t> attn_scope;
     };
     decision decision;
+
+    // used by SERVER_TASK_TYPE_IMAGE, the chat formatted prompt is in tokens
+    struct image {
+        std::string prompt;
+        uint32_t    seed = 0;
+    };
+    image image;
 
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
@@ -627,6 +635,21 @@ struct server_task_result_tts : server_task_result {
     bool        final = false; // true for the last chunk of a request
 
     virtual bool is_stop() override { return final; }
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_image : server_task_result {
+    std::vector<float> rgb; // size x size pixels, values in [0, 1]
+    int32_t  size = 0;
+    uint32_t seed = 0;
+
+    int32_t n_prompt = 0;
+    int32_t n_code   = 0;
+
+    double t_backbone_ms = 0.0;
+    double t_head_ms     = 0.0;
+    double t_decoder_ms  = 0.0;
 
     virtual json to_json() override;
 };

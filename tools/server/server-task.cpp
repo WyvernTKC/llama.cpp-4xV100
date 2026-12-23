@@ -1627,6 +1627,21 @@ json server_task_result_tts::to_json() {
 }
 
 //
+// server_task_result_image
+//
+json server_task_result_image::to_json() {
+    return json {
+        {"size",    size},
+        {"seed",    seed},
+        {"timings", {
+            {"backbone_ms", t_backbone_ms},
+            {"head_ms",     t_head_ms},
+            {"decoder_ms",  t_decoder_ms},
+        }},
+    };
+}
+
+//
 // server_task_result_decision
 //
 json server_task_result_decision::to_json() {

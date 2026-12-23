@@ -647,6 +647,7 @@ struct common_params {
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
     std::vector<ggml_backend_dev_t> mmproj_devices; // more than one: split the vision encoder over them
     bool no_mmproj = false;                     // explicitly disable multimodal model
+    std::string image_model;                    // image head and decoder of a text-to-image model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
     int image_max_tokens = -1;

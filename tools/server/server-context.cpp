@@ -6,6 +6,7 @@
 #include "server-common.h"
 #include "server-decision.h"
 #include "server-http.h"
+#include "server-image.h"
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-realtime.h"
@@ -1348,6 +1349,114 @@ public:
         return mtmd_cap.chat;
     }
 
+    // --image-model: the parts of a text-to-image model around the loaded backbone
+    std::unique_ptr<server_image_model> image_model;
+
+    bool load_image_model() {
+        const std::string & path = params_base.image_model;
+        const int64_t t_start = ggml_time_us();
+        if (image_model) {
+            if (!image_model->unpark()) {
+                SRV_ERR("failed to unpark the image model, '%s'\n", path.c_str());
+                return false;
+            }
+        } else {
+            // next to the first layers of the backbone
+            ggml_backend_dev_t dev = nullptr;
+            if (params_base.n_gpu_layers != 0) {
+                for (size_t i = 0; i < ggml_backend_dev_count() && !dev; i++) {
+                    ggml_backend_dev_t cand = ggml_backend_dev_get(i);
+                    const bool is_listed = params_base.devices.empty() ||
+                        std::find(params_base.devices.begin(), params_base.devices.end(), cand) != params_base.devices.end();
+                    if (is_listed && ggml_backend_dev_type(cand) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        dev = cand;
+                    }
+                }
+            }
+            try {
+                image_model = std::make_unique<server_image_model>(path, dev, params_base.cpuparams.n_threads);
+            } catch (const std::exception & e) {
+                SRV_ERR("failed to load the image model '%s': %s\n", path.c_str(), e.what());
+                return false;
+            }
+            if (image_model->n_embd() != llama_model_n_embd(model_tgt)) {
+                SRV_ERR("the image model needs a backbone with rows of %d values, this one has %d\n",
+                    image_model->n_embd(), llama_model_n_embd(model_tgt));
+                return false;
+            }
+        }
+        if ((int32_t) llama_n_ubatch(ctx_tgt) < image_model->n_code()) {
+            SRV_ERR("the image model needs a ubatch of at least %d tokens (-ub)\n", image_model->n_code());
+            return false;
+        }
+        // the hidden rows come without the logits of the backbone
+        llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
+
+        SRV_INF("loaded the image model in %.2f s, weights %.2f MiB, compute %.2f MiB\n", (ggml_time_us() - t_start)/1e6,
+            image_model->size_weights()/1048576.0, image_model->size_compute()/1048576.0);
+        return true;
+    }
+
+    // one picture: the prompt, then one pass over the code rows, which see each other in both directions
+    std::unique_ptr<server_task_result_image> generate_image(server_slot & slot, const llama_tokens & tokens, const std::string & prompt, uint32_t seed) {
+        slot.prompt_clear();
+
+        const bool causal = llama_get_causal_attn(ctx_tgt);
+        const auto restore = [&]() {
+            llama_set_causal_attn(ctx_tgt, causal);
+            slot.prompt_clear();
+        };
+
+        auto res = std::make_unique<server_task_result_image>();
+        try {
+            const int64_t t_start = ggml_time_us();
+            const int32_t n_code  = image_model->n_code();
+            const int32_t n_embd  = image_model->n_embd();
+            const auto    state   = image_model->draw_state(seed);
+            const auto    rows    = image_model->embed(state);
+
+            common_batch batch(ctx_tgt);
+            llama_pos pos = 0;
+            for (const llama_token token : tokens) {
+                batch.add(token, pos++, slot.id, false);
+            }
+            if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                throw std::runtime_error("failed to process the prompt");
+            }
+
+            batch.clear();
+            for (int32_t i = 0; i < n_code; i++, pos++) {
+                const llama_pos pos_row[GGML_MROPE_SECTIONS] = { pos, pos, pos, 0 };
+                batch.add_embd({ rows.data() + (size_t) i*n_embd, 1, (size_t) n_embd }, pos_row, slot.id, false);
+            }
+            llama_set_causal_attn(ctx_tgt, false);
+            if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                throw std::runtime_error("failed to process the image tokens");
+            }
+            const float * hidden = llama_get_embeddings_nextn(ctx_tgt);
+            if (hidden == nullptr) {
+                throw std::runtime_error("the backbone returned no hidden rows");
+            }
+            const int64_t t_backbone = ggml_time_us();
+
+            const auto codes = image_model->sample(image_model->logits(state, hidden), seed);
+            const int64_t t_head = ggml_time_us();
+
+            res->rgb  = image_model->decode(codes, image_model->encode_text(prompt));
+            res->size = image_model->size();
+            res->seed = seed;
+            res->n_prompt = (int32_t) tokens.size();
+            res->n_code   = n_code;
+            res->t_backbone_ms = (t_backbone - t_start)/1e3;
+            res->t_head_ms     = (t_head - t_backbone)/1e3;
+            res->t_decoder_ms  = (ggml_time_us() - t_head)/1e3;
+        } catch (const std::exception &) {
+            restore();
+            throw;
+        }
+        restore();
+        return res;
+    }
     server_decision_context decision;
     server_decision_context decision_chat; // same as decision, or the chat template if the model is not a decision model, see /decision
 
@@ -1511,6 +1620,8 @@ private:
 
         mtmd_free(mctx);
         mctx = nullptr;
+
+        image_model.reset();
     }
 
     // --sleep-mode park: frees what destroy() frees, except the model and the mmproj, whose device weights go to (pinned)
@@ -1540,6 +1651,7 @@ private:
             llama_model_free(model);
             mtmd_free(mctx);
             mctx = nullptr;
+            image_model.reset();
             return;
         }
         model_parked = model;
@@ -1549,6 +1661,10 @@ private:
             SRV_WRN("%s", "--sleep-mode park: the mmproj cannot be parked, unloading it\n");
             mtmd_free(mctx);
             mctx = nullptr;
+        }
+        if (image_model && !image_model->park()) {
+            SRV_WRN("%s", "--sleep-mode park: the image model cannot be parked, unloading it\n");
+            image_model.reset();
         }
         SRV_INF("parked the model in %.2f s%s\n", (t_model - t_start)/1e6,
             mctx != nullptr ? string_format(", the mmproj in %.2f s", (ggml_time_us() - t_model)/1e6).c_str() : "");
@@ -1862,6 +1978,10 @@ private:
                 params_base.n_cache_reuse = 0;
                 SRV_WRN("%s\n", "cache_reuse is not supported by multimodal, it will be disabled");
             }
+        }
+
+        if (!params_base.image_model.empty() && !load_image_model()) {
+            return false;
         }
 
         mtmd_cap = mtmd_helper_get_capabilities(model_tgt, mctx);
@@ -4239,6 +4359,26 @@ private:
                     res->n_erased = n_erased;
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_IMAGE:
+                {
+                    // blocks the loop for one picture, a request for more of them is split in tasks
+                    const auto slot = std::find_if(slots.begin(), slots.end(), [](const server_slot & s) { return !s.is_processing(); });
+                    if (slot == slots.end()) {
+                        SRV_DBG("no slot is available, defer task, id_task = %d\n", task.id);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+                    try {
+                        auto res = generate_image(*slot, task.tokens.get_text_tokens(), task.image.prompt, task.image.seed);
+                        SLT_INF(*slot, "image, %d prompt tokens, seed %u: backbone %.1f ms, head %.1f ms, decoder %.1f ms\n",
+                            res->n_prompt, res->seed, res->t_backbone_ms, res->t_head_ms, res->t_decoder_ms);
+                        res->id    = task.id;
+                        res->index = task.index;
+                        queue_results.send(std::move(res));
+                    } catch (const std::exception & e) {
+                        send_error(task, e.what(), ERROR_TYPE_SERVER);
+                    }
+                } break;
             case SERVER_TASK_TYPE_GET_LORA:
                 {
                     // TODO @ngxson : make lora_adapters a dedicated member of server_context
@@ -6365,6 +6505,12 @@ server_context_meta server_context::get_meta() const {
 
     const char * ftype_name = llama_ftype_name(llama_model_ftype(impl->model_tgt));
 
+    const bool has_cap_image = !impl->params_base.image_model.empty();
+    auto output_modalities = server_model_output_modalities(impl->model_tgt, impl->has_cap_chat(), impl->has_cap_tts());
+    if (has_cap_image) {
+        output_modalities.push_back("image");
+    }
+
     std::vector<std::string> tts_voices;
     if (impl->mctx) {
         for (int32_t i = 0; i < mtmd_gen_audio_get_info(impl->mctx).n_voices; i++) {
@@ -6378,13 +6524,14 @@ server_context_meta server_context::get_meta() const {
         /* model_aliases           */ impl->model_aliases,
         /* model_tags              */ impl->model_tags,
         /* model_path              */ impl->params_base.model.path,
-        /* model_output_modalities */ server_model_output_modalities(impl->model_tgt, impl->has_cap_chat(), impl->has_cap_tts()),
+        /* model_output_modalities */ std::move(output_modalities),
         /* has_mtmd                */ impl->mctx != nullptr,
         /* has_inp_image           */ impl->chat_params.allow_image,
         /* has_inp_audio           */ impl->chat_params.allow_audio,
         /* has_inp_video           */ impl->chat_params.allow_video,
         /* has_cap_chat            */ impl->has_cap_chat(),
         /* has_cap_tts             */ impl->has_cap_tts(),
+        /* has_cap_image           */ has_cap_image,
         /* has_audio_stream        */ impl->mtmd_cap.audio_stream,
         /* tts_voices              */ std::move(tts_voices),
         /* json_ui_settings        */ impl->json_ui_settings,
@@ -7680,6 +7827,10 @@ void server_routes::init_routes() {
         return handle_tts_impl(req, std::move(body));
     };
 
+    this->post_images_oai = [this](const server_http_req & req) {
+        return handle_images_impl(req);
+    };
+
     const auto handle_decision = [this](const server_http_req & req, const server_decision_context & decision) {
         auto res = create_response();
         if (decision.type == COMMON_DECISION_TYPE_NONE) {
@@ -8273,6 +8424,130 @@ json server_routes::tts_info() const {
         {"channels",    (int64_t) info.n_channels},
         {"n_ctx",       n_ctx},
     };
+}
+
+std::unique_ptr<server_res_generator> server_routes::handle_images_impl(const server_http_req & req) {
+    auto res = create_response();
+    if (!ctx_server.image_model) {
+        res->error(format_error_response("This server does not generate images. Start it with an image model (`--image-model`)", ERROR_TYPE_NOT_SUPPORTED));
+        return res;
+    }
+    const server_image_model & image_model = *ctx_server.image_model;
+    const auto invalid = [&](const std::string & message) {
+        res->error(format_error_response(message, ERROR_TYPE_INVALID_REQUEST));
+    };
+
+    const json body = json::parse(req.body);
+    const std::string prompt = json_value(body, "prompt", std::string());
+    if (string_strip(prompt).empty()) {
+        invalid("\"prompt\" must be a non-empty string");
+        return res;
+    }
+    const int32_t n_images = json_value(body, "n", 1);
+    if (n_images < 1 || n_images > 10) {
+        invalid("\"n\" must be between 1 and 10");
+        return res;
+    }
+    const std::string size_text = std::to_string(image_model.size()) + "x" + std::to_string(image_model.size());
+    const std::string size = json_value(body, "size", std::string("auto"));
+    if (size != "auto" && size != size_text) {
+        invalid("\"size\" must be \"" + size_text + "\" or \"auto\", the model has one picture size");
+        return res;
+    }
+    if (json_value(body, "response_format", std::string("b64_json")) != "b64_json") {
+        invalid("\"response_format\" must be \"b64_json\"");
+        return res;
+    }
+    if (json_value(body, "output_format", std::string("png")) != "png") {
+        invalid("\"output_format\" must be \"png\"");
+        return res;
+    }
+    if (json_value(body, "stream", false)) {
+        invalid("\"stream\" is not supported");
+        return res;
+    }
+    // picture i of a request is made with seed + i
+    const int64_t seed_in = json_value(body, "seed", (int64_t) -1);
+    const uint32_t seed   = seed_in < 0 ? std::random_device{}() : (uint32_t) seed_in;
+
+    // the chat format around the prompt, which is cut to the length used in training
+    llama_tokens tokens;
+    {
+        const std::string marker = "{prompt}";
+        common_chat_msg msg;
+        msg.role    = "user";
+        msg.content = image_model.prompt_template();
+        common_chat_templates_inputs inputs;
+        inputs.messages              = { msg };
+        inputs.add_generation_prompt = true;
+        inputs.use_jinja             = true;
+        inputs.enable_thinking       = false;
+        const std::string text = common_chat_templates_apply(meta->chat_params.tmpls.get(), inputs).prompt.str();
+        const size_t pos = text.find(marker);
+        if (pos == std::string::npos) {
+            res->error(format_error_response("the chat template of the backbone dropped the prompt", ERROR_TYPE_SERVER));
+            return res;
+        }
+        llama_tokens part = common_tokenize(ctx_server.vocab, prompt, false, false);
+        if ((int32_t) part.size() > image_model.n_prompt_max()) {
+            part.resize(image_model.n_prompt_max());
+        }
+        tokens = common_tokenize(ctx_server.vocab, text.substr(0, pos), false, true);
+        const llama_tokens tail = common_tokenize(ctx_server.vocab, text.substr(pos + marker.size()), false, true);
+        tokens.insert(tokens.end(), part.begin(), part.end());
+        tokens.insert(tokens.end(), tail.begin(), tail.end());
+    }
+    if ((int32_t) tokens.size() + image_model.n_code() > meta->slot_n_ctx) {
+        invalid("the prompt and the image tokens do not fit in the context (-c)");
+        return res;
+    }
+
+    auto & rd = res->rd;
+    {
+        std::vector<server_task> tasks;
+        for (int32_t i = 0; i < n_images; i++) {
+            server_task task(SERVER_TASK_TYPE_IMAGE);
+            task.id           = rd.get_new_id();
+            task.tokens       = server_tokens(tokens, false);
+            task.image.prompt = prompt;
+            task.image.seed   = seed + (uint32_t) i;
+            tasks.push_back(std::move(task));
+        }
+        rd.post_tasks(std::move(tasks));
+    }
+    auto all_results = rd.wait_for_all(req.should_stop);
+    if (all_results.is_terminated) {
+        return res; // connection is closed
+    }
+    if (all_results.error) {
+        res->error(all_results.error->to_json());
+        return res;
+    }
+
+    json data = json::array();
+    int32_t n_code = 0;
+    for (auto & result : all_results.results) {
+        auto * image = dynamic_cast<server_task_result_image *>(result.get());
+        GGML_ASSERT(image != nullptr);
+        json item = image->to_json();
+        item.erase("size");
+        item["b64_json"] = base64::encode(server_image_to_png(image->rgb, image->size, image->size));
+        data.push_back(std::move(item));
+        n_code += image->n_code;
+    }
+    res->ok(json {
+        {"created",       (int64_t) std::time(nullptr)},
+        {"model",         meta->model_name},
+        {"size",          size_text},
+        {"output_format", "png"},
+        {"data",          std::move(data)},
+        {"usage", {
+            {"input_tokens",  (int64_t) tokens.size()},
+            {"output_tokens", n_code},
+            {"total_tokens",  (int64_t) tokens.size() + n_code},
+        }},
+    });
+    return res;
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const server_http_req & req, json body,
