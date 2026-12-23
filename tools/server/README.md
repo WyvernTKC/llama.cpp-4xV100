@@ -2150,6 +2150,35 @@ curl http://127.0.0.1:9931/v1/systemone \
 
 An invalid request returns the error `400`. A model that is not a decision model returns the error `501`. A request with images returns the error `501` if the model does not support image input, or if no multimodal projector is loaded.
 
+### POST `/decision`: typed questions for any chat model
+
+Takes the same request as [`/v1/systemone`](#post-v1systemone-typesafe-compatible-system-one-api) and returns the same answers, but it also works with an ordinary chat model. A decision model answers as it does on `/v1/systemone`. `/v1/decision` is an alias.
+
+For a chat model, each question is asked with the chat template of the model, without thinking. The options get the letters `A`, `B`, `C`, ... and the answer is the probability of each letter as the next token. No token is generated. The questions are answered independently, and the `state` is evaluated only once for all of them.
+
+- `choice`, `score` and `noul` are supported. A `choice` can have as many options as the vocabulary has single tokens for the labels `A` to `Z`, then `AA` to `ZZ`, 255 at most.
+- Images (`files`, `images`) and audio need a multimodal projector, see `--mmproj`.
+- Each answer also has `coverage`: the share of the next token probability that the letters have, from 0 to 1. The `probabilities` are relative to this share. If it is low, the model wanted to write something else, and the answer is less reliable.
+- The probabilities are the ones of the model, they are not calibrated. Chat models are often too sure of an answer.
+- The model does not think before it answers. For a question that needs several steps, use chat completions.
+
+With `-np 1` the questions run one after the other. With more slots and more than one question, several run in the same batch.
+
+```shell
+curl http://127.0.0.1:8080/decision \
+    -H "Content-Type: application/json" \
+    -d '{
+        "state": "I was charged twice for my order last week and nobody has replied.",
+        "questions": {
+            "route": {
+                "type": "choice",
+                "instructions": "Which team should handle this?",
+                "criteria": {"billing": "payments and refunds", "shipping": null, "technical": null}
+            }
+        }
+    }'
+```
+
 ## Server tools
 
 The server exposes a REST API under `/tools` that allows Llama Chat to call server tools. This endpoint is intended to be used internally by Llama Chat and subject to change or to be removed in the future.

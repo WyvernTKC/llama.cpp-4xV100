@@ -1349,6 +1349,7 @@ public:
     }
 
     server_decision_context decision;
+    server_decision_context decision_chat; // same as decision, or the chat template if the model is not a decision model, see /decision
 
     server_queue    queue_tasks;
     server_response queue_results;
@@ -2171,11 +2172,21 @@ private:
             return init();
         }
 
+        init_decision_chat();
+
         if (callback_state) {
             callback_state(SERVER_STATE_READY, {});
         }
 
         return true;
+    }
+
+    // call after decision.init(), once chat_params is set
+    void init_decision_chat() {
+        decision_chat = decision;
+        if (decision.type == COMMON_DECISION_TYPE_NONE && !is_enc_dec) {
+            decision_chat.init_chat(model_tgt, chat_params, params_base.chat_input_special);
+        }
     }
 
     // unlike load_model(), this is only called once during initialization
@@ -2278,6 +2289,8 @@ private:
                 /* force_pure_content    */ params_base.force_pure_content_parser,
                 /* json_schema           */ params_base.sampling.json_schema
             };
+
+            init_decision_chat();
 
             {
                 auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
@@ -3195,6 +3208,11 @@ private:
 
         const auto & decision = slot.task->decision;
 
+        // do not count the padding
+        if (decision.n_pad > 0 && !decision.label_pos.empty()) {
+            res->n_tokens = decision.label_pos[0] + 1;
+        }
+
         if (decision.pooled) {
             const float * embd = llama_get_embeddings_seq(slot.ctx_tgt, slot.id);
             if (embd == nullptr) {
@@ -3223,6 +3241,20 @@ private:
                 }
                 res->scores.push_back(score);
                 i += n;
+            }
+            if (decision.coverage) {
+                const int32_t n_after   = decision.label_pos.empty() ? 0 : slot.task->n_tokens() - 1 - decision.label_pos[0];
+                const float * logits    = llama_get_logits_ith(slot.ctx_tgt, i_batch - n_after);
+                const float   logit_max = *std::max_element(logits, logits + n_vocab);
+                double sum_all    = 0.0;
+                double sum_labels = 0.0;
+                for (int32_t t = 0; t < n_vocab; t++) {
+                    sum_all += std::exp(logits[t] - logit_max);
+                }
+                for (const llama_token t : decision.labels) {
+                    sum_labels += std::exp(logits[t] - logit_max);
+                }
+                res->coverage = sum_labels / sum_all;
             }
         } else {
             // the outputs of this slot in this batch are the last tokens of the prompt
@@ -5032,6 +5064,11 @@ private:
                                     n_past = std::min(n_past, slot.task->n_tokens_shared);
                                 }
 
+                                // evaluate the same number of tokens again when a question is repeated, see n_pad
+                                if (slot.task->decision.n_pad > 0 && slot.task->n_tokens_ckpt > 0) {
+                                    n_past = std::min(n_past, slot.task->n_tokens_ckpt);
+                                }
+
                                 // the outputs of a decision are read from the batch, so its first position must be evaluated
                                 if (n_decision_first >= 0) {
                                     n_past = std::min(n_past, n_decision_first);
@@ -5190,6 +5227,13 @@ private:
 
                                         // the sequence state is now exactly this checkpoint's bytes
                                         slot.ckpt_restored_n_tokens = cur.n_tokens;
+
+                                        // the next question of a decision starts right after the checkpoint
+                                        // get_reuse() evaluates the last token of a SWA checkpoint again, here it would need a batch of its own
+                                        if (cur.n_tokens == slot.task->n_tokens_ckpt && cur.n_tokens <= n_prefix) {
+                                            reuse.n_past   = cur.n_tokens;
+                                            reuse.pos_next = slot.prompt.tokens.pos_next(cur.n_tokens);
+                                        }
                                     }
                                 }
 
@@ -5313,6 +5357,10 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
 
+                    // the next tasks of a decision continue from this position
+                    const bool can_rollback = !(ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0);
+                    const int32_t n_tokens_ckpt = params_base.n_ctx_checkpoints > 0 && !can_rollback ? slot.task->n_tokens_ckpt : 0;
+
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
                         if (!add_prompt_mixed(slot)) {
@@ -5377,7 +5425,8 @@ private:
                     // whole prompt in one batch or not at all.
                     const bool prompt_can_split = slot.can_split();
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch &&
-                           (!prompt_can_split || (int32_t) (batch.size() - n_tokens_prev) < n_batch_slot)) {
+                           (!prompt_can_split || (int32_t) (batch.size() - n_tokens_prev) < n_batch_slot ||
+                            (n_decision_first >= 0 && slot.prompt.n_tokens() > n_decision_first))) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -5391,6 +5440,11 @@ private:
 
                         // a waiting slot copies the state from here in the next iteration
                         if (slot.prompt.n_tokens() == slot.n_tokens_split) {
+                            break;
+                        }
+
+                        // the checkpoint is written at the start of a batch
+                        if (n_tokens_ckpt > 0 && slot.prompt.n_tokens() == n_tokens_ckpt && batch.size() > n_tokens_prev) {
                             break;
                         }
 
@@ -5479,6 +5533,9 @@ private:
                         if (wait_shared) {
                             take(slot.task->n_tokens_shared);
                         }
+                        if (n_tokens_ckpt > 0) {
+                            take(n_tokens_ckpt);
+                        }
                         take(slot.n_tokens_split);
                         take(n_decision_first);
                         llama_set_prefill_exact(ctx_tgt, slot.id, n_exact);
@@ -5514,12 +5571,18 @@ private:
                                 // so everything before it is content the client will send back verbatim
                                 slot.n_prompt_gen_start = std::max<int64_t>(0, n_prompt - slot.task->params.n_gen_prompt_tokens);
                             }
+                            // the question of a decision is not asked again, do not save the prompt when the next one replaces it
+                            if (slot.task->n_tokens_ckpt > 0) {
+                                slot.n_prompt_gen_start = slot.task->n_tokens_ckpt;
+                            }
                         }
 
                         GGML_ASSERT(batch.size() > 0);
 
-                        // extract the logits only for the last token
-                        batch.set_output(batch.size() - 1, true);
+                        // extract the logits only for the last token, not if it is padding: the context has room for one output per slot
+                        if (slot.task->decision.n_pad == 0 || slot.task->decision.label_pos.empty()) {
+                            batch.set_output(batch.size() - 1, true);
+                        }
 
                         // and at the answer of each packed question
                         for (const int32_t pos : slot.task->decision.label_pos) {
@@ -5555,6 +5618,7 @@ private:
                             slot.prompt.checkpoints.empty() ||
                             is_last_user_message || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back().n_tokens + params_base.checkpoint_min_step);
+                    do_checkpoint = do_checkpoint || (n_tokens_ckpt > 0 && n_tokens_start == n_tokens_ckpt && pos_min >= 0 && !has_mtmd);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
@@ -7616,9 +7680,8 @@ void server_routes::init_routes() {
         return handle_tts_impl(req, std::move(body));
     };
 
-    this->post_systemone = [this](const server_http_req & req) {
+    const auto handle_decision = [this](const server_http_req & req, const server_decision_context & decision) {
         auto res = create_response();
-        const auto & decision = ctx_server.decision;
         if (decision.type == COMMON_DECISION_TYPE_NONE) {
             res->error(format_error_response("This model is not a decision model", ERROR_TYPE_NOT_SUPPORTED));
             return res;
@@ -7674,6 +7737,10 @@ void server_routes::init_routes() {
                     }
                 }
             }
+            // a later request can ask something else about the same state
+            if (questions.size() == 1 && tasks.size() == 1) {
+                tasks[0].n_tokens_ckpt = decision.n_tokens_state(state, files, ctx_server.mctx, ctx_server.init_opt, tasks[0]);
+            }
             if (decision.can_share_prompt()) {
                 tasks = server_decision_group_tasks(std::move(tasks), params.n_parallel);
             }
@@ -7695,6 +7762,7 @@ void server_routes::init_routes() {
         size_t i_score  = 0;
         for (const auto & question : questions) {
             std::vector<std::vector<float>> scores;
+            double coverage = 0.0;
             if (is_packed) {
                 auto * result = dynamic_cast<server_task_result_decision *>(all_results.results[i_result].get());
                 const size_t n_scores = decision.n_outputs(question);
@@ -7713,9 +7781,13 @@ void server_routes::init_routes() {
                 auto * result = dynamic_cast<server_task_result_decision *>(all_results.results[i_result++].get());
                 GGML_ASSERT(result != nullptr);
                 scores.push_back(result->scores);
+                coverage += result->coverage / decision.n_variants(question);
                 n_tokens += result->n_tokens;
             }
             answers[question.id] = decision.format_answer(question, scores, !files.empty(), dparams);
+            if (decision.type == COMMON_DECISION_TYPE_CHAT) {
+                answers[question.id]["coverage"] = coverage;
+            }
         }
 
         res->ok(json{
@@ -7727,6 +7799,14 @@ void server_routes::init_routes() {
             }},
         });
         return res;
+    };
+
+    this->post_systemone = [this, handle_decision](const server_http_req & req) {
+        return handle_decision(req, ctx_server.decision);
+    };
+
+    this->post_decision = [this, handle_decision](const server_http_req & req) {
+        return handle_decision(req, ctx_server.decision_chat);
     };
 
     this->get_lora_adapters = [this](const server_http_req & req) {

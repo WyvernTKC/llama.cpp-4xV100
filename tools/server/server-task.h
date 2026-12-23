@@ -212,6 +212,9 @@ struct server_task {
     // if set on a parent, the children have their own prompt and only share its first n_tokens_shared tokens
     int32_t n_tokens_shared = 0;
 
+    // if set, the next prompts start with the same n_tokens_ckpt tokens: keep a context checkpoint there if the memory cannot be rolled back
+    int32_t n_tokens_ckpt = 0;
+
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
     server_tokens tokens;
@@ -251,11 +254,21 @@ struct server_task {
         // if set, the outputs are the pooled embeddings of the sequence, one score per class
         bool                     pooled = false;
 
+        // if set, also return the share of the next token probability that the labels have, they are all read at one position
+        bool                     coverage = false;
+
+        // if set, tokens are added after the position that is read, the prompt after n_tokens_ckpt becomes a multiple of n_pad
+        // the added tokens cannot change the result, and questions of different lengths are evaluated with the same graph
+        int32_t                  n_pad = 0;
+
         // first prompt position that is read, -1 if none
         int32_t pos_first() const {
             int32_t pos = pointer;
             for (const int32_t marker : markers) {
                 pos = pos < 0 ? marker : std::min(pos, marker);
+            }
+            for (const int32_t label : label_pos) {
+                pos = pos < 0 ? label : std::min(pos, label);
             }
             for (size_t i = 0; i < span.size(); i++) {
                 if (span[i] != 0) {
@@ -628,6 +641,7 @@ struct server_task_result_rerank : server_task_result {
 
 struct server_task_result_decision : server_task_result {
     std::vector<float> scores; // one raw model output per option
+    float coverage = 0.0f;     // see server_task::decision::coverage
 
     int32_t n_tokens;
 

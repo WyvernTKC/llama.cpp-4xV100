@@ -7,6 +7,7 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <set>
 #include <stdexcept>
 
 static const char * decision_question_type_name(server_decision_question_type type) {
@@ -128,6 +129,50 @@ static std::string decision_meta_str(const llama_model * model, const std::strin
 // model-specific setup
 //
 
+// A..Z then AA..ZZ
+static std::vector<std::string> decision_label_codes() {
+    std::vector<std::string> codes;
+    for (char a = 'A'; a <= 'Z'; a++) {
+        codes.push_back(std::string(1, a));
+    }
+    for (char a = 'A'; a <= 'Z'; a++) {
+        for (char b = 'A'; b <= 'Z'; b++) {
+            codes.push_back(std::string{a, b});
+        }
+    }
+    return codes;
+}
+
+void server_decision_context::init_chat(const llama_model * model, const server_chat_params & params, bool input_special) {
+    *this = server_decision_context(); // the model can be reloaded
+
+    vocab              = llama_model_get_vocab(model);
+    chat_params        = &params;
+    chat_input_special = input_special;
+
+    // a label can come with a leading space or not, it depends on the vocab
+    std::set<llama_token> used;
+    for (const auto & code : decision_label_codes()) {
+        llama_tokens group;
+        for (const auto & text : {" " + code, code}) {
+            const auto toks = common_tokenize(vocab, text, false, false);
+            if (toks.size() == 1 && used.insert(toks[0]).second) {
+                group.push_back(toks[0]);
+            }
+        }
+        if (!group.empty() && chat_labels.size() < 255) {
+            chat_labels.push_back(group);
+            label_texts.push_back(code);
+        }
+    }
+    if (chat_labels.size() < 2) {
+        return;
+    }
+    n_options_max   = chat_labels.size();
+    noul_true_first = true;
+    type            = COMMON_DECISION_TYPE_CHAT;
+}
+
 void server_decision_context::init(const llama_model * model) {
     *this = server_decision_context(); // the model can be reloaded
 
@@ -210,17 +255,8 @@ void server_decision_context::init(const llama_model * model) {
         n_options_max   = labels.size();
         noul_true_first = true;
     } else if (model_type == COMMON_DECISION_TYPE_LEV || model_type == COMMON_DECISION_TYPE_GRANITE_SWITCH || model_type == COMMON_DECISION_TYPE_NIMBLE || model_type == COMMON_DECISION_TYPE_PPLX_DECIDER || model_type == COMMON_DECISION_TYPE_VLLM_D3) {
-        // label codes are A..Z then AA..ZZ, only the ones that are a single token are used
-        std::vector<std::string> codes;
-        for (char a = 'A'; a <= 'Z'; a++) {
-            codes.push_back(std::string(1, a));
-        }
-        for (char a = 'A'; a <= 'Z'; a++) {
-            for (char b = 'A'; b <= 'Z'; b++) {
-                codes.push_back(std::string{a, b});
-            }
-        }
-        for (const auto & code : codes) {
+        // only the codes that are a single token are used
+        for (const auto & code : decision_label_codes()) {
             const auto toks = common_tokenize(vocab, code, false, false);
             if (toks.size() == 1 && labels.size() < 255) {
                 labels.push_back(toks[0]);
@@ -1780,6 +1816,16 @@ void server_decision_context::fill_task(
         fill_task_nemotron(state, question, task);
         return;
     }
+    if (type == COMMON_DECISION_TYPE_CHAT) {
+        for (size_t i = 0; i < question.options.size(); i++) {
+            task.decision.labels.insert(task.decision.labels.end(), chat_labels[i].begin(), chat_labels[i].end());
+            task.decision.label_groups.push_back(chat_labels[i].size());
+        }
+        task.decision.coverage = true;
+        task.decision.n_pad    = 16;
+        task.tokens = chat_prompt(state, question, variant, files, mctx, init_opt);
+        return;
+    }
 
     const std::string prompt = render(state, questions, question, variant, files.size());
 
@@ -1852,6 +1898,65 @@ void server_decision_context::fill_task(
     }
     task.tokens = server_tokens(tokens, false);
     set_label_pos();
+}
+
+// text is used as is, other values as JSON
+static std::string decision_chat_text(const json & val) {
+    return val.is_string() ? val.get<std::string>() : val.dump();
+}
+
+server_tokens server_decision_context::chat_prompt(const json & state, const server_decision_question & question, size_t variant, const std::vector<raw_buffer> & files, mtmd_context * mctx, const mtmd_helper_init_opt & init_opt) const {
+    // the state goes first, so that all the questions about it share the start of the prompt
+    std::string text = "Read the content below, then answer the question about it.\n\nContent:\n" + decision_chat_text(state);
+    text += "\n\nQuestion: " + decision_chat_text(question.instructions) + "\n\nOptions:\n";
+    const json options = render_options(question, variant);
+    for (const auto & opt : options) {
+        const json & desc = opt.at("description");
+        text += opt.at("label").get<std::string>() + ". ";
+        if (question.type == SERVER_DECISION_QUESTION_SCORE) {
+            text += decision_chat_text(desc);
+        } else {
+            text += question.type == SERVER_DECISION_QUESTION_NOUL ? (opt.at("key") == "true" ? "Yes" : "No") : opt.at("key").get<std::string>();
+            text += desc.is_null() ? "" : ": " + decision_chat_text(desc);
+        }
+        text += "\n";
+    }
+    text += "\nAnswer with the letters of one option only.";
+
+    json content = text;
+    if (!files.empty()) {
+        content = json::array();
+        for (size_t i = 0; i < files.size(); i++) {
+            content.push_back({{"type", "media_marker"}});
+        }
+        content.push_back({{"type", "text"}, {"text", text}});
+    }
+
+    // the reply is started for the model: this closes the thinking part, and the next token is a label
+    // with the bold mark, because some models write the letter in bold and would not start with it
+    json body = {
+        {"messages", json::array({
+            {{"role", "user"},      {"content", content}},
+            {{"role", "assistant"}, {"content", "Answer: **"}},
+        })},
+        {"reasoning_effort",       "none"},
+        {"continue_final_message", "content"},
+        {"add_generation_prompt",  false},
+    };
+    common_chat_session     session;
+    std::vector<raw_buffer> files_body; // stays empty, the files are given separately
+    oaicompat_chat_params_parse(vocab, body, *chat_params, files_body, session, /* allow_media_marker_parts */ true);
+    return tokenize_chat_prompt(vocab, mctx, session, files, chat_input_special, init_opt);
+}
+
+size_t server_decision_context::n_tokens_state(const json & state, const std::vector<raw_buffer> & files, mtmd_context * mctx, const mtmd_helper_init_opt & init_opt, const server_task & task) const {
+    if (type != COMMON_DECISION_TYPE_CHAT) {
+        return 0;
+    }
+    // another question about the same state, the prompts differ after the state
+    server_decision_question other = decision_yes_no();
+    other.instructions = "";
+    return task.tokens.get_common_prefix(chat_prompt(state, other, 0, files, mctx, init_opt));
 }
 
 void server_decision_context::fill_task_nemotron(const json & state, const server_decision_question & question, server_task & task) const {
@@ -2847,6 +2952,41 @@ json server_decision_context::format_answer(const server_decision_question & que
 
 std::vector<server_task> server_decision_group_tasks(std::vector<server_task> && tasks, size_t n_slots) {
     n_slots = std::max(n_slots, (size_t) 1);
+
+    if (tasks.size() > 1) {
+        size_t n_ckpt = tasks[0].tokens.size() - 1;
+        for (const auto & task : tasks) {
+            n_ckpt = std::min({n_ckpt, tasks[0].tokens.get_common_prefix(task.tokens), task.tokens.size() - 1, (size_t) task.decision.pos_first()});
+        }
+        for (auto & task : tasks) {
+            task.n_tokens_ckpt = n_ckpt;
+        }
+    }
+    // number of tokens after the prefix, with the padding
+    auto n_padded = [](const server_task & task) -> int32_t {
+        const int32_t n_pad = task.decision.n_pad;
+        return n_pad > 0 && task.n_tokens_ckpt > 0 ? GGML_PAD(task.n_tokens() - task.n_tokens_ckpt, n_pad) : 0;
+    };
+    int32_t n_padded_max = 0;
+    for (const auto & task : tasks) {
+        n_padded_max = std::max(n_padded_max, n_padded(task));
+    }
+    for (auto & task : tasks) {
+        int32_t n_after = n_padded(task);
+        if (n_after > 0) {
+            // one size for all the questions if they are close, a new size needs a new graph
+            if (n_padded_max - n_after <= task.decision.n_pad) {
+                n_after = n_padded_max;
+            }
+            const int32_t     n_tokens = task.n_tokens();
+            const llama_token last     = task.tokens[n_tokens - 1];
+            const size_t      n_out    = task.decision.label_groups.empty() ? task.decision.labels.size() : task.decision.label_groups.size();
+            task.decision.label_pos.assign(n_out, n_tokens - 1);
+            while (task.n_tokens() - task.n_tokens_ckpt < n_after) {
+                task.tokens.push_back(last);
+            }
+        }
+    }
 
     std::vector<server_task> groups;
     for (size_t i = 0; i < tasks.size(); i += n_slots) {

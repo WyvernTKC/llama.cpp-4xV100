@@ -57,6 +57,10 @@ struct server_decision_context {
     // read the "<arch>.decision.*" metadata, type stays NONE if the model has none
     void init(const llama_model * model);
 
+    // an ordinary chat model: the questions are asked with its chat template, without thinking
+    // type stays NONE if the vocab has no usable labels, params must outlive this object
+    void init_chat(const llama_model * model, const server_chat_params & params, bool input_special);
+
     // true if the questions of a request start with the same tokens, and the model can continue from them
     bool can_share_prompt() const {
         switch (type) {
@@ -69,6 +73,7 @@ struct server_decision_context {
             case COMMON_DECISION_TYPE_VLLM_DECISION2:
             case COMMON_DECISION_TYPE_LFM2_D1:
             case COMMON_DECISION_TYPE_H2O_LIGHTNING:
+            case COMMON_DECISION_TYPE_CHAT:
                 return true;
             default:
                 return false;
@@ -98,6 +103,7 @@ struct server_decision_context {
             case COMMON_DECISION_TYPE_LFM3_D1:
             case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
             case COMMON_DECISION_TYPE_CLEF_OMNI:
+            case COMMON_DECISION_TYPE_CHAT:
                 return true;
             default:
                 return false;
@@ -139,6 +145,9 @@ struct server_decision_context {
             mtmd_context * mctx,
             const mtmd_helper_init_opt & init_opt,
             server_task & task) const;
+
+    // number of tokens before the question in the prompt of this task, 0 if unknown
+    size_t n_tokens_state(const json & state, const std::vector<raw_buffer> & files, mtmd_context * mctx, const mtmd_helper_init_opt & init_opt, const server_task & task) const;
 
     // set the prompt of all the questions, the result has the scores of all their options, in order
     // mctx is only used if there are files
@@ -188,6 +197,11 @@ private:
     std::vector<llama_token> labels;
     std::vector<std::string> label_texts; // only if the label of an option is given to the template
 
+    // CHAT
+    const server_chat_params * chat_params = nullptr;
+    bool                       chat_input_special = false;
+    std::vector<llama_tokens>  chat_labels; // the tokens that spell each label, with and without a leading space
+
     // LAYA, KEV
     llama_token token_marker      = LLAMA_TOKEN_NULL;
     llama_token token_sep         = LLAMA_TOKEN_NULL;
@@ -231,6 +245,7 @@ private:
     void init_quoted_spellings(uint32_t attrs, size_t min_size);
     // LFM3_D1: a zero-width space after the first character of each special token text (d1 prompt.py: plain)
     std::string d1_break(const std::string & text) const;
+    server_tokens chat_prompt(const json & state, const server_decision_question & question, size_t variant, const std::vector<raw_buffer> & files, mtmd_context * mctx, const mtmd_helper_init_opt & init_opt) const;
     void fill_task_nemotron(const json & state, const server_decision_question & question, server_task & task) const;
     void fill_task_laya(llama_tokens & tokens, const server_decision_question & question, server_task & task) const;
     void fill_task_d1omni(
@@ -249,6 +264,8 @@ private:
 
 // group the tasks so that the common prefix of their prompts is evaluated only once
 // each group is one parent and its children, it takes at most n_slots slots
+// a context checkpoint is kept at the end of the prefix, for the tasks that run one after the other on a slot
+// the prompts are padded here, see server_task::decision::n_pad
 // note: the order of the tasks is preserved
 std::vector<server_task> server_decision_group_tasks(std::vector<server_task> && tasks, size_t n_slots);
 

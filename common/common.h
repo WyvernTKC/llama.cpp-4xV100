@@ -1043,6 +1043,7 @@ enum common_decision_type {
     COMMON_DECISION_TYPE_LFM3_D1_OMNI,  // same as lfm3-d1
     COMMON_DECISION_TYPE_CLEF_OMNI,     // same as clef, with audio input and no video input
     COMMON_DECISION_TYPE_NEMOTRON_DECISION, // option logits at the final mask of a bidirectional read
+    COMMON_DECISION_TYPE_CHAT,    // an ordinary chat model, never in the metadata: same as openjev, the labels are read at the start of the reply
     COMMON_DECISION_TYPE_UNKNOWN, // a decision model of a type that is not supported
 };
 
