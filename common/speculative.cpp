@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
+#include "llama-cpp.h"
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
@@ -32,46 +33,106 @@
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
-// Use the request's temperature and seed with the drafter's filters.
+common_speculative_cuts common_speculative_get_cuts(const common_params_sampling & params) {
+    static const bool enabled = []() {
+        const char * env = std::getenv("LLAMA_SPEC_DRAFT_CUTS");
+        return !env || std::atoi(env) != 0;
+    }();
+
+    common_speculative_cuts result;
+
+    // mirostat replaces the sampler chain
+    if (!enabled || params.mirostat != 0) {
+        return result;
+    }
+
+    result.samplers.clear();
+    for (const auto type : params.samplers) {
+        switch (type) {
+            case COMMON_SAMPLER_TYPE_TOP_K:
+                result.top_k = std::max(0, params.top_k);
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_P:
+            case COMMON_SAMPLER_TYPE_MIN_P:
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                result.samplers.push_back(type);
+                break;
+            default:
+                break;
+        }
+    }
+    result.top_p    = params.top_p;
+    result.min_p    = params.min_p;
+    result.min_keep = params.min_keep;
+
+    return result;
+}
+
+// what the sampler of a sequence was built with
+struct spec_sampling {
+    float    temp  = NAN; // no request matches it, so the first one builds the sampler
+    uint32_t seed  = 0;
+    int32_t  top_k = 0;
+
+    common_speculative_cuts cuts;
+};
+
+// Use the request's temperature, seed and cuts with the drafter's top-k (0 = none).
 static void spec_retune(
         std::vector<common_sampler_ptr> & smpls,
-        std::vector<common_params_sampling> & cfg,
+        std::vector<spec_sampling> & cfg,
         const llama_model * model,
         llama_seq_id seq_id,
         float temp,
         uint32_t seed,
+        const common_speculative_cuts & cuts = {},
         int32_t top_k = 10) {
-    if (cfg.size() != smpls.size()) {
-        const size_t n_old = cfg.size();
-        cfg.resize(smpls.size());
-
-        // the initial sampler has no temperature, so no request may match the cache and skip a rebuild
-        for (size_t i = n_old; i < cfg.size(); ++i) {
-            cfg[i].temp = NAN;
-        }
-    }
+    cfg.resize(smpls.size());
 
     auto & cur = cfg[seq_id];
 
-    if (cur.temp == temp && cur.seed == seed) {
+    if (cuts.top_k > 0) {
+        top_k = top_k > 0 ? std::min(top_k, cuts.top_k) : cuts.top_k;
+    }
+
+    if (cur.temp == temp && cur.seed == seed && cur.top_k == top_k && cur.cuts == cuts) {
         return;
     }
 
-    cur.temp = temp;
-    cur.seed = seed;
+    cur = { temp, seed, top_k, cuts };
 
     common_params_sampling sparams;
     sparams.no_perf  = false;
     sparams.top_k    = top_k;
+    sparams.top_p    = cuts.top_p;
+    sparams.min_p    = cuts.min_p;
+    sparams.min_keep = cuts.min_keep;
     sparams.temp     = cur.temp;
     // must be explicit, the default reseeds at random; mixed so it differs from the target's
     sparams.seed     = cur.seed == LLAMA_DEFAULT_SEED ? cur.seed : cur.seed ^ 0x85ebca6bu;
-    sparams.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE };
+    sparams.samplers = cuts.samplers;
     if (top_k > 0) {
         sparams.samplers.insert(sparams.samplers.begin(), COMMON_SAMPLER_TYPE_TOP_K);
     }
 
     smpls[seq_id].reset(common_sampler_init(model, sparams));
+}
+
+// the same cuts and temperature as a plain chain, for drafters that pick the token themselves
+static llama_sampler_ptr spec_cut_chain(float temp, const common_speculative_cuts & cuts) {
+    llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    if (cuts.top_k > 0) {
+        llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(cuts.top_k));
+    }
+    for (const auto type : cuts.samplers) {
+        switch (type) {
+            case COMMON_SAMPLER_TYPE_TOP_P:       llama_sampler_chain_add(chain.get(), llama_sampler_init_top_p(cuts.top_p, cuts.min_keep)); break;
+            case COMMON_SAMPLER_TYPE_MIN_P:       llama_sampler_chain_add(chain.get(), llama_sampler_init_min_p(cuts.min_p, cuts.min_keep)); break;
+            case COMMON_SAMPLER_TYPE_TEMPERATURE: llama_sampler_chain_add(chain.get(), llama_sampler_init_temp(temp));                       break;
+            default: GGML_ABORT("unexpected sampler type");
+        }
+    }
+    return chain;
 }
 
 const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
@@ -447,7 +508,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
     std::vector<common_sampler_ptr> smpls;
 
-    std::vector<common_params_sampling> smpls_cfg;
+    std::vector<spec_sampling> smpls_cfg;
 
     common_speculative_impl_draft_simple(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE, n_seq, params.draft.n_max)
@@ -594,7 +655,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed, dp.cuts);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
@@ -1963,7 +2024,7 @@ static float draft_token_prob(llama_context * ctx, int32_t i, llama_token id) {
 }
 
 struct common_speculative_impl_inkling2_dspark final : public common_speculative_impl_draft_dflash {
-    std::vector<common_params_sampling> sampler_cfg;
+    std::vector<spec_sampling> sampler_cfg;
     std::vector<std::mt19937> rng;
     std::vector<int64_t> seeds;
 
@@ -2341,7 +2402,7 @@ struct common_speculative_impl_inkling2_dspark final : public common_speculative
             block.hidden.assign(rows + width, rows + (count + 1)*width);
             block.input.resize(3*width);
             std::copy_n(context_embd.data() + slot*width, width, block.input.data() + 2*width);
-            spec_retune(smpls, sampler_cfg, llama_get_model(ctx), seq_id, sample ? dp.temp : 0.0f, dp.seed, 0);
+            spec_retune(smpls, sampler_cfg, llama_get_model(ctx), seq_id, sample ? dp.temp : 0.0f, dp.seed, {}, 0);
         }
 
         for (int step = 0; step < params.n_max; ++step) {
@@ -2416,12 +2477,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    // the target's cuts and temperature, applied to the lattice of each step
+    std::vector<llama_sampler_ptr> dflash2_chain;
+    std::vector<spec_sampling>     dflash2_cfg;
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+        dflash2_chain.resize(n_seq);
+        dflash2_cfg.resize(n_seq);
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
@@ -2506,8 +2573,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
             }
 
-            std::vector<float>   probs;
-            std::vector<int32_t> sorted_idx;
+            if (sample && !(dflash2_cfg[seq_id].temp == dp.temp && dflash2_cfg[seq_id].cuts == dp.cuts)) {
+                dflash2_cfg[seq_id]   = { dp.temp, 0, 0, dp.cuts };
+                dflash2_chain[seq_id] = spec_cut_chain(dp.temp, dp.cuts);
+            }
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
@@ -2518,44 +2587,51 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
                 bool below_p_min = false;
-                if (params.p_min > 0.0f || sample) {
+                if (params.p_min > 0.0f) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
-                    probs.resize(top_k);
                     float sum = 0.0f;
                     for (int32_t k = 0; k < top_k; ++k) {
-                        probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
-                        sum += probs[k];
+                        sum += std::exp((scores[k] - scores[predecessor]) / temp);
                     }
                     below_p_min = 1.0f / sum < params.p_min;
                     if (below_p_min && !params.p_min_keep) {
                         break;
                     }
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        probs[k] /= sum;
-                    }
                 }
                 if (sample) {
-                    // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
-                    sorted_idx.resize(top_k);
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        sorted_idx[k] = k;
-                    }
-                    std::sort(sorted_idx.begin(), sorted_idx.end(), [row](int32_t a, int32_t b) { return row[a] < row[b]; });
-
-                    // a round-off overshoot keeps the argmax, which has q > 0
-                    double u = std::uniform_real_distribution<double>(0.0, 1.0)(dflash2_rng[seq_id]);
-                    for (const int32_t k : sorted_idx) {
-                        u -= probs[k];
-                        if (u < 0.0) {
-                            predecessor = k;
-                            break;
-                        }
-                    }
-
                     auto & q = dp.result_q->emplace_back();
                     q.reserve(top_k);
                     for (int32_t k = 0; k < top_k; ++k) {
-                        q.push_back({ (llama_token) row[k], scores[k], probs[k] });
+                        q.push_back({ (llama_token) row[k], scores[k], 0.0f });
+                    }
+                    llama_token_data_array cur_p = { q.data(), q.size(), -1, false };
+                    llama_sampler_apply(dflash2_chain[seq_id].get(), &cur_p);
+                    q.resize(cur_p.size);
+
+                    // the candidates are unordered, so walk them by token id to keep a seed's draft stable
+                    std::sort(q.begin(), q.end(), [](const llama_token_data & a, const llama_token_data & b) { return a.id < b.id; });
+
+                    float max_l = -INFINITY;
+                    for (const auto & td : q) {
+                        max_l = std::max(max_l, td.logit);
+                    }
+                    double sum = 0.0;
+                    for (auto & td : q) {
+                        td.p = std::exp(td.logit - max_l);
+                        sum += td.p;
+                    }
+                    for (auto & td : q) {
+                        td.p = (float) (td.p / sum);
+                    }
+
+                    // a round-off overshoot keeps the argmax, which no cut removes
+                    double u = std::uniform_real_distribution<double>(0.0, 1.0)(dflash2_rng[seq_id]);
+                    for (const auto & td : q) {
+                        u -= td.p;
+                        if (u < 0.0) {
+                            predecessor = (int32_t) std::distance(row, std::find(row, row + top_k, (float) td.id));
+                            break;
+                        }
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
@@ -2692,7 +2768,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     std::vector<common_sampler_ptr> smpls;
 
-    std::vector<common_params_sampling> smpls_cfg;
+    std::vector<spec_sampling> smpls_cfg;
 
     // backend sampler chain per seq, attached to ctx_dft
     std::vector<llama_sampler *> backend_chains;
@@ -3021,7 +3097,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed, dp.cuts);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting

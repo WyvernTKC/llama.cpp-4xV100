@@ -53,6 +53,22 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
 void common_speculative_free(common_speculative * spec);
 
+// the part of the target's sampler chain that a sampled draft repeats on its own candidates
+struct common_speculative_cuts {
+    std::vector<enum common_sampler_type> samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE }; // top-p, min-p and temperature, in the target's order
+
+    int32_t top_k    = 0; // applied first, 0 = no limit
+    float   top_p    = 1.0f;
+    float   min_p    = 0.0f;
+    int32_t min_keep = 0;
+
+    bool operator==(const common_speculative_cuts & other) const {
+        return samplers == other.samplers && top_k == other.top_k && top_p == other.top_p && min_p == other.min_p && min_keep == other.min_keep;
+    }
+};
+
+common_speculative_cuts common_speculative_get_cuts(const common_params_sampling & params);
+
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it
@@ -79,6 +95,10 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // the target's cuts: a drafted token that the target cuts is never accepted
+    // read only by draft-simple, draft-mtp and draft-dflash2 when they sample
+    common_speculative_cuts cuts;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

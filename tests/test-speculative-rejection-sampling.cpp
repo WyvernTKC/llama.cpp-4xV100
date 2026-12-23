@@ -15,7 +15,8 @@
 // Tests that common_sampler_sample_and_accept_n_rejection preserves the target
 // distribution regardless of what the draft distribution Q looks like.
 
-static int test_speculative_rejection_sampling(common_params & params, int n_trials) {
+// sparse: Q only has some of the tokens, like a draft that cuts its candidates
+static int test_speculative_rejection_sampling(common_params & params, int n_trials, bool sparse) {
     params.sampling.backend_sampling = false;
     auto llama_init = common_init_from_params(params);
 
@@ -70,18 +71,19 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
 
     std::unordered_map<llama_token, int> token_counts;
 
-    std::vector<llama_token_data> q(n_vocab);
-    for (int i = 0; i < n_vocab; ++i) {
-        q[i].id = i;
-        q[i].logit = 0.0f;
-    }
+    std::vector<llama_token_data> q;
 
     for (int trial = 0; trial < n_trials; ++trial) {
         float q_sum = 0.0f;
 
-        for (auto & td : q) {
-            td.p = uni(rng);
-            q_sum += td.p;
+        q.clear();
+        const int always = sparse ? (int) (rng() % n_vocab) : 0;
+        for (int i = 0; i < n_vocab; ++i) {
+            if (sparse && i != always && uni(rng) > 0.1f) {
+                continue;
+            }
+            q.push_back({ i, 0.0f, uni(rng) });
+            q_sum += q.back().p;
         }
 
         const float inv_sum = 1.0f / q_sum;
@@ -114,7 +116,7 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     }
 
     LOG("\n");
-    LOG("Empirical vs target distribution after %d trials:\n", n_trials);
+    LOG("Empirical vs target distribution after %d trials, %s Q:\n", n_trials, sparse ? "sparse" : "dense");
 
     bool   ok      = true;
     size_t covered = 0;
@@ -218,7 +220,7 @@ int main(int argc, char ** argv) {
 
     llama_backend_init();
 
-    const int result = test_speculative_rejection_sampling(params, parsed->n_trials);
+    const int result = test_speculative_rejection_sampling(params, parsed->n_trials, false) | test_speculative_rejection_sampling(params, parsed->n_trials, true);
     if (result == 0) {
         LOG("\nAll tests passed.\n");
     } else {
