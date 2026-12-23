@@ -212,13 +212,16 @@ struct ggml_cuda_dsv4_compress_fold {
     float   sm_scale = 1.0f;
 };
 
-// the MoE all-reduce folded into the expert down projection of one token (see mul_mat_vec_q_short_ar_moe): a block sums
-//   the experts' rows and the gated shared expert as moe_weighted_reduction does and pushes the sums as the LL lines of ar
+// the MoE all-reduce folded into the expert down projection of one token, q8_0 / q4 / q5 ones also of a few (see
+//   mul_mat_vec_q_short_ar_moe): a block sums the experts' rows and the gated shared expert as moe_weighted_reduction does
+//   and pushes the sums as the LL lines of ar
 struct ggml_cuda_ar_fold_moe_args {
     ggml_cuda_ar_fold_args ar;
-    const float *  weights = nullptr; // [n_used]
-    const float *  gate    = nullptr; // the shared expert's gate (one value), its output being the sibling's dst
+    const float *  weights = nullptr; // [n_used, n_tokens]
+    const float *  gate    = nullptr; // the shared expert's gate (one value a token), its output being the sibling's dst
     int            n_used  = 0;
+    uint32_t       stride_token_y   = 0; // of the experts' input, in floats
+    uint32_t       stride_token_ids = 0;
 };
 
 // A GLU whose two inputs are ADDs of one bias row each to x and g (gate/up matmuls on cuBLAS): the ADDs are skipped and
@@ -819,6 +822,9 @@ struct ggml_cuda_mm_fusion_args_launch : ggml_cuda_mm_fusion_args_device {
     const float *            ar_weights = nullptr;
     const float *            ar_gate    = nullptr;
     int                      ar_n_used  = 0;
+    int                      ar_n_tokens         = 1;
+    uint32_t                 ar_stride_token_y   = 0;
+    uint32_t                 ar_stride_token_ids = 0;
     // with q8.dst: a launch that can write the q8_1 copy of its output does so and sets *q8_written
     ggml_cuda_mmvq_q8_args   q8;
     bool *                   q8_written = nullptr;

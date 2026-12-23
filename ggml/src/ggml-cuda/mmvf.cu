@@ -2512,6 +2512,347 @@ bool ggml_cuda_mmvf_fuses_tokens(const ggml_tensor * src0, const ggml_tensor * s
         src1->nb[2]/ts_src1, src1->nb[3]/ts_src1, src0->data, src1->data, gate ? gate->data : nullptr);
 }
 
+struct mmvf_moe_glu_rows_args {
+    const void *    up;
+    const void *    gate;
+    const void *    sib_up; // null: no sibling
+    const void *    sib_gate;
+    const float *   y;
+    const int32_t * ids;
+    float *         dst;
+    float *         sib_dst; // contiguous
+    int64_t         stride_expert8; // the weights' strides in 16-byte loads
+    int             stride_row8;
+    int             ncols8;
+    int             nrows;
+    int             stride_token_y;
+    int             stride_token_ids;
+    int             stride_channel_dst;
+    int             stride_token_dst;
+    ggml_glu_op     glu_op;
+    float           glu_limit;
+};
+
+// The GLU of 2-byte float experts for the tokens (blockIdx.z) of a verify batch, summed in f32 with the 16-byte loads as the
+//   one-token launch does, rpb rows a block sharing y. Channel 0 is the sibling's GLU if there is one, then the used experts.
+//   mul_mat_f took the gate and the up apart, each after a launch that zeroes skipped slots (Sage-A1.5: 8 launches a layer).
+template <typename T, int nwarps, int rpb>
+__launch_bounds__(nwarps*WARP_SIZE)
+static __global__ void mul_mat_vec_f_moe_glu_rows(const mmvf_moe_glu_rows_args a) {
+    constexpr int nthreads = nwarps*WARP_SIZE;
+    const int  tid     = threadIdx.x;
+    const int  token   = blockIdx.z;
+    const int  channel = blockIdx.y - (a.sib_up != nullptr ? 1 : 0);
+    const bool sib     = channel < 0;
+    const int  r0      = rpb*blockIdx.x;
+    const int  id      = sib ? 0 : a.ids[token*a.stride_token_ids + channel];
+    float * dst = r0 + (sib ? a.sib_dst + token*a.nrows : a.dst + token*a.stride_token_dst + channel*a.stride_channel_dst);
+    if (id < 0) { // a skipped slot
+        if (tid < rpb) {
+            dst[tid] = 0.0f;
+        }
+        return;
+    }
+
+    const int64_t  off = id*a.stride_expert8 + int64_t(r0)*a.stride_row8;
+    const float4 * up4 = (const float4 *) (sib ? a.sib_up   : a.up)   + off;
+    const float4 * g4  = (const float4 *) (sib ? a.sib_gate : a.gate) + off;
+    const float4 * y4  = (const float4 *) (a.y + int64_t(token)*a.stride_token_y);
+
+    float sum[2*rpb] = { 0.0f }; // up, then gate
+    for (int col8 = tid; col8 < a.ncols8; col8 += nthreads) {
+        float4 w[2*rpb];
+#pragma unroll
+        for (int i = 0; i < rpb; ++i) {
+            w[i]       = up4[i*a.stride_row8 + col8];
+            w[rpb + i] = g4 [i*a.stride_row8 + col8];
+        }
+        const float4 lo = y4[2*col8 + 0];
+        const float4 hi = y4[2*col8 + 1];
+        const float tmpy[8] = { lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w };
+#pragma unroll
+        for (int i = 0; i < 2*rpb; ++i) {
+            const T * w_e = (const T *) &w[i];
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                ggml_cuda_mad(sum[i], ggml_cuda_cast<float>(w_e[l]), tmpy[l]);
+            }
+        }
+    }
+
+    __shared__ float part[nwarps][2*rpb];
+#pragma unroll
+    for (int i = 0; i < 2*rpb; ++i) {
+        const float s = warp_reduce_sum<WARP_SIZE, true>(sum[i]);
+        if (tid % WARP_SIZE == 0) {
+            part[tid/WARP_SIZE][i] = s;
+        }
+    }
+    __syncthreads();
+    if (tid < rpb) {
+        float up   = part[0][tid];
+        float gate = part[0][rpb + tid];
+#pragma unroll
+        for (int w = 1; w < nwarps; ++w) {
+            up   += part[w][tid];
+            gate += part[w][rpb + tid];
+        }
+        dst[tid] = mmf_apply_glu(a.glu_op, gate, up, a.glu_limit);
+    }
+}
+
+bool ggml_cuda_mul_mat_vec_f_moe_glu_rows_supported(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * sib_up,
+        const ggml_tensor * sib_gate) {
+    static const bool disabled = getenv("GGML_CUDA_NO_MMVF_GLU_MT") != nullptr;
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (disabled || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_VOLTA || cc >= GGML_CUDA_CC_TURING ||
+            up->op != GGML_OP_MUL_MAT_ID || gate->op != GGML_OP_MUL_MAT_ID || up->src[1] != gate->src[1] || up->src[2] != gate->src[2]) {
+        return false;
+    }
+    const ggml_tensor * w   = up->src[0];
+    const ggml_tensor * y   = up->src[1];
+    const ggml_tensor * ids = up->src[2];
+    if ((w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16) || w->type != gate->src[0]->type || !ggml_are_same_shape(w, gate->src[0]) ||
+            !ggml_are_same_stride(w, gate->src[0]) || w->ne[3] != 1 || w->ne[0] % 8 != 0 || w->ne[0] <= 512 || w->ne[1] % 4 != 0) {
+        return false;
+    }
+    if (y->type != GGML_TYPE_F32 || y->nb[0] != sizeof(float) || y->ne[1] != 1 || y->ne[2] < 2 || y->ne[2] > 8 || y->ne[3] != 1 ||
+            y->nb[2] % 16 != 0 || (uintptr_t) y->data % 16 != 0 || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) ||
+            ids->ne[1] != y->ne[2]) {
+        return false;
+    }
+    for (const ggml_tensor * t : { w, (const ggml_tensor *) gate->src[0], sib_up, sib_gate }) {
+        if (t != nullptr && (t->type != w->type || t->ne[0] != w->ne[0] || t->ne[1] != w->ne[1] || t->nb[0] != ggml_type_size(t->type) ||
+                t->nb[1] != w->nb[1] || t->nb[1] % 16 != 0 || t->nb[2] % 16 != 0 || (uintptr_t) t->data % 16 != 0)) {
+            return false;
+        }
+    }
+    return (sib_up == nullptr) == (sib_gate == nullptr) && (sib_up == nullptr || (ggml_nrows(sib_up) == w->ne[1] && ggml_nrows(sib_gate) == w->ne[1]));
+}
+
+void ggml_cuda_mul_mat_vec_f_moe_glu_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu,
+        const ggml_tensor * sib_up, const ggml_tensor * sib_gate, ggml_tensor * sib_glu) {
+    GGML_ASSERT(ggml_cuda_mul_mat_vec_f_moe_glu_rows_supported(up, gate, sib_up, sib_gate) && glu->type == GGML_TYPE_F32 &&
+        glu->nb[0] == sizeof(float));
+    const ggml_tensor * w   = up->src[0];
+    const ggml_tensor * y   = up->src[1];
+    const ggml_tensor * ids = up->src[2];
+    mmvf_moe_glu_rows_args a = {};
+    a.up   = w->data;
+    a.gate = gate->src[0]->data;
+    if (sib_up != nullptr) {
+        GGML_ASSERT(sib_glu->type == GGML_TYPE_F32 && ggml_is_contiguous(sib_glu) && ggml_nelements(sib_glu) == w->ne[1]*y->ne[2]);
+        a.sib_up   = sib_up->data;
+        a.sib_gate = sib_gate->data;
+        a.sib_dst  = (float *) sib_glu->data;
+    }
+    a.y                  = (const float *) y->data;
+    a.ids                = (const int32_t *) ids->data;
+    a.dst                = (float *) glu->data;
+    a.stride_expert8     = (int64_t) (w->nb[2]/16);
+    a.stride_row8        = (int) (w->nb[1]/16);
+    a.ncols8             = (int) (w->ne[0]/8);
+    a.nrows              = (int) w->ne[1];
+    a.stride_token_y     = (int) (y->nb[2]/sizeof(float));
+    a.stride_token_ids   = (int) (ids->nb[1]/sizeof(int32_t));
+    a.stride_channel_dst = (int) (glu->nb[1]/sizeof(float));
+    a.stride_token_dst   = (int) (glu->nb[2]/sizeof(float));
+    a.glu_op             = ggml_get_glu_op(glu);
+    a.glu_limit          = ggml_get_op_params_f32(glu, 3);
+
+    constexpr int nwarps = 4;
+    constexpr int rpb    = 4;
+    const ggml_cuda_kernel_launch_params params = {dim3(w->ne[1]/rpb, ids->ne[0] + (sib_up != nullptr ? 1 : 0), y->ne[2]),
+        dim3(nwarps*WARP_SIZE, 1, 1), 0, ctx.stream()};
+    if (w->type == GGML_TYPE_F16) {
+        ggml_cuda_kernel_launch(mul_mat_vec_f_moe_glu_rows<half, nwarps, rpb>, params, a);
+    } else {
+        ggml_cuda_kernel_launch(mul_mat_vec_f_moe_glu_rows<nv_bfloat16, nwarps, rpb>, params, a);
+    }
+}
+
+// ar_moe of mul_mat_vec_f for the tokens of a verify batch (blockIdx.y), 2-byte float experts: a warp a channel (the used
+//   experts, then the sibling), rows_per_block rows a block, each summed over lanes threads as there. mul_mat_f took one row
+//   a block (Sage-A1.5 per device, 2048 x 128 x 8 experts x 4 tokens: 39 us of the 58 us of the six launches this replaces).
+template <typename T, typename type_acc, int lanes, int rows_per_block>
+__launch_bounds__(MMVF_AR_MOE_MAX_CHANNELS*WARP_SIZE)
+static __global__ void mul_mat_vec_f_ar_moe_rows(
+        const T * x_ptr, const float * y_ptr, const int32_t * ids, const T * sib_x, const float * sib_y, const int ncols8,
+        const uint3 nchannels_y, const int stride_row8, const int64_t stride_channel_x, const int stride_channel_y,
+        const ggml_cuda_ar_fold_moe_args m) {
+    constexpr int rows_per_warp   = WARP_SIZE/lanes;
+    constexpr int rows_per_thread = rows_per_block/rows_per_warp;
+    static_assert(sizeof(T) == 2 && rows_per_block <= WARP_SIZE, "2-byte weights, a thread per row adds the experts");
+    const int  channel = threadIdx.y;
+    const bool sib     = channel == m.n_used;
+    const int  token   = blockIdx.y;
+    const int  lane    = threadIdx.x % lanes;
+    const int  sub     = threadIdx.x / lanes;
+
+    // a skipped slot (id -1) reads the rows of expert 0 and adds zero
+    const int32_t id   = sib ? 0 : ids[token*m.stride_token_ids + channel];
+    const bool    skip = id < 0;
+    const int     r0    = rows_per_block*blockIdx.x;
+    const int     nrows = rows_per_block*gridDim.x;
+    const float4 * x4 = (const float4 *) (sib ? sib_x : x_ptr + (skip ? 0 : id)*stride_channel_x) + int64_t(r0 + sub)*stride_row8;
+    const float4 * y4 = (const float4 *) (sib ? sib_y + int64_t(token)*ncols8*8 :
+        y_ptr + int64_t(token)*m.stride_token_y + fastmodulo(channel, nchannels_y)*stride_channel_y);
+
+    float sumf[rows_per_thread] = { 0.0f };
+    if constexpr (std::is_same_v<type_acc, half>) {
+        half2 sumh2[rows_per_thread] = {{ 0.0f, 0.0f }};
+        for (int col8 = lane; col8 < ncols8; col8 += lanes) {
+            float4 tmpx[rows_per_thread];
+#pragma unroll
+            for (int i = 0; i < rows_per_thread; ++i) {
+                tmpx[i] = x4[i*rows_per_warp*stride_row8 + col8];
+            }
+            const float4 lo = y4[2*col8 + 0];
+            const float4 hi = y4[2*col8 + 1];
+            const half2 tmpy[4] = { make_half2(lo.x, lo.y), make_half2(lo.z, lo.w), make_half2(hi.x, hi.y), make_half2(hi.z, hi.w) };
+#pragma unroll
+            for (int i = 0; i < rows_per_thread; ++i) {
+                const half2 * tmpx_h2 = (const half2 *) &tmpx[i];
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    sumh2[i] += tmpx_h2[l] * tmpy[l];
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < rows_per_thread; ++i) {
+            sumf[i] = __low2float(sumh2[i]) + __high2float(sumh2[i]);
+        }
+    } else {
+        for (int col8 = lane; col8 < ncols8; col8 += lanes) {
+            float4 tmpx[rows_per_thread];
+#pragma unroll
+            for (int i = 0; i < rows_per_thread; ++i) {
+                tmpx[i] = x4[i*rows_per_warp*stride_row8 + col8];
+            }
+            const float4 lo = y4[2*col8 + 0];
+            const float4 hi = y4[2*col8 + 1];
+            const float tmpy[8] = { lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w };
+#pragma unroll
+            for (int i = 0; i < rows_per_thread; ++i) {
+                const T * tmpx_e = (const T *) &tmpx[i];
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    ggml_cuda_mad(sumf[i], ggml_cuda_cast<float>(tmpx_e[l]), tmpy[l]);
+                }
+            }
+        }
+    }
+
+    __shared__ float sums[MMVF_AR_MOE_MAX_CHANNELS][rows_per_block];
+#pragma unroll
+    for (int i = 0; i < rows_per_thread; ++i) {
+        const float s = warp_reduce_sum<lanes>(sumf[i]);
+        if (lane == 0) {
+            sums[channel][sub + i*rows_per_warp] = skip ? 0.0f : s;
+        }
+    }
+    __syncthreads();
+
+    // as ar_moe of mul_mat_vec_f
+    if (channel != 0) {
+        return;
+    }
+    const int tid = threadIdx.x;
+    float v = 0.0f;
+    if (tid < rows_per_block) {
+        const float * weights = m.weights + token*m.n_used;
+        v = __fmul_rn(sums[0][tid], weights[0]);
+        for (int e = 1; e < m.n_used; ++e) {
+            v = __fadd_rn(v, __fmul_rn(sums[e][tid], weights[e]));
+        }
+        v = __fadd_rn(v, __fmul_rn(sums[m.n_used][tid], ggml_cuda_op_sigmoid_single(m.gate[token])));
+    }
+    const float v1 = __shfl_down_sync(0xFFFFFFFF, v, 1);
+    if (tid < rows_per_block && tid % 2 == 0) {
+        const int r = token*nrows + r0 + tid;
+        ggml_cuda_ar_fold_push(m.ar, ggml_cuda_ar_seq(m.ar, r/4), r/4, (r/2) % 2, v, v1);
+    }
+}
+
+// the tokens it takes (as MMVQ_SHORT_AR_MAX_TOKENS) and the rows a block takes past two tokens
+#define MMVF_AR_MOE_MAX_TOKENS 8
+#define MMVF_AR_MOE_MT_ROWS    16
+
+bool ggml_cuda_mul_mat_vec_f_ar_moe_rows_supported(const ggml_tensor * down, const ggml_tensor * sib, const ggml_tensor * sib_y) {
+    const ggml_tensor * w   = down->src[0];
+    const ggml_tensor * y   = down->src[1];
+    const ggml_tensor * ids = down->src[2];
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const auto aligned = [](const ggml_tensor * t) {
+        return (uintptr_t) t->data % 16 == 0 && t->nb[1] % 16 == 0 && t->nb[2] % 16 == 0 && t->nb[0] == ggml_type_size(t->type);
+    };
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING &&
+        (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && y->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 &&
+        w->ne[0] % 8 == 0 && w->ne[0] <= 256 && w->ne[1] % MMVF_AR_MOE_MT_ROWS == 0 && w->ne[3] == 1 &&
+        y->ne[2] > 1 && y->ne[2] <= MMVF_AR_MOE_MAX_TOKENS && y->ne[3] == 1 && ids->ne[1] == y->ne[2] &&
+        ids->ne[0] + 1 <= MMVF_AR_MOE_MAX_CHANNELS && ids->ne[0] % y->ne[1] == 0 && ids->nb[0] == sizeof(int32_t) &&
+        sib->type == w->type && sib->ne[0] == w->ne[0] && sib->ne[1] == w->ne[1] && sib->nb[1] == w->nb[1] && ggml_nrows(sib) == sib->ne[1] &&
+        sib_y->type == GGML_TYPE_F32 && ggml_is_contiguous(sib_y) && sib_y->ne[0] == w->ne[0] && ggml_nrows(sib_y) == y->ne[2] &&
+        aligned(w) && aligned(y) && aligned(sib) && aligned(sib_y);
+}
+
+void ggml_cuda_mul_mat_vec_f_ar_moe_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * sib,
+        const ggml_tensor * sib_y, const ggml_tensor * weights, const ggml_tensor * gate) {
+    const ggml_tensor * w   = down->src[0];
+    const ggml_tensor * y   = down->src[1];
+    const ggml_tensor * ids = down->src[2];
+    const int n_used   = (int) ids->ne[0];
+    const int n_tokens = (int) ids->ne[1];
+    GGML_ASSERT(ctx.ar_fold.next != nullptr && ggml_cuda_mul_mat_vec_f_ar_moe_rows_supported(down, sib, sib_y));
+    GGML_ASSERT(ggml_is_contiguous(weights) && ggml_nelements(weights) == n_used*n_tokens && ggml_is_contiguous(gate) &&
+        ggml_nelements(gate) == n_tokens);
+
+    ggml_cuda_ar_fold_moe_args m;
+    m.ar      = ctx.ar_fold.next_call.args;
+    m.weights = (const float *) weights->data;
+    m.gate    = (const float *) gate->data;
+    m.n_used  = n_used;
+    m.stride_token_y   = (uint32_t) (y->nb[2]/sizeof(float));
+    m.stride_token_ids = (uint32_t) (ids->nb[1]/sizeof(int32_t));
+
+    const int  ncols8 = (int) (w->ne[0]/8);
+    const int  cc     = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const bool acc_f32 = w->type != GGML_TYPE_F16 || !fast_fp16_available(cc) || ggml_prec_get_acc(down) == GGML_PREC_F32;
+    const auto launch = [&](auto t_tag, auto acc_tag, auto lanes_tag, auto rows_tag) {
+        using T        = decltype(t_tag);
+        using type_acc = decltype(acc_tag);
+        constexpr int lanes = decltype(lanes_tag)::value;
+        constexpr int rows  = decltype(rows_tag)::value;
+        const ggml_cuda_kernel_launch_params params = {dim3(w->ne[1]/rows, n_tokens, 1), dim3(WARP_SIZE, n_used + 1, 1), 0, ctx.stream()};
+        ggml_cuda_kernel_launch(mul_mat_vec_f_ar_moe_rows<T, type_acc, lanes, rows>, params, (const T *) w->data, (const float *) y->data,
+            (const int32_t *) ids->data, (const T *) sib->data, (const float *) sib_y->data, ncols8,
+            init_fastdiv_values((uint32_t) y->ne[1]), (int) (w->nb[1]/16), (int64_t) (w->nb[2]/sizeof(T)), (int) (y->nb[1]/sizeof(float)), m);
+    };
+    const auto launch_rows = [&](auto t_tag, auto acc_tag, auto lanes_tag) {
+        if (n_tokens == 2) {
+            launch(t_tag, acc_tag, lanes_tag, std::integral_constant<int, MMVF_AR_MOE_MT_ROWS/2>{});
+        } else {
+            launch(t_tag, acc_tag, lanes_tag, std::integral_constant<int, MMVF_AR_MOE_MT_ROWS>{});
+        }
+    };
+    const auto launch_lanes = [&](auto t_tag, auto acc_tag) {
+        if (ncols8 <= 16) {
+            launch_rows(t_tag, acc_tag, std::integral_constant<int, 16>{});
+        } else {
+            launch_rows(t_tag, acc_tag, std::integral_constant<int, 32>{});
+        }
+    };
+    if (w->type == GGML_TYPE_BF16) {
+        launch_lanes(nv_bfloat16{}, float{});
+    } else if (acc_f32) {
+        launch_lanes(half{}, float{});
+    } else {
+        launch_lanes(half{}, half{});
+    }
+    ctx.ar_fold.pushed = true;
+}
+
 bool ggml_cuda_mul_mat_vec_f_moe_sibling(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         const ggml_tensor * sib, const ggml_tensor * sib_y) {
     // one token of 2-byte experts with the 16-byte loads; the sibling has one expert's layout and its own f32 input

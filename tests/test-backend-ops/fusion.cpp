@@ -8195,7 +8195,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_mul_mat_sibling_rows(GGML_TYPE_Q4_1, 512,  96,  34,   66,   n_tokens, 0, true));
     }
     // one token runs the shared expert in the experts' launches (the down projection only for q8_0 rows of K 128),
-    //   two tokens do not
+    //   2-8 tokens its gate/up GLU only, q4_K not even that
     for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
         for (int64_t n_ff : { 256, 512 }) {
             for (int64_t n_tokens : { 1, 2 }) {
@@ -8204,14 +8204,16 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
     test_cases.emplace_back(new test_moe_shexp(GGML_TYPE_Q8_0, 16, 8, 2048, 128, 1));
-    test_cases.emplace_back(new test_moe_shexp(GGML_TYPE_Q8_0, 16, 8, 2048, 128, 2));
+    for (int64_t n_tokens : { 2, 3, 5, 8 }) {
+        test_cases.emplace_back(new test_moe_shexp(GGML_TYPE_Q8_0, 16, 8, 2048, 128, n_tokens));
+    }
     test_cases.emplace_back(new test_moe_shexp(GGML_TYPE_Q8_0, 16, 8, 2048,  64, 1));
     // q4_0 / q4_1 / q5_0 / q5_1 experts with a shared expert of their own type or q8_0 (a mixed file): the same launches at one token,
     //   rows of 128 or of a warp (K 384) for the experts' down projection, whose q8_0 sibling then runs on its own
     for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1 }) {
         for (ggml_type type_sh : { type, GGML_TYPE_Q8_0 }) {
             for (int64_t n_ff : { 128, 384 }) {
-                for (int64_t n_tokens : { 1, 2 }) {
+                for (int64_t n_tokens : { 1, 2, 5, 8 }) {
                     test_cases.emplace_back(new test_moe_shexp(type, 16, 8, 2048, n_ff, n_tokens, type_sh));
                 }
             }
@@ -8228,10 +8230,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_moe_shexp(GGML_TYPE_Q8_0, 32, 10, 2560, 160, 1));
     test_cases.emplace_back(new test_moe_shexp(GGML_TYPE_Q8_0, 16, 8, 2048, 192, 1));
     // 2-byte float experts at one token: the shared expert's GLU and down projection are one more channel of the
-    //   experts' mul_mat_vec_f launches (the GLU only for rows of K > 512)
+    //   experts' mul_mat_vec_f launches (the GLU only for rows of K > 512); 2-8 tokens: its GLU in that of the experts
     for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
         for (int64_t n_ff : { 128, 512 }) {
-            for (int64_t n_tokens : { 1, 2 }) {
+            for (int64_t n_tokens : { 1, 2, 3, 5, 8 }) {
                 test_cases.emplace_back(new test_moe_shexp(type, 16, 8, 2048, n_ff, n_tokens));
             }
         }
@@ -9065,8 +9067,8 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gdn_gate(GGML_TYPE_F16,   256, 16, 1));
     test_cases.emplace_back(new test_gdn_gate(GGML_TYPE_F16,   256, 16, 6));
     test_cases.emplace_back(new test_gdn_gate(GGML_TYPE_Q8_0, 2048,  8, 1));
-    // the qkv and z projections after them: one launch at one token
-    for (int64_t n_tokens : { 1, 2 }) {
+    // the qkv and z projections after them: one launch at one token, two at a few (q8_0)
+    for (int64_t n_tokens : { 1, 2, 3, 4, 5, 8 }) {
         test_cases.emplace_back(new test_gdn_gate(GGML_TYPE_Q8_0, 2048,  8, n_tokens, 1, 2048, 1024));
         test_cases.emplace_back(new test_gdn_gate(GGML_TYPE_Q4_K, 2048, 12, n_tokens, 1, 2560, 1536));
     }

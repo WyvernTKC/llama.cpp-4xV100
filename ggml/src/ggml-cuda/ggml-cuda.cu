@@ -7298,11 +7298,10 @@ static ggml_cuda_mul_mat_vec_t ggml_cuda_gdn_gate_mul_mat_vec(const ggml_tensor 
     return nullptr;
 }
 
-// try and fuse nodes and return the number of nodes to skip
 // MUL_MAT(alpha) RESHAPE ADD(dt) SOFTPLUS MUL(a) RESHAPE MUL_MAT(beta) RESHAPE SIGMOID
-static ggml_cuda_mul_mat_vec_t ggml_cuda_should_fuse_gdn_gate(const ggml_cgraph * cgraph, int i) {
+static bool ggml_cuda_gdn_gate_match(const ggml_cgraph * cgraph, int i) {
     if (i + 8 >= cgraph->n_nodes) {
-        return nullptr;
+        return false;
     }
     const ggml_tensor * const * n = cgraph->nodes + i;
     const ggml_tensor * mm_a = n[0];
@@ -7311,12 +7310,12 @@ static ggml_cuda_mul_mat_vec_t ggml_cuda_should_fuse_gdn_gate(const ggml_cgraph 
             n[3]->op != GGML_OP_UNARY || ggml_get_unary_op(n[3]) != GGML_UNARY_OP_SOFTPLUS || n[4]->op != GGML_OP_MUL ||
             n[5]->op != GGML_OP_RESHAPE || mm_b->op != GGML_OP_MUL_MAT || n[7]->op != GGML_OP_RESHAPE ||
             n[8]->op != GGML_OP_UNARY || ggml_get_unary_op(n[8]) != GGML_UNARY_OP_SIGMOID) {
-        return nullptr;
+        return false;
     }
     if (n[1]->src[0] != mm_a || (n[2]->src[0] != n[1] && n[2]->src[1] != n[1]) || n[3]->src[0] != n[2] ||
             (n[4]->src[0] != n[3] && n[4]->src[1] != n[3]) || n[5]->src[0] != n[4] ||
             mm_b->src[1] != mm_a->src[1] || n[7]->src[0] != mm_b || n[8]->src[0] != n[7]) {
-        return nullptr;
+        return false;
     }
     // one matrix of tokens, the same weights layout, default precision so that both sum like the GEMV of each alone
     const ggml_tensor * wa = mm_a->src[0];
@@ -7325,7 +7324,7 @@ static ggml_cuda_mul_mat_vec_t ggml_cuda_should_fuse_gdn_gate(const ggml_cgraph 
     if (ggml_cuda_mm_is_ext(mm_b) || mm_a->ne[2] != 1 || mm_a->ne[3] != 1 || !ggml_are_same_shape(mm_a, mm_b) || wa->type != wb->type ||
             !ggml_are_same_shape(wa, wb) || !ggml_are_same_stride(wa, wb) ||
             ggml_prec(mm_a->op_params[0]) != GGML_PREC_UNDEFINED || ggml_prec(mm_b->op_params[0]) != GGML_PREC_UNDEFINED) {
-        return nullptr;
+        return false;
     }
     // dt and a one per row, the gate and beta laid out like the GEMV results
     const ggml_tensor * dt = n[2]->src[0] == n[1] ? n[2]->src[1] : n[2]->src[0];
@@ -7334,29 +7333,30 @@ static ggml_cuda_mul_mat_vec_t ggml_cuda_should_fuse_gdn_gate(const ggml_cgraph 
         const bool per_row = t == dt || t == a;
         if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || ggml_nelements(t) != (per_row ? nrows : ggml_nelements(mm_a)) ||
                 (per_row && t->ne[0] != nrows)) {
-            return nullptr;
+            return false;
         }
     }
     if (!ggml_are_same_shape(n[2], n[1]) || !ggml_are_same_shape(n[4], n[1])) {
-        return nullptr;
+        return false;
     }
     // every block reads all of x, and ggml-alloc may give beta the memory of x once the beta GEMV is allocated
     const ggml_tensor * x = mm_a->src[1];
     for (const ggml_tensor * out : { n[4], n[8] }) {
         for (const ggml_tensor * in : { x, dt, a }) {
             if (ggml_cuda_tensors_overlap(out, in)) {
-                return nullptr;
+                return false;
             }
         }
-    }
-    ggml_cuda_mul_mat_vec_t mul_mat_vec = ggml_cuda_gdn_gate_mul_mat_vec(mm_a, mm_b);
-    if (!mul_mat_vec) {
-        return nullptr;
     }
     const int outputs[2] = { i + 5, i + 8 };
     const enum ggml_op ops[9] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL,
         GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_UNARY };
-    return ggml_can_fuse_subgraph(cgraph, i, 9, ops, outputs, 2) ? mul_mat_vec : nullptr;
+    return ggml_can_fuse_subgraph(cgraph, i, 9, ops, outputs, 2);
+}
+
+// try and fuse nodes and return the number of nodes to skip
+static ggml_cuda_mul_mat_vec_t ggml_cuda_should_fuse_gdn_gate(const ggml_cgraph * cgraph, int i) {
+    return ggml_cuda_gdn_gate_match(cgraph, i) ? ggml_cuda_gdn_gate_mul_mat_vec(cgraph->nodes[i], cgraph->nodes[i + 6]) : nullptr;
 }
 
 // The Walsh-Hadamard rotation of a quantized K/V cache (llama_mul_mat_hadamard: RESHAPE, MUL_MAT with the Hadamard
@@ -8269,10 +8269,20 @@ static bool ggml_cuda_expert_cache_glu_pair(const ggml_tensor * up, const ggml_t
         ggml_are_same_stride(up->src[0], gate->src[0]) && ggml_cuda_should_fuse_mul_mat_vec_q(up, true, true);
 }
 
-// A one-token gate/up GLU (MUL_MAT, MUL_MAT, GLU) with a MUL_MAT_ID gate/up GLU of the same input and matrices of the
-//   same shape after it, e.g. the shared expert of Qwen3.5-MoE built before its routed experts: deferred to that launch,
-//   which runs it as one more channel past the used experts (one launch less per layer). Nothing in between may read its
-//   output or write its input or output. Returns the nodes to skip; dry_run only tells.
+// The gate and up MUL_MAT_IDs of glu in one launch at 2-8 tokens of 2-byte float experts, which reads their input while it
+//   writes glu; sib_up / sib_gate: the weights of a deferred GLU or null
+static bool ggml_cuda_can_fuse_moe_glu_rows(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu,
+        const ggml_tensor * sib_up, const ggml_tensor * sib_gate) {
+    return glu->type == GGML_TYPE_F32 && glu->ne[3] == 1 && ggml_cuda_mul_mat_vec_f_moe_glu_rows_supported(up, gate, sib_up, sib_gate) &&
+        !ggml_cuda_mm_is_ext(up) && !ggml_cuda_mm_is_ext(gate) && !ggml_cuda_expert_cache_is(up->src[0]) &&
+        !ggml_cuda_expert_cache_is(gate->src[0]) && !ggml_cuda_tensors_overlap(glu, up->src[1]) && !ggml_cuda_tensors_overlap(glu, up->src[2]);
+}
+
+// A gate/up GLU (MUL_MAT, MUL_MAT, GLU) with a MUL_MAT_ID gate/up GLU of the same input and matrices of the same shape
+//   after it, e.g. the shared expert of Qwen3.5-MoE built before its routed experts: deferred to that launch, which runs
+//   it as one more channel beside the used experts (one launch less per layer, two at the 2-8 tokens of a draft's verify
+//   batch, which GGML_CUDA_NO_DEFER_GLU_MT=1 turns off). Nothing in between may read its output or write its input or
+//   output. Returns the nodes to skip; dry_run only tells.
 static int ggml_cuda_try_defer_glu(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i, const bool dry_run) {
     static const bool disabled = getenv("GGML_CUDA_NO_DEFER_GLU") != nullptr;
     if (disabled || cuda_ctx->glu_deferred.glu != nullptr ||
@@ -8296,9 +8306,13 @@ static int ggml_cuda_try_defer_glu(ggml_backend_cuda_context * cuda_ctx, const g
     // through mul_mat_vec_q, or for 2-byte float weights mul_mat_vec_f, which reads x itself in the launch that writes glu
     static const bool no_mmvf = getenv("GGML_CUDA_NO_DEFER_GLU_MMVF") != nullptr;
     const bool mmvf = !ggml_is_quantized(up->src[0]->type);
-    if (x->type != GGML_TYPE_F32 || ggml_nrows(x) != 1 || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
-            !(mmvf ? !no_mmvf && ggml_cuda_should_fuse_mul_mat_vec_f(up) && !ggml_cuda_tensors_overlap(glu, x) :
-                     ggml_cuda_should_fuse_mul_mat_vec_q(up, true))) {
+    static const bool no_mt = getenv("GGML_CUDA_NO_DEFER_GLU_MT") != nullptr;
+    const int64_t n_tokens = ggml_nrows(x);
+    const bool    mt       = n_tokens > 1 && n_tokens <= 8 && !no_mt && x->ne[1] == n_tokens && ggml_is_contiguous(x) &&
+        !ggml_cuda_tensors_overlap(glu, x);
+    if (x->type != GGML_TYPE_F32 || (n_tokens != 1 && !mt) || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
+            !(mmvf ? !no_mmvf && (mt || ggml_cuda_should_fuse_mul_mat_vec_f(up)) && !ggml_cuda_tensors_overlap(glu, x) :
+                     mt || ggml_cuda_should_fuse_mul_mat_vec_q(up, true))) {
         return 0;
     }
 
@@ -8314,10 +8328,13 @@ static int ggml_cuda_try_defer_glu(ggml_backend_cuda_context * cuda_ctx, const g
             const ggml_tensor * x2  = up2->src[1];
             const ggml_tensor * ids = up2->src[2];
             bool ok = x2->data == x->data && x2->type == GGML_TYPE_F32 && ggml_nelements(x2) == ggml_nelements(x) &&
-                x2->ne[1] == 1 && glu2->ne[2] == 1 && glu2->ne[0] == glu->ne[0] &&
+                x2->ne[1] == 1 && glu2->ne[2] == n_tokens && glu2->ne[0] == glu->ne[0] &&
+                (!mt || (x2->ne[2] == n_tokens && ggml_is_contiguous(x2) && glu->ne[0] % 2 == 0 && !ggml_cuda_expert_cache_is(up2->src[0]) &&
+                    !ggml_cuda_expert_cache_is(gate2->src[0]) && (mmvf || ggml_cuda_mul_mat_vec_q_moe_glu_sibling(up2->src[0]->type)))) &&
                 memcmp(glu2->op_params, glu->op_params, sizeof(glu->op_params)) == 0 &&
                 !ggml_cuda_tensors_overlap(glu, glu2) && !ggml_cuda_tensors_overlap(glu, ids) &&
-                (mmvf ? ggml_cuda_should_fuse_mul_mat_vec_f(up2) &&
+                (mmvf && mt ? ggml_cuda_can_fuse_moe_glu_rows(up2, gate2, glu2, up->src[0], gate->src[0]) :
+                 mmvf ? ggml_cuda_should_fuse_mul_mat_vec_f(up2) &&
                         ggml_cuda_mul_mat_vec_f_moe_glu_sibling(up2->src[0], gate2->src[0], x2, ids, up->src[0], gate->src[0]) :
                         ggml_cuda_should_fuse_mul_mat_vec_q(up2, true) || ggml_cuda_expert_cache_glu_pair(up2, gate2));
             for (int k = 0; ok && k < 2; k++) {
@@ -8351,12 +8368,12 @@ static int ggml_cuda_try_defer_glu(ggml_backend_cuda_context * cuda_ctx, const g
 
 // In a session, a MoE sum dst of one token that ends the subgraph (no compute node from k_next on) is the input of the
 //   all-reduce right after it, which can compute it (ggml_backend_cuda_session_allreduce): the sum is not written, one
-//   launch less per layer
+//   launch less per layer. n_tokens > 1: only a launch that pushes its lines can (ggml_cuda_try_fuse_moe_down_shexp)
 static bool ggml_cuda_moe_sum_to_allreduce(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int k_next,
-        const ggml_cuda_moe_weighted_reduction_match & match, const ggml_tensor * dst) {
+        const ggml_cuda_moe_weighted_reduction_match & match, const ggml_tensor * dst, const int64_t n_tokens = 1) {
     static const bool no_red_ar = getenv("GGML_CUDA_NO_REDUCE_AR") != nullptr;
     bool last = cuda_ctx->session_mode != ggml_backend_cuda_context::SESSION_OFF && !no_red_ar &&
-        ggml_is_contiguous(match.weights) && ggml_nelements(match.weights) == match.experts->ne[1] &&
+        ggml_is_contiguous(match.weights) && ggml_nelements(match.weights) == match.experts->ne[1]*n_tokens &&
         ggml_is_contiguous(match.experts) && dst->ne[0] % 4 == 0;
     for (int k = k_next; last && k < cgraph->n_nodes; k++) {
         last = ggml_cuda_is_view_or_noop(cgraph->nodes[k]) || (cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0;
@@ -8367,11 +8384,17 @@ static bool ggml_cuda_moe_sum_to_allreduce(const ggml_backend_cuda_context * cud
 // At one token: the MUL_MAT_ID of the routed experts' down projection, their weighted sum, and a shared expert's down
 //   projection added to the sum, gated by sigmoid(g) (Qwen3.5-MoE builds them in this order) or not (glm5-next, whose
 //   shared expert's GLU runs before the routed experts): the shared expert runs in the experts' launch as one more
-//   channel and the sum adds it, two launches instead of three. Returns the nodes to skip.
+//   channel and the sum adds it, two launches instead of three. The tokens of a draft's verify batch take the gated form
+//   with the all-reduce of the sum folded in and nothing else: one launch that writes only the lines of the all-reduce,
+//   instead of six (the q8_1 copy, the experts, their sum, the shared expert, its gate and the push;
+//   GGML_CUDA_NO_AR_FOLD_MOE_MT=1 turns it off). Returns the nodes to skip.
 static int ggml_cuda_try_fuse_moe_down_shexp(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
-    static const bool disabled = getenv("GGML_CUDA_NO_SHEXP_MERGE") != nullptr;
+    static const bool disabled    = getenv("GGML_CUDA_NO_SHEXP_MERGE") != nullptr;
+    static const bool disabled_mt = getenv("GGML_CUDA_NO_AR_FOLD_MOE_MT") != nullptr;
     ggml_tensor * down = cgraph->nodes[i];
-    if (disabled || down->type != GGML_TYPE_F32 || down->ne[2] != 1 || down->ne[3] != 1 || i + 1 >= cgraph->n_nodes) {
+    const int64_t n_tokens = down->ne[2];
+    if (disabled || down->type != GGML_TYPE_F32 || down->ne[3] != 1 || i + 1 >= cgraph->n_nodes ||
+            (n_tokens != 1 && (disabled_mt || n_tokens > MMVQ_SHORT_AR_MAX_TOKENS || cuda_ctx->ar_fold.next == nullptr))) {
         return 0;
     }
     ggml_cuda_moe_weighted_reduction_match match;
@@ -8399,7 +8422,7 @@ static int ggml_cuda_try_fuse_moe_down_shexp(ggml_backend_cuda_context * cuda_ct
         }
         g   = sig->src[0];
         sum = mul;
-        if (g->type != GGML_TYPE_F32 || ggml_nelements(g) != 1) {
+        if (g->type != GGML_TYPE_F32 || ggml_nelements(g) != n_tokens || !ggml_is_contiguous(g)) {
             return 0;
         }
     }
@@ -8408,7 +8431,8 @@ static int ggml_cuda_try_fuse_moe_down_shexp(ggml_backend_cuda_context * cuda_ct
     // the gated shared expert runs in the short q8_0 kernel, which quantizes its input itself; the plain mmvq kernel
     //   reads the ungated one's q8_1 row after those of the experts; 2-byte float experts run in mul_mat_vec_f
     const int  cc       = ggml_cuda_info().devices[cuda_ctx->device].cc;
-    const bool use_mmvf = ggml_cuda_mul_mat_id_use_mmvf(down->src[0], down->src[1]->type, 1, cc) &&
+    const bool use_mmvf = n_tokens > 1 ? gated && ggml_cuda_mul_mat_vec_f_ar_moe_rows_supported(down, mm->src[0], mm->src[1]) :
+        ggml_cuda_mul_mat_id_use_mmvf(down->src[0], down->src[1]->type, 1, cc) &&
         ggml_cuda_mul_mat_vec_f_moe_sibling(down->src[0], down->src[1], down->src[2], mm->src[0], mm->src[1]);
     if (add->op != GGML_OP_ADD ||
             !((add->src[0] == match.dst && add->src[1] == sum) || (add->src[0] == sum && add->src[1] == match.dst)) ||
@@ -8428,6 +8452,33 @@ static int ggml_cuda_try_fuse_moe_down_shexp(ggml_backend_cuda_context * cuda_ct
     const int out = add_idx;
     if (ops.size() >= 32 || !ggml_can_fuse_subgraph(cgraph, i, (int) ops.size(), ops.data(), &out, 1)) {
         return 0;
+    }
+
+    const bool last = ggml_cuda_moe_sum_to_allreduce(cuda_ctx, cgraph, add_idx + 1, match, add, n_tokens);
+
+    // the all-reduce of the sum folded into the launch (ggml_cuda_ar_fold_moe_args, gated only): the sum is not
+    //   written anywhere; q8_0 experts in mul_mat_vec_q_short_ar_moe, 2-byte float ones in mul_mat_vec_f (ar_moe)
+    static const bool no_moe_fold = getenv("GGML_CUDA_NO_AR_FOLD_MOE") != nullptr;
+    const bool fold = last && gated && !no_moe_fold && cuda_ctx->ar_fold.next == add && ggml_are_same_shape(match.experts, down) &&
+        match.experts->data == down->data && match.experts->ne[1] <= MMVQ_SHORT_AR_MAX_EXPERTS;
+
+    if (n_tokens > 1) {
+        if (!fold || ggml_cuda_expert_cache_is(down->src[0])) {
+            return 0;
+        }
+        if (use_mmvf) {
+            ggml_cuda_mul_mat_vec_f_ar_moe_rows(*cuda_ctx, down, mm->src[0], mm->src[1], match.weights, g);
+            return add_idx - i;
+        }
+        ggml_cuda_mm_fusion_args_host fusion_data{};
+        fusion_data.sib        = mm->src[0];
+        fusion_data.sib_y      = mm->src[1];
+        fusion_data.sib_out    = (float *) mm->data; // not written
+        fusion_data.ar_weights = match.weights;
+        fusion_data.ar_gate    = g;
+        ggml_cuda_mul_mat_vec_q(*cuda_ctx, down->src[0], down->src[1], down->src[2], down, &fusion_data);
+        GGML_ASSERT(cuda_ctx->ar_fold.pushed);
+        return add_idx - i;
     }
 
     // as for the weighted sum alone (see ggml_cuda_try_fuse), with the add as dst; every block reads the gate, and the
@@ -8450,18 +8501,11 @@ static int ggml_cuda_try_fuse_moe_down_shexp(ggml_backend_cuda_context * cuda_ct
         ids = &ids_remap;
     }
 
-    const bool last = ggml_cuda_moe_sum_to_allreduce(cuda_ctx, cgraph, add_idx + 1, match, add);
-
     auto shexp = std::make_unique<ggml_cuda_pool_alloc<float>>(cuda_ctx->pool(), ggml_nelements(mm));
     ggml_cuda_mm_fusion_args_host fusion_data{};
     fusion_data.sib     = mm->src[0];
     fusion_data.sib_y   = mm->src[1];
     fusion_data.sib_out = shexp->get();
-    // the all-reduce of the sum folded into the launch (ggml_cuda_ar_fold_moe_args, gated only): the sum is not
-    //   written anywhere; q8_0 experts in mul_mat_vec_q_short_ar_moe, 2-byte float ones in mul_mat_vec_f (ar_moe)
-    static const bool no_moe_fold = getenv("GGML_CUDA_NO_AR_FOLD_MOE") != nullptr;
-    const bool fold = last && gated && !no_moe_fold && cuda_ctx->ar_fold.next == add && ggml_are_same_shape(match.experts, down) &&
-        match.experts->data == down->data && match.experts->ne[1] <= MMVQ_SHORT_AR_MAX_EXPERTS;
     if (fold) {
         fusion_data.ar_weights = match.weights;
         fusion_data.ar_gate    = g;
@@ -8624,10 +8668,20 @@ static void ggml_cuda_flush_deferred_glu(ggml_backend_cuda_context * cuda_ctx) {
     fusion_data.gate      = d.gate->src[0];
     fusion_data.glu_op    = ggml_get_glu_op(d.glu);
     fusion_data.glu_limit = ggml_get_op_params_f32(d.glu, 3);
-    if (ggml_is_quantized(d.up->src[0]->type)) {
-        ggml_cuda_mul_mat_vec_q(*cuda_ctx, d.up->src[0], d.up->src[1], nullptr, d.glu, &fusion_data);
-    } else {
-        ggml_cuda_mul_mat_vec_f(*cuda_ctx, d.up->src[0], d.up->src[1], nullptr, d.glu, &fusion_data);
+    // the fused launch takes one column: a launch per token
+    ggml_tensor * x   = d.up->src[1];
+    ggml_tensor   x1  = *x;
+    ggml_tensor   dst = *d.glu;
+    x1.view_src = x->view_src ? x->view_src : x;
+    x1.ne[1] = dst.ne[1] = 1;
+    for (int64_t t = 0; t < x->ne[1]; t++) {
+        x1.data  = (char *) x->data     + t*x->nb[1];
+        dst.data = (char *) d.glu->data + t*d.glu->nb[1];
+        if (ggml_is_quantized(d.up->src[0]->type)) {
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, d.up->src[0], &x1, nullptr, &dst, &fusion_data);
+        } else {
+            ggml_cuda_mul_mat_vec_f(*cuda_ctx, d.up->src[0], &x1, nullptr, &dst, &fusion_data);
+        }
     }
     d = {};
 }
@@ -11237,6 +11291,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const ggml_tensor * src1 = up->src[1];
             const ggml_tensor * ids  = up->src[2];
 
+            if (op == GGML_OP_MUL_MAT_ID && ggml_cuda_can_fuse_moe_glu_rows(up, gate, glu, nullptr, nullptr)) {
+                // with the GLU deferred to this launch, see ggml_cuda_try_defer_glu
+                ggml_backend_cuda_context::deferred_glu & d = cuda_ctx->glu_deferred;
+                const bool sib = d.target == i && d.glu != nullptr;
+                ggml_cuda_mul_mat_vec_f_moe_glu_rows(*cuda_ctx, up, gate, glu, sib ? d.up->src[0] : nullptr, sib ? d.gate->src[0] : nullptr,
+                    sib ? d.glu : nullptr);
+                if (sib) {
+                    d = {};
+                }
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
             if (ggml_cuda_should_fuse_mul_mat_vec_f(up, gate)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
@@ -11550,6 +11618,66 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 if (mem_ok) {
                     ggml_cuda_mul_mat_vec_f_gate_rows(*cuda_ctx, node->src[0], fm->src[0], node->src[1], c, m, out);
                     return g0 + 5 - i;
+                }
+            }
+        }
+        // A gated delta net layer at 2-8 tokens (the verify batch of a draft), alpha at i: alpha's and beta's rows after those of
+        //   the qkv and z projections next (as at one token, see ggml_cuda_gdn_gate_match), then the gate and the sigmoid of
+        //   beta in one launch: two instead of five. GGML_CUDA_NO_GDN_GATE_ROWS_MT=1 runs them apart.
+        static const bool no_gdn_gate_mt = getenv("GGML_CUDA_NO_GDN_GATE_ROWS_MT") != nullptr;
+        if (node_sibling_kernel == 4 && !no_sibling_rows && !no_sibling_rows3 && !no_gdn_gate_mt && ggml_cuda_gdn_gate_match(cgraph, i)) {
+            const int j = next_node(i + 8);
+            const int k = j < cgraph->n_nodes ? next_node(j) : j;
+            ggml_tensor * n[4] = { j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr, k < cgraph->n_nodes ? cgraph->nodes[k] : nullptr,
+                node, cgraph->nodes[i + 6] };
+            bool ok = n[0] != nullptr && n[1] != nullptr;
+            for (int a = 0; ok && a < 4; a++) {
+                const ggml_tensor * w = n[a]->src[0];
+                ok = n[a]->op == GGML_OP_MUL_MAT && !ggml_cuda_mm_is_ext(n[a]) && (n[a]->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                    n[a]->src[1]->data == node->src[1]->data && ggml_are_same_shape(n[a]->src[1], node->src[1]) &&
+                    ggml_are_same_stride(n[a]->src[1], node->src[1]) && w->type == node->src[0]->type &&
+                    w->ne[0] == node->src[0]->ne[0] && w->nb[1] == node->src[0]->nb[1] && ggml_is_contiguous(n[a]) &&
+                    sibling_kernel_any_mt(n[a]) == 4;
+            }
+            // alpha and beta go where the gate and the sigmoid do, which the second launch makes of them in place
+            ggml_tensor * mul_a = cgraph->nodes[i + 4];
+            ggml_tensor * sig   = cgraph->nodes[i + 8];
+            const ggml_tensor * outs[4] = { n[0], n[1], mul_a, sig };
+            for (int a = 0; ok && a < 4; a++) {
+                ok = !ggml_cuda_tensors_overlap(outs[a], node->src[1]);
+                for (int b = a + 1; ok && b < 4; b++) {
+                    ok = !ggml_cuda_tensors_overlap(outs[a], outs[b]);
+                }
+            }
+            if (ok) {
+                ggml_tensor alpha = *n[2];
+                ggml_tensor beta  = *n[3];
+                alpha.data = mul_a->data;
+                beta.data  = sig->data;
+                // the elementwise ops on those copies
+                ggml_tensor alpha_r = *cgraph->nodes[i + 1];
+                ggml_tensor beta_r  = *cgraph->nodes[i + 7];
+                ggml_tensor add_c   = *cgraph->nodes[i + 2];
+                ggml_tensor sig_c   = *sig;
+                alpha_r.data = alpha.data;
+                beta_r.data  = beta.data;
+                add_c.src[add_c.src[0] == cgraph->nodes[i + 1] ? 0 : 1] = &alpha_r;
+                sig_c.src[0] = &beta_r;
+                ggml_tensor unary_c = *cgraph->nodes[i + 3];
+                ggml_tensor mul_c   = *mul_a;
+                unary_c.src[0] = &add_c;
+                mul_c.src[mul_c.src[0] == cgraph->nodes[i + 3] ? 0 : 1] = &unary_c;
+                if (ggml_cuda_should_fuse_add_softplus_mul_sigmoid(&add_c, &unary_c, &mul_c, &sig_c)) {
+                    ggml_cuda_mm_fusion_args_host fusion_data{};
+                    fusion_data.sib      = n[1]->src[0];
+                    fusion_data.sib_dst  = n[1];
+                    fusion_data.sib2     = alpha.src[0];
+                    fusion_data.sib2_dst = &alpha;
+                    fusion_data.sib3     = beta.src[0];
+                    fusion_data.sib3_dst = &beta;
+                    ggml_cuda_mul_mat_vec_q(*cuda_ctx, n[0]->src[0], n[0]->src[1], nullptr, n[0], &fusion_data);
+                    ggml_cuda_op_add_softplus_mul_sigmoid(*cuda_ctx, &add_c, &unary_c, &mul_c, &sig_c);
+                    return k - i;
                 }
             }
         }

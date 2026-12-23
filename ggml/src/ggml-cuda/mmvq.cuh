@@ -22,6 +22,8 @@ bool ggml_cuda_mmvq_conv_epilogue_pays(enum ggml_type type, int cc);
 // the experts of a one-token MoE down projection whose sum the launch can push as the all-reduce (see
 //   mul_mat_vec_q_short_ar_moe)
 #define MMVQ_SHORT_AR_MAX_EXPERTS 10
+// and the tokens (a draft's verify batch)
+#define MMVQ_SHORT_AR_MAX_TOKENS 8
 
 // whether the one-token short q8_0 kernel takes this MUL_MAT_ID with a sibling of one more channel, sib*sib_y
 bool ggml_cuda_mul_mat_vec_q_short_sibling(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
@@ -34,6 +36,8 @@ bool ggml_cuda_mul_mat_vec_q_moe_sibling(const ggml_tensor * src0, const ggml_te
 // whether a one-token gated MUL_MAT_ID of x can take sib (and its gate) as the sibling pair past the used experts: the
 //   same type and rows, or q8_0 beside q4_0 / q4_1 experts on Volta
 bool ggml_cuda_mul_mat_vec_q_glu_sibling(const ggml_tensor * x, const ggml_tensor * sib);
+// and whether several tokens of experts of this type can take it (mul_mat_vec_q_moe)
+bool ggml_cuda_mul_mat_vec_q_moe_glu_sibling(ggml_type type);
 
 // whether the launch of a MUL_MAT with nothing fused reads src1 as f32 (the short q8_0 kernel quantizes its own part of
 //   it); else it reads only the q8_1 copy, made or found before the launch, so dst may lie over src1

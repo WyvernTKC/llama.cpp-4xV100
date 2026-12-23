@@ -22,6 +22,19 @@ bool ggml_cuda_mmvf_fuses_tokens(const ggml_tensor * src0, const ggml_tensor * s
 
 // whether ggml_cuda_mul_mat_vec_f can run sib (the shared expert's down projection, of one expert's layout) on its own
 //   input sib_y as one more channel past the used experts of a one-token MUL_MAT_ID (fusion sib, sib_y and sib_out)
+// the gate/up GLU of 2-byte float experts at 2-8 tokens in one launch, see mul_mat_vec_f_moe_glu_rows: whether it takes the
+//   two MUL_MAT_IDs (sib_up / sib_gate: the weights of a shared expert's GLU of the same input, or null), and the launch
+bool ggml_cuda_mul_mat_vec_f_moe_glu_rows_supported(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * sib_up,
+                                                    const ggml_tensor * sib_gate);
+void ggml_cuda_mul_mat_vec_f_moe_glu_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu,
+                                          const ggml_tensor * sib_up, const ggml_tensor * sib_gate, ggml_tensor * sib_glu);
+
+// the MoE all-reduce folded into the down projection of 2-byte float experts at 2-8 tokens, see mul_mat_vec_f_ar_moe_rows:
+//   whether it takes them, and its launch (down: the MUL_MAT_ID, sib/sib_y: the shared expert, a row of sib_y a token)
+bool ggml_cuda_mul_mat_vec_f_ar_moe_rows_supported(const ggml_tensor * down, const ggml_tensor * sib, const ggml_tensor * sib_y);
+void ggml_cuda_mul_mat_vec_f_ar_moe_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * sib,
+                                         const ggml_tensor * sib_y, const ggml_tensor * weights, const ggml_tensor * gate);
+
 bool ggml_cuda_mul_mat_vec_f_moe_sibling(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
     const ggml_tensor * sib, const ggml_tensor * sib_y);
 
