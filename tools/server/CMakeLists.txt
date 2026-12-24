@@ -33,6 +33,8 @@ add_library(${TARGET} STATIC
     server-mcp-image.h
     server-mcp-music.cpp
     server-mcp-music.h
+    server-storage.cpp
+    server-storage.h
     server-schema.cpp
     server-schema.h
     server-slot-sched.cpp

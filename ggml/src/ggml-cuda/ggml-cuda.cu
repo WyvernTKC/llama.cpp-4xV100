@@ -1256,14 +1256,22 @@ struct ggml_backend_cuda_buffer_context {
     static constexpr size_t staged_memcpy_chunk_size =   1 * 1024 * 1024;
 
     struct upload_chunk {
-        void       * dst;
-        const void * src;
-        size_t       n;
+        char       * dst;
+        const char * src;
+        size_t       row_size;
+        size_t       stride_src;
+        size_t       n_rows;
     };
 
     static void upload_memcpy(void * user_data) {
         auto * c = (upload_chunk *) user_data;
-        memcpy(c->dst, c->src, c->n);
+        if (c->stride_src == c->row_size || c->n_rows == 1) {
+            memcpy(c->dst, c->src, c->row_size * c->n_rows);
+        } else {
+            for (size_t r = 0; r < c->n_rows; r++) {
+                memcpy(c->dst + r*c->row_size, c->src + r*c->stride_src, c->row_size);
+            }
+        }
     }
 
     std::mutex   staged_mutex;
@@ -1294,22 +1302,44 @@ struct ggml_backend_cuda_buffer_context {
             }
         }
 
-        const size_t chunk_size     = std::min(row_size, staged_memcpy_chunk_size);
-        const size_t chunks_per_row = (row_size + chunk_size - 1) / chunk_size;
-        std::vector<upload_chunk> chunks;
-        chunks.reserve(n_rows * chunks_per_row);
-
         cudaStream_t strm[2] = { stream, staged_stream };
+        std::vector<upload_chunk> chunks;
 
-        for (size_t r = 0; r < n_rows; r++) {
-            for (size_t c = 0; c < chunks_per_row; c++) {
-                const size_t nbytes = std::min(chunk_size, row_size - c*chunk_size);
-                const int s = (r*chunks_per_row + c) % 2;
-                char *    h = staged_host_buf + s*chunk_size;
+        if (row_size < staged_memcpy_chunk_size && n_rows > 1) {
+            const size_t rows_per_chunk = staged_memcpy_chunk_size / row_size;
+            const size_t n_chunks       = (n_rows + rows_per_chunk - 1) / rows_per_chunk;
+            chunks.reserve(n_chunks);
 
-                chunks.push_back({ h, src + r*stride_src + c*chunk_size, nbytes });
+            for (size_t r = 0, i = 0; r < n_rows; r += rows_per_chunk, i++) {
+                const size_t chunk_rows = std::min(rows_per_chunk, n_rows - r);
+                const int    s          = i % 2;
+                char *       h          = staged_host_buf + s*staged_memcpy_chunk_size;
+
+                chunks.push_back({ h, src + r*stride_src, row_size, stride_src, chunk_rows });
                 CUDA_CHECK(cudaLaunchHostFunc(strm[s], upload_memcpy, &chunks.back()));
-                CUDA_CHECK(cudaMemcpyAsync(dst + r*stride_dst + c*chunk_size, h, nbytes, cudaMemcpyHostToDevice, strm[s]));
+                if (stride_dst == row_size) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        dst + r*stride_dst, h, row_size*chunk_rows, cudaMemcpyHostToDevice, strm[s]));
+                } else {
+                    CUDA_CHECK(cudaMemcpy2DAsync(
+                        dst + r*stride_dst, stride_dst, h, row_size, row_size, chunk_rows, cudaMemcpyHostToDevice, strm[s]));
+                }
+            }
+        } else {
+            const size_t chunk_size     = std::min(row_size, staged_memcpy_chunk_size);
+            const size_t chunks_per_row = (row_size + chunk_size - 1) / chunk_size;
+            chunks.reserve(n_rows * chunks_per_row);
+
+            for (size_t r = 0; r < n_rows; r++) {
+                for (size_t c = 0; c < chunks_per_row; c++) {
+                    const size_t nbytes = std::min(chunk_size, row_size - c*chunk_size);
+                    const int    s      = (r*chunks_per_row + c) % 2;
+                    char *       h      = staged_host_buf + s*staged_memcpy_chunk_size;
+
+                    chunks.push_back({ h, src + r*stride_src + c*chunk_size, nbytes, nbytes, 1 });
+                    CUDA_CHECK(cudaLaunchHostFunc(strm[s], upload_memcpy, &chunks.back()));
+                    CUDA_CHECK(cudaMemcpyAsync(dst + r*stride_dst + c*chunk_size, h, nbytes, cudaMemcpyHostToDevice, strm[s]));
+                }
             }
         }
 
@@ -2680,43 +2710,82 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 cu_compute_type,
                 CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     } else {
-        // use cublasGemmBatchedEx
-        const int64_t ne23 = ne12*ne13;
+        const size_t nb02_eff = s02 * sizeof(cuda_t);
+        const size_t nb03_eff = s03 * sizeof(cuda_t);
+        const size_t nb12_eff = s12 * sizeof(cuda_t);
+        const size_t nb13_eff = s13 * sizeof(cuda_t);
 
-        ggml_cuda_pool_alloc<const void *> ptrs_src(ctx.pool(), 2*ne23);
-        ggml_cuda_pool_alloc<      void *> ptrs_dst(ctx.pool(), 1*ne23);
+        // cublasGemmBatchedEx receives device pointer arrays and cannot inspect per-batch alignment on the host;
+        // on architectures with 16-byte-aligned kernels (e.g. Blackwell TMA), unaligned batch pointers silently corrupt results.
+        const bool batched_ptrs_aligned =
+            ((uintptr_t) src0_ptr % 16 == 0) && (ne02 == 1 || nb02_eff % 16 == 0) && (ne03 == 1 || nb03_eff % 16 == 0) &&
+            ((uintptr_t) src1_ptr % 16 == 0) && (ne12 == 1 || nb12_eff % 16 == 0) && (ne13 == 1 || nb13_eff % 16 == 0) &&
+            ((uintptr_t)  dst_ptr % 16 == 0) && (ne12 == 1 || nbd2     % 16 == 0) && (ne13 == 1 || nbd3     % 16 == 0);
 
-        const size_t src_type_size = sizeof(cuda_t);
+        if (batched_ptrs_aligned) {
+            // use cublasGemmBatchedEx
+            const int64_t ne23 = ne12*ne13;
 
-        const int threads_x = 16;
-        const int threads_y = 16;
-        const dim3 block_dims(threads_x, threads_y);
+            ggml_cuda_pool_alloc<const void *> ptrs_src(ctx.pool(), 2*ne23);
+            ggml_cuda_pool_alloc<      void *> ptrs_dst(ctx.pool(), 1*ne23);
 
-        const dim3 grid_dims(
-            (ne13 + threads_x - 1) / threads_x,
-            (ne12 + threads_y - 1) / threads_y
-        );
-        k_compute_batched_ptrs<<<grid_dims, block_dims, 0, main_stream>>>(
-                src0_ptr, src1_ptr, dst_ptr,
-                ptrs_src.get(), ptrs_dst.get(),
-                ne12, ne13,
-                ne23,
-                s02*src_type_size, s03*src_type_size,
-                s12*src_type_size, s13*src_type_size,
-                nbd2, nbd3,
-                r2, r3);
+            const int threads_x = 16;
+            const int threads_y = 16;
+            const dim3 block_dims(threads_x, threads_y);
 
-        CUDA_CHECK(cudaGetLastError());
+            const dim3 grid_dims(
+                (ne13 + threads_x - 1) / threads_x,
+                (ne12 + threads_y - 1) / threads_y
+            );
+            k_compute_batched_ptrs<<<grid_dims, block_dims, 0, main_stream>>>(
+                    src0_ptr, src1_ptr, dst_ptr,
+                    ptrs_src.get(), ptrs_dst.get(),
+                    ne12, ne13,
+                    ne23,
+                    nb02_eff, nb03_eff,
+                    nb12_eff, nb13_eff,
+                    nbd2, nbd3,
+                    r2, r3);
 
-        CUBLAS_CHECK(
-        cublasGemmBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
-                ne01, ne11, ne10,
-                alpha, (const void **) (ptrs_src.get() + 0*ne23), cu_data_type_a, s01,
-                       (const void **) (ptrs_src.get() + 1*ne23), cu_data_type_b, s11,
-                beta,  (      void **) (ptrs_dst.get() + 0*ne23), cu_data_type,   ldc,
-                ne23,
-                cu_compute_type,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            CUDA_CHECK(cudaGetLastError());
+
+            CUBLAS_CHECK(
+            cublasGemmBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                    ne01, ne11, ne10,
+                    alpha, (const void **) (ptrs_src.get() + 0*ne23), cu_data_type_a, s01,
+                           (const void **) (ptrs_src.get() + 1*ne23), cu_data_type_b, s11,
+                    beta,  (      void **) (ptrs_dst.get() + 0*ne23), cu_data_type,   ldc,
+                    ne23,
+                    cu_compute_type,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        } else {
+            for (int64_t i13 = 0; i13 < ne13; ++i13) {
+                const int64_t i03 = i13 / r3;
+                for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                    const int64_t i02 = i12 / r2;
+                    const char * a_i = (const char *) src0_ptr + i02*nb02_eff + i03*nb03_eff;
+                    const char * b_i = (const char *) src1_ptr + i12*nb12_eff + i13*nb13_eff;
+                          char * c_i = (      char *)  dst_ptr + i12*nbd2     + i13*nbd3;
+                    if (compute_type == GGML_TYPE_F32) {
+                        CUBLAS_CHECK(
+                            cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                                    ne01, ne11, ne10,
+                                    (const float *) alpha, (const float *) a_i, s01,
+                                                           (const float *) b_i, s11,
+                                    (const float *) beta,  (float       *) c_i, ldc));
+                    } else {
+                        CUBLAS_CHECK(
+                            cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                                    ne01, ne11, ne10,
+                                    alpha, a_i, cu_data_type_a, s01,
+                                           b_i, cu_data_type_b, s11,
+                                    beta,  c_i, cu_data_type,   ldc,
+                                    cu_compute_type,
+                                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    }
+                }
+            }
+        }
     }
 
     // Convert output back to F32 if needed
@@ -13412,8 +13481,8 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 // The alloc deps of the fusions of a few rows whose launch reads an input after the last node that reads it in graph order:
 //   without them ggml-alloc may put an output of the group over that input, and the address checks of the fusion then
 //   refuse it by layout luck. No node moves here, so the meta backend (-sm tensor) makes them for its graphs too: the
-//   tensors of a device sit at the offsets of the meta tensors. Only at the sizes the fusions run at, so the layout of a
-//   prefill graph does not change, and each keeps only what the checks of its fusion read.
+//   tensors of a device sit at the offsets of the meta tensors. Only at the sizes the fusions run at (a prefill graph gets
+//   the deps of its add and norms only), and each keeps only what the checks of its fusion read.
 // GGML_CUDA_ALLOC_DEPS: unset - the deps of the fusions seen to drop by layout (dsv4_hc_up_pre, after the device KQ mask
 //   moved the layout), 0 - none, all - every dep below. All of them keep the fusions of a decode independent of the
 //   layout, but the layout they give cost 0.2-0.6% decode on Ornith, Sage, gemma and Qwen3.8-27B with the same kernels
@@ -13491,9 +13560,18 @@ static void ggml_backend_cuda_graph_alloc_deps(ggml_cgraph * cgraph, ggml_backen
     }
     const bool glu_keep = all || (glu_decode && !glu_sites.empty());
 
+    // the add and norm(s) after a block in a prefill graph (rms_norm_pre_add, rms_norm_add_rms_norm): with the GLU in place
+    //   ggml-alloc puts the elided norm partly over the other input of the add (gemma-4-31B, Qwen3.8-27B: one of the two
+    //   sites of each layer). Decided by the rows of the ubatch, not by those of a site: the last layer is cut to the outputs
+    bool add_norm_prefill = false;
+    for (int i = 0; i + 2 < n_nodes && !add_norm_prefill; ++i) {
+        add_norm_prefill = nodes[i]->op == GGML_OP_ADD && nodes[i + 1]->op == GGML_OP_RMS_NORM && nodes[i + 1]->src[0] == nodes[i] &&
+            nodes[i + 2]->op == GGML_OP_MUL && ggml_nrows(nodes[i]) > MMVQ_MAX_BATCH_SIZE;
+    }
+
     // the last node that reads each tensor, directly or through a view
     std::unordered_map<const ggml_tensor *, int> last_read;
-    for (int i = 0; (all || glu_keep) && i < n_nodes; ++i) {
+    for (int i = 0; (all || glu_keep || add_norm_prefill) && i < n_nodes; ++i) {
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             const ggml_tensor * src = nodes[i]->src[j];
             if (src != nullptr) {
@@ -13793,8 +13871,8 @@ static void ggml_backend_cuda_graph_alloc_deps(ggml_cgraph * cgraph, ggml_backen
             keep_inputs(i, i + 1);
         }
 
-        // the add and norms after an all-reduce that poll its lines (ggml_cuda_ar_fold_consume), one row
-        if (all && ggml_nrows(node) == 1) {
+        // the add and norms after an all-reduce that poll its lines (ggml_cuda_ar_fold_consume), one row, and those of a prefill
+        if (add_norm_prefill || (all && ggml_nrows(node) == 1)) {
             static const ggml_op add_norm[3]  = { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
             static const ggml_op gathered[5]  = { GGML_OP_GET_ROWS, GGML_OP_GET_ROWS, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
             static const ggml_op sandwich[5]  = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
@@ -13817,8 +13895,16 @@ static void ggml_backend_cuda_graph_alloc_deps(ggml_cgraph * cgraph, ggml_backen
     }
 }
 
+// GGML_CUDA_GRAPH_OPT=1 turns on the concurrent stream interleave of graph_optimize
+static bool ggml_cuda_graph_opt_enabled() {
+    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_GRAPH_OPT", 0) == 1;
+    return enabled;
+}
+
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+
+    ggml_cuda_internal_async_reorder(cgraph);
 
     const bool disable_fusion = ggml_cuda_fusion_disabled();
 
@@ -13862,13 +13948,20 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
+            // The gate and up outputs are not kept: the fused kernel never writes them, so the GLU output may reuse them in place.
             if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
                 ggml_tensor * glu  = cgraph->nodes[i + 2];
                 ggml_tensor * gate = glu->src[0];
                 ggml_tensor * up   = glu->src[1];
                 const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
                 if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
-                    add_alloc_deps(i, i + 2);
+                    for (const ggml_tensor * mm : { gate, up }) {
+                        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                            if (mm->src[j]) {
+                                params->add_alloc_dep(params->user_data, mm->src[j], glu);
+                            }
+                        }
+                    }
                     i += 2;
                     continue;
                 }
@@ -13959,12 +14052,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     GGML_UNUSED(cgraph);
 #endif
 
-    static bool enable_graph_optimization = [] {
-        const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
-        return env != nullptr && atoi(env) == 1;
-    }();
-
-    if (!enable_graph_optimization) {
+    if (!ggml_cuda_graph_opt_enabled()) {
         return;
     }
 
@@ -14988,14 +15076,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 return false;
             }
 #ifndef GGML_CUDA_USE_CUB
-            {
-                // bitonic path: the padded row must fit in shared memory
-                int64_t ncols_pad = 1;
-                while (ncols_pad < op->src[0]->ne[0]) {
-                    ncols_pad *= 2;
-                }
-                return ncols_pad * sizeof(int) <= ggml_cuda_info().devices[dev_ctx->device].smpb;
-            }
+            // bitonic path: the row padded to a power of 2 must fit in an int
+            return op->src[0]->ne[0] <= (1 << 30);
 #else
             return op->src[0]->ne[0] <= INT_MAX;
 #endif

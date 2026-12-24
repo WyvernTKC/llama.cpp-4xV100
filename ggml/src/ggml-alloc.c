@@ -32,6 +32,7 @@ bool ggml_op_can_inplace(enum ggml_op op) {
         case GGML_OP_SQRT:
         case GGML_OP_LOG:
         case GGML_OP_UNARY:
+        case GGML_OP_GLU:
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
         case GGML_OP_SILU_BACK:
@@ -1183,6 +1184,8 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: node %s is not valid\n", __func__, node->name);
 #endif
+            // another graph of the same size, such as one with other alloc deps, is no reservation that was too small
+            galloc->edges_changed = !ggml_gallocr_compare_edges(galloc, graph, /*store*/ false);
             return true;
         }
 
@@ -1195,6 +1198,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 #ifndef NDEBUG
                 GGML_LOG_DEBUG("%s: src %d (%s) of node %s is not valid\n", __func__, j, src->name, node->name);
 #endif
+                galloc->edges_changed = !ggml_gallocr_compare_edges(galloc, graph, /*store*/ false);
                 return true;
             }
         }

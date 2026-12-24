@@ -709,6 +709,7 @@ struct common_params {
     bool cors_origins_explicit = false; // for --agent option
 
     bool enable_chat_template = true;
+    bool prompt_hints = true;
     bool force_pure_content_parser = false;
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
@@ -1172,6 +1173,11 @@ struct common_memory {
 // wrapper around llama_batch_ext that provide getter functions for downstream code
 // entries can exceed n_batch, use get_sub_batch() to decode them in chunks
 struct common_batch {
+    struct embd_source {
+        virtual ~embd_source() = default;
+        virtual int32_t transfer(llama_batch_ext * dst, llama_seq_id seq_id, int32_t offset, int32_t n) const = 0;
+    };
+
     struct token {
         llama_token  id;
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos; // only pos[0] is used for text tokens
@@ -1184,6 +1190,8 @@ struct common_batch {
         int32_t      span_type = 0; // see llama_batch_ext_set_pool_span_type()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         int32_t      state_row = -1; // see llama_batch_ext_set_state_row(), instead of state
+        const embd_source * source = nullptr;
+        int32_t source_row = 0;
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i
@@ -1201,7 +1209,7 @@ struct common_batch {
 
     // content type of the batch, all entries carry the same combination
     bool has_token() const { return !tokens.empty() && tokens[0].id != LLAMA_TOKEN_NULL; }
-    bool has_embd () const { return !tokens.empty() && tokens[0].embd.data != nullptr; }
+    bool has_embd () const { return !tokens.empty() && (tokens[0].embd.data || tokens[0].source); }
 
     void clear();
 
@@ -1228,6 +1236,7 @@ struct common_batch {
     // add an embedding-only entry (no token id)
     // pos points to n_pos positions
     int32_t add_embd(llama_embd embd, const llama_pos * pos, llama_seq_id seq_id, bool output);
+    int32_t add_embd(const embd_source & source, int32_t row, size_t width, const llama_pos * pos, llama_seq_id seq_id, bool output);
 
     int32_t size() const { return (int32_t) tokens.size(); }
 };
