@@ -101,7 +101,8 @@ describe('model picker drawer on a phone', () => {
 
 		await expect.element(screen.getByRole('dialog')).toBeVisible();
 
-		await screen.getByRole('button', { name: /Q4_K_M/ }).click();
+		// the open sheet covers the model button: only the app itself (/model) switches in one step
+		screen.component.open();
 
 		await expect
 			.element(screen.getByRole('heading', { name: MODELS_SHEET_TEXT.SELECT_MODEL }))
