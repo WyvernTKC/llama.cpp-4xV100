@@ -1,5 +1,8 @@
 <script lang="ts" module>
 	import {
+		decideErrorSection,
+		decideItemsSection,
+		decideSection,
 		defaultToolMarkdownSection,
 		defaultToolPendingSection,
 		defaultToolSection,
@@ -84,6 +87,30 @@
 					type: AgenticSectionType.TOOL_CALL_PENDING
 				}}
 			/>
+		</StateGalleryItem>
+
+		<StateGalleryItem label="Decide" note="one item, one unreliable answer">
+			<ChatMessageToolCallBlock isStreaming={false} open section={decideSection} />
+		</StateGalleryItem>
+
+		<StateGalleryItem label="Decide, several items">
+			<ChatMessageToolCallBlock isStreaming={false} open section={decideItemsSection} />
+		</StateGalleryItem>
+
+		<StateGalleryItem label="Decide, pending">
+			<ChatMessageToolCallBlock
+				isStreaming
+				open
+				section={{
+					...decideSection,
+					toolResult: undefined,
+					type: AgenticSectionType.TOOL_CALL_PENDING
+				}}
+			/>
+		</StateGalleryItem>
+
+		<StateGalleryItem label="Decide, error">
+			<ChatMessageToolCallBlock isStreaming={false} open section={decideErrorSection} />
 		</StateGalleryItem>
 
 		<StateGalleryItem label="Get info">

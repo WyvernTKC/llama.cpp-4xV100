@@ -423,12 +423,14 @@ export {
 } from './chat-tools';
 export type { ConversationSearchHit } from './chat-tools';
 
-// Agent tools (sleep, ask_user, update_tasks, notify, schedule_wakeup, run_subagent)
+// Agent tools (sleep, ask_user, decide, update_tasks, notify, schedule_wakeup, run_subagent)
 export {
 	clampToolNumber,
+	DECIDE_YES_NO,
 	describeTaskList,
 	latestTaskList,
 	normalizeAskArgs,
+	normalizeDecideArgs,
 	normalizeNotifyArgs,
 	normalizeTaskList,
 	subagentPrompt,
@@ -437,7 +439,18 @@ export {
 	truncateSubagentAnswer,
 	wakeupMessage
 } from './agent-tools';
-export type { AgentTask, AgentTaskProgress } from './agent-tools';
+export type { AgentTask, AgentTaskProgress, DecideArgs, DecideQuestion } from './agent-tools';
+
+// decide: what its items name in the chat, and the answers it gives back
+export {
+	decideRequestQuestions,
+	expandDecideItems,
+	isDecideHandle,
+	parseDecideResult,
+	readDecideAnswer,
+	resolveDecideHandle
+} from './decide';
+export type { DecideAnswer, DecideItemResult, DecideResult, DecideSource } from './decide';
 
 // Sandbox tool definition
 export { buildSandboxToolDefinition } from './sandbox-tool';

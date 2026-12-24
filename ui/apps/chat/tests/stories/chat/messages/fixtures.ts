@@ -460,6 +460,81 @@ export const getDatetimeSection = toolSection(
 	JSON.stringify({ result: 'Wednesday, October 28, 2026, 10:15:00 CET' })
 );
 
+const decideQuestions = [
+	{
+		id: 'team',
+		options: ['billing', 'shipping', 'technical'],
+		question: 'Which team should handle this?',
+		type: 'choice'
+	},
+	{
+		id: 'urgency',
+		options: ['can wait', 'this week', 'today', 'right now'],
+		question: 'How urgent is this?',
+		type: 'score'
+	},
+	{ id: 'angry', question: 'Is the customer angry?', type: 'yes_no' }
+];
+
+export const decideSection = toolSection(
+	BuiltInTool.BROWSER_DECIDE,
+	{ items: ['chat://user_message'], questions: decideQuestions },
+	JSON.stringify({
+		results: [
+			{
+				answers: {
+					angry: { answer: 'yes', coverage: 0.31, probabilities: { no: 0.367, yes: 0.633 } },
+					team: { answer: 'billing', probabilities: { billing: 0.984, technical: 0.014 } },
+					urgency: {
+						answer: 'today',
+						probabilities: { 'right now': 0.206, 'this week': 0.116, today: 0.675 },
+						score: 2.086
+					}
+				},
+				item: 'chat://user_message'
+			}
+		],
+		total_items: 1
+	})
+);
+
+export const decideItemsSection = toolSection(
+	BuiltInTool.BROWSER_DECIDE,
+	{ items: ['attachment://tickets.txt'], questions: [decideQuestions[0]], split_lines: true },
+	JSON.stringify({
+		next_offset: 3,
+		note: 'Call again with offset 3 for the other items.',
+		results: [
+			{
+				answers: { team: { answer: 'billing', probabilities: { billing: 1 } } },
+				item: 'I was charged twice for my order last week and nobody has replied to my two mails...'
+			},
+			{
+				answers: {
+					team: {
+						answer: 'technical',
+						coverage: 0.22,
+						probabilities: { shipping: 0.41, technical: 0.59 }
+					}
+				},
+				item: 'hello?'
+			},
+			{
+				error:
+					'the server refused the request (400): the request exceeds the available context size',
+				item: 'Full log of the failed import'
+			}
+		],
+		total_items: 12
+	})
+);
+
+export const decideErrorSection = toolSection(
+	BuiltInTool.BROWSER_DECIDE,
+	{ items: ['attachment://photo.png'], questions: [decideQuestions[2]] },
+	'Error: decide cannot be used for this here: This server does not support image input for decisions.'
+);
+
 export const getInfoSection = toolSection(
 	BuiltInTool.SERVER_GET_INFO,
 	{},

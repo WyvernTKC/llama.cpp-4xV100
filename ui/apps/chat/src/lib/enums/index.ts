@@ -116,6 +116,8 @@ export {
 	BackgroundTasksServerEvent,
 	BuiltInTool,
 	BypassConfirmStep,
+	DecideMessageRef,
+	DecideQuestionType,
 	GlobSearchType,
 	JsonSchemaType,
 	SearchChatsMessageSelection,

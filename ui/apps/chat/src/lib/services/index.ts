@@ -341,6 +341,11 @@ export { TranscriptionService } from './transcription.service';
 export { MemoryService } from './memory.service';
 
 /**
+ * **DecisionService** - typed questions about texts and images for the decide tool
+ */
+export { DecisionService } from './decision.service';
+
+/**
  * **ChatHistoryService** - search and read past conversations for the chat tools
  */
 export { ChatHistoryService } from './chat-history.service';

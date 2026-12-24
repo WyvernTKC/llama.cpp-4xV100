@@ -27,6 +27,9 @@ export const API_AUDIO = {
 // counts the tokens of a text with a model's tokenizer; in router mode the body names the model
 export const API_TOKENIZE = '/tokenize';
 
+// typed questions about a text or an image, answered with probabilities; alias of /decision
+export const API_DECISION = '/v1/decision';
+
 export const API_TOOLS = {
 	EXECUTE: '/tools',
 	LIST: '/tools'

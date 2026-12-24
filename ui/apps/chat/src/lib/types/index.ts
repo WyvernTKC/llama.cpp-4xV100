@@ -7,6 +7,10 @@
 export type {
 	ApiChatMessageContentPart,
 	ApiContextSizeError,
+	ApiDecisionAnswer,
+	ApiDecisionQuestion,
+	ApiDecisionRequest,
+	ApiDecisionResponse,
 	ApiErrorResponse,
 	ApiChatMessageData,
 	ApiModelStatus,

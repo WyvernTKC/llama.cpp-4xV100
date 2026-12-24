@@ -21,6 +21,12 @@ export const REPLY_STATUS_FALLBACK = 'Processing...';
 
 /** Llama Chat's browser tools; llama-server's tools are phrased by Llama Harness. */
 export const TOOL_CALL_PHRASING: Readonly<Record<string, ToolCallPhrasing>> = {
+	[BuiltInTool.BROWSER_DECIDE]: {
+		object: 'quick questions',
+		past: 'Answered',
+		present: 'Answering',
+		summary: ToolCallSummaryKind.OTHER
+	},
 	// its own row reads "Current time is ...", so this entry serves group titles
 	[BuiltInTool.BROWSER_GET_DATETIME]: {
 		object: 'the time',

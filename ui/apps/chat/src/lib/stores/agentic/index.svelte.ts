@@ -55,6 +55,7 @@ import {
 } from '#lib/enums/index.ts';
 import { extensions } from '#lib/extensions/index.ts';
 import { ChatHistoryService } from '#lib/services/chat-history.service.ts';
+import { DecisionService } from '#lib/services/decision.service.ts';
 import { ChatService } from '#lib/services/index.ts';
 import { MemoryService } from '#lib/services/memory.service.ts';
 import { NotificationService } from '#lib/services/notification.service.ts';
@@ -622,7 +623,9 @@ class AgenticStore {
 									turn: flow.turn
 								})
 							: this.executeAgentTool(name, args, {
+									attachmentRefs: flow.attachmentRefs,
 									conversationId,
+									model: effectiveModel,
 									sendInBackground: callbacks.sendInBackground,
 									signal: context.signal,
 									toolCallId: toolCall.id,
@@ -919,7 +922,7 @@ class AgenticStore {
 	}
 
 	/**
-	 * Runs an agent tool: sleep, ask_user, update_tasks, notify,
+	 * Runs an agent tool: sleep, ask_user, decide, update_tasks, notify,
 	 * schedule_wakeup and run_subagent. A stop through `signal` while one
 	 * waits throws an abort, which ends the flow like any stopped tool.
 	 */
@@ -927,7 +930,9 @@ class AgenticStore {
 		toolName: string,
 		args: Record<string, unknown>,
 		ctx: {
+			attachmentRefs: ReadonlyMap<string, string>;
 			conversationId: string;
+			model: string;
 			sendInBackground?: AgenticFlowCallbacks['sendInBackground'];
 			signal?: AbortSignal;
 			toolCallId: string;
@@ -973,6 +978,9 @@ class AgenticStore {
 
 				return { content: JSON.stringify({ answer }), isError: false };
 			}
+
+			case BuiltInTool.BROWSER_DECIDE:
+				return DecisionService.executeTool(args, ctx, signal);
 
 			case BuiltInTool.BROWSER_UPDATE_TASKS: {
 				const tasks = normalizeTaskList(args);

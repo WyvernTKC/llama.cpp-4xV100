@@ -371,6 +371,38 @@ export interface ApiChatCompletionToolCallDelta {
 	function?: ApiChatCompletionToolCallFunctionDelta;
 }
 
+/** One question of `POST /decision`: `criteria` maps the options of a choice, or lists the levels of a score. */
+export interface ApiDecisionQuestion {
+	criteria?: Record<string, string | null> | string[];
+	instructions: string;
+	type: 'choice' | 'noul' | 'score';
+}
+
+export interface ApiDecisionRequest {
+	images?: string[];
+	model?: string;
+	questions: Record<string, ApiDecisionQuestion>;
+	state: string;
+}
+
+export interface ApiDecisionAnswer {
+	choice?: string;
+	/** Share of the next token's probability the options hold; a native decision model gives none. */
+	coverage?: number;
+	/** The probability of yes. */
+	noul?: number;
+	/** By option for a choice, by level index for a score. */
+	probabilities?: Record<string, number>;
+	score?: number;
+	type: string;
+}
+
+export interface ApiDecisionResponse {
+	answers: Record<string, ApiDecisionAnswer>;
+	model?: string;
+	usage?: { input_tokens: number; output_tokens: number };
+}
+
 export interface ApiChatCompletionToolCall extends ApiChatCompletionToolCallDelta {
 	function?: ApiChatCompletionToolCallFunctionDelta & { arguments?: string };
 }

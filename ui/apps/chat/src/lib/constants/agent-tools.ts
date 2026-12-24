@@ -1,15 +1,43 @@
+import { ATTACHMENT_REF_PREFIX } from './agentic.constants';
 import { STORAGE_APP_NAME } from './storage.constants';
-import { AgentTaskStatus, BuiltInTool, JsonSchemaType, ToolCallType } from '#lib/enums/index.ts';
+import {
+	AgentTaskStatus,
+	BuiltInTool,
+	DecideMessageRef,
+	DecideQuestionType,
+	JsonSchemaType,
+	ToolCallType
+} from '#lib/enums/index.ts';
 import type { OpenAIToolDefinition } from '#lib/types/index.ts';
 
 // Agent tools give the model ways to pace and organize longer work: wait,
-// ask the user, keep a task list, notify, wake itself up later and hand a
-// task to a sub-agent. They run in the browser like the chat tools.
+// ask the user, sort and check texts, keep a task list, notify, wake itself up
+// later and hand a task to a sub-agent. They run in the browser like the chat tools.
 export const AGENT_TOOLS = {
 	/** Most options ask_user shows. */
 	ASK_MAX_OPTIONS: 6,
 	/** Longest option label ask_user keeps, in characters. */
 	ASK_OPTION_MAX_LENGTH: 120,
+	/** Longest question id decide keeps, in characters. */
+	DECIDE_ID_MAX_LENGTH: 40,
+	/** Characters of an item that name it in the result of decide. */
+	DECIDE_ITEM_LABEL_CHARS: 80,
+	/** Share of the next token's probability below which an answer of decide counts as unreliable. */
+	DECIDE_LOW_COVERAGE: 0.5,
+	/** Most images one item of decide can bring, the server's limit. */
+	DECIDE_MAX_IMAGES: 8,
+	/** Most items one decide call judges. */
+	DECIDE_MAX_ITEMS: 50,
+	/** Most levels of a score question, the server's limit. */
+	DECIDE_MAX_LEVELS: 10,
+	/** Most options of a choice question. */
+	DECIDE_MAX_OPTIONS: 60,
+	/** Most questions one decide call asks about each item. */
+	DECIDE_MAX_QUESTIONS: 8,
+	/** Probability below which decide leaves an option out of its result. */
+	DECIDE_MIN_PROBABILITY: 0.01,
+	/** Longest option decide keeps, in characters. */
+	DECIDE_OPTION_MAX_LENGTH: 200,
 	/** Title of a notification the model gives none. */
 	NOTIFY_DEFAULT_TITLE: 'llama.cpp',
 	/** Longest notification text, in characters. */
@@ -38,8 +66,15 @@ export const AGENT_TOOLS = {
 	WAKEUP_STORAGE_KEY: `${STORAGE_APP_NAME}.wakeups`
 } as const;
 
+/** Handle of a message of the chat in the items of decide; a number after it counts back from the newest. */
+export const DECIDE_MESSAGE_REF_PREFIX = 'chat://';
+export const DECIDE_MESSAGE_REF_REGEX = new RegExp(
+	`^${DECIDE_MESSAGE_REF_PREFIX}(${Object.values(DecideMessageRef).join('|')})(?:/(\\d+))?$`
+);
+
 export const AGENT_TOOL_NAMES: readonly string[] = [
 	BuiltInTool.BROWSER_ASK_USER,
+	BuiltInTool.BROWSER_DECIDE,
 	BuiltInTool.BROWSER_NOTIFY,
 	BuiltInTool.BROWSER_RUN_SUBAGENT,
 	BuiltInTool.BROWSER_SCHEDULE_WAKEUP,
@@ -103,6 +138,57 @@ export function buildAgentToolDefinitions(): OpenAIToolDefinition[] {
 				question: { description: 'The question, one or two sentences', type: JsonSchemaType.STRING }
 			},
 			['question', 'options']
+		),
+		tool(
+			BuiltInTool.BROWSER_DECIDE,
+			'Answers typed questions about texts and images at once, with the probability of each answer. Use it to sort, route or filter items and for yes/no checks, above all when many items get the same questions. The answers come from the same model as you, without thinking, and the probabilities are not calibrated: a high one can still be wrong. Do not use it for a question that needs several steps, calculation or knowledge of this chat: each item is judged alone. Put all items in one call, one call per item is slow. For a list that is already in this chat pass its handle with split_lines, not its lines.',
+			{
+				items: {
+					description: `What to judge, at most ${AGENT_TOOLS.DECIDE_MAX_ITEMS} per call: handles and short texts. Whatever is already in this chat goes in as a handle, never retyped: "${ATTACHMENT_REF_PREFIX}notes.txt" for the attached file of that name, ${ATTACHMENT_REF_PREFIX}<id> for an image, ${DECIDE_MESSAGE_REF_PREFIX}${DecideMessageRef.USER} for the message you are answering now, ${DECIDE_MESSAGE_REF_PREFIX}${DecideMessageRef.ASSISTANT} for your last answer, ${DECIDE_MESSAGE_REF_PREFIX}${DecideMessageRef.TOOL} for the last result of another tool. Add /2 for the one before it, /3 for the one before that: ${DECIDE_MESSAGE_REF_PREFIX}${DecideMessageRef.USER}/2 is the previous message of the user. Write a text out only when it is not in this chat`,
+					items: { type: JsonSchemaType.STRING },
+					type: JsonSchemaType.ARRAY
+				},
+				offset: {
+					description: 'Item to start from, the next_offset of an earlier result; 0 by default',
+					type: JsonSchemaType.NUMBER
+				},
+				questions: {
+					description: `The questions asked about every item, at most ${AGENT_TOOLS.DECIDE_MAX_QUESTIONS}`,
+					items: {
+						properties: {
+							id: {
+								description: 'A short name for the answer in the result, like "team"',
+								type: JsonSchemaType.STRING
+							},
+							options: {
+								description: `The answers to pick from for ${DecideQuestionType.CHOICE}, or the levels for ${DecideQuestionType.SCORE}, lowest first (2 to ${AGENT_TOOLS.DECIDE_MAX_LEVELS}); none for ${DecideQuestionType.YES_NO}`,
+								items: { type: JsonSchemaType.STRING },
+								type: JsonSchemaType.ARRAY
+							},
+							question: {
+								description: 'The question, with all it takes to answer it',
+								type: JsonSchemaType.STRING
+							},
+							type: {
+								enum: [
+									DecideQuestionType.CHOICE,
+									DecideQuestionType.SCORE,
+									DecideQuestionType.YES_NO
+								],
+								type: JsonSchemaType.STRING
+							}
+						},
+						required: ['id', 'type', 'question'],
+						type: JsonSchemaType.OBJECT
+					},
+					type: JsonSchemaType.ARRAY
+				},
+				split_lines: {
+					description: `true to judge every line of an item alone. For a list in an attached file: items ["${ATTACHMENT_REF_PREFIX}notes.txt"] and split_lines true`,
+					type: JsonSchemaType.BOOLEAN
+				}
+			},
+			['items', 'questions']
 		),
 		tool(
 			BuiltInTool.BROWSER_UPDATE_TASKS,

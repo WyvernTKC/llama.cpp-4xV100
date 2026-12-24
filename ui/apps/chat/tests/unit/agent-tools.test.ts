@@ -13,6 +13,7 @@ import {
 	describeTaskList,
 	latestTaskList,
 	normalizeAskArgs,
+	normalizeDecideArgs,
 	normalizeNotifyArgs,
 	normalizeTaskList,
 	subagentPrompt,
@@ -223,6 +224,71 @@ describe('small agent tool helpers', () => {
 		expect(cut.startsWith('a'.repeat(AGENT_TOOLS.SUBAGENT_ANSWER_MAX_CHARS))).toBe(true);
 		expect(cut).toContain('10 more characters');
 		expect(truncateSubagentAnswer('short')).toBe('short');
+	});
+});
+
+describe('normalizeDecideArgs', () => {
+	const question = { id: 'spam', question: 'Is it spam?', type: 'yes_no' };
+
+	it('reads items and questions, also as JSON strings or one bare text', () => {
+		const parsed = {
+			items: ['a', 'b'],
+			offset: 0,
+			questions: [{ ...question, options: ['yes', 'no'] }],
+			splitLines: false
+		};
+
+		expect(normalizeDecideArgs({ items: [' a ', '', 'b'], questions: [question] })).toEqual(parsed);
+		expect(
+			normalizeDecideArgs({ items: '["a","b"]', questions: JSON.stringify([question]) })
+		).toEqual(parsed);
+		expect(
+			normalizeDecideArgs({ items: 'a', offset: 50, questions: question, split_lines: true })
+		).toMatchObject({ items: ['a'], offset: 50, splitLines: true });
+	});
+
+	it('takes the type from the options when it is missing', () => {
+		const read = (raw: object) => {
+			const args = normalizeDecideArgs({ items: ['a'], questions: [raw] });
+
+			return 'error' in args ? args.error : args.questions[0].type;
+		};
+
+		expect(read({ options: ['x', 'y'], question: 'q' })).toBe('choice');
+		expect(read({ question: 'q' })).toBe('yes_no');
+	});
+
+	it('keeps the ids apart and names a question without one', () => {
+		const args = normalizeDecideArgs({
+			items: ['a'],
+			questions: [question, { ...question, question: 'Is it rude?' }, { question: 'Is it long?' }]
+		});
+
+		expect('error' in args ? [] : args.questions.map((q) => q.id)).toEqual(['spam', 'q2', 'q3']);
+	});
+
+	it('says what is wrong rather than cutting options or questions', () => {
+		const error = (args: Record<string, unknown>) => {
+			const read = normalizeDecideArgs(args);
+
+			return 'error' in read ? read.error : '';
+		};
+		const choice = (options: string[], type = 'choice') => ({
+			items: ['a'],
+			questions: [{ options, question: 'q', type }]
+		});
+		const many = (n: number) => Array.from({ length: n }, (_, i) => `o${i}`);
+
+		expect(error({ questions: [question] })).toContain('items is empty');
+		expect(error({ items: ['a'] })).toContain('questions is empty');
+		expect(error({ items: ['a'], questions: [{ type: 'yes_no' }] })).toContain('question 1');
+		expect(error(choice(['x', 'x']))).toContain('got 1');
+		expect(error(choice(many(AGENT_TOOLS.DECIDE_MAX_OPTIONS + 1)))).toContain('different options');
+		expect(error(choice(many(AGENT_TOOLS.DECIDE_MAX_LEVELS + 1), 'score'))).toContain('2 to 10');
+		expect(error(choice(many(AGENT_TOOLS.DECIDE_MAX_LEVELS + 1)))).toBe('');
+		expect(
+			error({ items: ['a'], questions: Array(AGENT_TOOLS.DECIDE_MAX_QUESTIONS + 1).fill(question) })
+		).toContain('at most');
 	});
 });
 

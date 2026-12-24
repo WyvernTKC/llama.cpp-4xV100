@@ -5,6 +5,20 @@ export enum AgentTaskStatus {
 	PENDING = 'pending'
 }
 
+/** The messages of the chat decide can read by a chat:// handle. */
+export enum DecideMessageRef {
+	ASSISTANT = 'assistant_message',
+	TOOL = 'tool_result',
+	USER = 'user_message'
+}
+
+/** What a question of the decide tool asks for. */
+export enum DecideQuestionType {
+	CHOICE = 'choice',
+	SCORE = 'score',
+	YES_NO = 'yes_no'
+}
+
 export enum ToolSource {
 	BROWSER = 'browser',
 	CUSTOM = 'custom',
@@ -83,6 +97,7 @@ export enum GlobSearchType {
 export enum BuiltInTool {
 	BROWSER_ASK_USER = 'ask_user',
 	BROWSER_COMPACT_CONVERSATION = 'compact_conversation',
+	BROWSER_DECIDE = 'decide',
 	BROWSER_DELETE_MEMORY = 'delete_memory',
 	BROWSER_GET_CONTEXT_USAGE = 'get_context_usage',
 	BROWSER_GET_DATETIME = 'get_datetime',

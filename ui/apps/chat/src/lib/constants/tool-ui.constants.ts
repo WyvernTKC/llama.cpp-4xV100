@@ -30,6 +30,7 @@ import MessageCircleQuestionMark from '@lucide/svelte/icons/message-circle-quest
 import MessageSquarePlus from '@lucide/svelte/icons/message-square-plus';
 import MessagesSquare from '@lucide/svelte/icons/messages-square';
 import PenLine from '@lucide/svelte/icons/pen-line';
+import Scale from '@lucide/svelte/icons/scale';
 import SearchCode from '@lucide/svelte/icons/search-code';
 import Shrink from '@lucide/svelte/icons/shrink';
 import Terminal from '@lucide/svelte/icons/terminal';
@@ -47,6 +48,7 @@ export const TOOL_UI: Readonly<Record<BuiltInTool, ToolUiEntry>> = {
 		label: 'Compact conversation',
 		source: ToolSource.BROWSER
 	},
+	[BuiltInTool.BROWSER_DECIDE]: { icon: Scale, label: 'Decide', source: ToolSource.BROWSER },
 	[BuiltInTool.BROWSER_DELETE_MEMORY]: {
 		icon: BookmarkX,
 		label: 'Delete memory',

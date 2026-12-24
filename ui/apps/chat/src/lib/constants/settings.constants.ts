@@ -553,7 +553,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
-				help: 'Let the model pace and split up longer work: sleep to wait, ask_user to ask you with options, update_tasks for a task list above the input, notify for a browser notification, schedule_wakeup to continue the chat after some minutes while the page is open, and run_subagent to hand a task to a sub-agent in a chat of its own and get back only its answer.',
+				help: 'Let the model pace, sort and split up longer work: sleep to wait, ask_user to ask you with options, decide to sort, filter or check texts and images with the probability of each answer, update_tasks for a task list above the input, notify for a browser notification, schedule_wakeup to continue the chat after some minutes while the page is open, and run_subagent to hand a task to a sub-agent in a chat of its own and get back only its answer.',
 				key: SETTINGS_KEYS.AGENT_TOOLS_ENABLED,
 				label: 'Agent tools',
 				type: SettingsFieldType.CHECKBOX

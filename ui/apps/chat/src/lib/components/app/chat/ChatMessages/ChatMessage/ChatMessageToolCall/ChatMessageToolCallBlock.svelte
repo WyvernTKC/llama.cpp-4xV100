@@ -1,5 +1,6 @@
 <script lang="ts">
 	import ChatMessageToolCallBlockAskUser from './ChatMessageToolCallBlockAskUser.svelte';
+	import ChatMessageToolCallBlockDecide from './ChatMessageToolCallBlockDecide.svelte';
 	import ChatMessageToolCallBlockDefault from './ChatMessageToolCallBlockDefault.svelte';
 	import ChatMessageToolCallBlockEditFile from './ChatMessageToolCallBlockEditFile.svelte';
 	import ChatMessageToolCallBlockExecShellCommand from './ChatMessageToolCallBlockExecShellCommand.svelte';
@@ -56,6 +57,8 @@
 	<ChatMessageToolCallBlockTasks {isStreaming} {onToggle} {open} {section} />
 {:else if section.toolName === BuiltInTool.BROWSER_ASK_USER}
 	<ChatMessageToolCallBlockAskUser {isStreaming} {section} />
+{:else if section.toolName === BuiltInTool.BROWSER_DECIDE}
+	<ChatMessageToolCallBlockDecide {isStreaming} {onToggle} {open} {section} />
 {:else if section.toolName === BuiltInTool.BROWSER_GET_DATETIME}
 	<ChatMessageToolCallBlockGetDatetime {isStreaming} {section} />
 {:else if section.toolName === BuiltInTool.SERVER_GET_INFO}

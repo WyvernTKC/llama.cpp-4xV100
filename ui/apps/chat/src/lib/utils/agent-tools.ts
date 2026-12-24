@@ -1,6 +1,6 @@
 import { normalizeConversationTitle } from './chat-tools';
 import { AGENT_TOOLS } from '#lib/constants/index.ts';
-import { AgentTaskStatus, BuiltInTool, MessageRole } from '#lib/enums/index.ts';
+import { AgentTaskStatus, BuiltInTool, DecideQuestionType, MessageRole } from '#lib/enums/index.ts';
 import type { DatabaseMessage } from '#lib/types/index.ts';
 
 /** One entry of the task list the model keeps with update_tasks. */
@@ -16,7 +16,28 @@ export interface AgentTaskProgress {
 	total: number;
 }
 
+/** One question of decide. The options of a yes/no question are yes and no. */
+export interface DecideQuestion {
+	id: string;
+	options: string[];
+	question: string;
+	type: DecideQuestionType;
+}
+
+/** What decide judges and asks. */
+export interface DecideArgs {
+	/** Texts and handles as the model wrote them. */
+	items: string[];
+	offset: number;
+	questions: DecideQuestion[];
+	splitLines: boolean;
+}
+
 const TASK_STATUSES: readonly string[] = Object.values(AgentTaskStatus);
+const DECIDE_TYPES: readonly string[] = Object.values(DecideQuestionType);
+
+/** The options of a yes/no question, in the order they show. */
+export const DECIDE_YES_NO = ['yes', 'no'] as const;
 
 function collapseWhitespace(text: string): string {
 	return text.replace(/\s+/g, ' ').trim();
@@ -160,6 +181,89 @@ export function normalizeAskArgs(
 	if (!question || options.length < 2) return null;
 
 	return { options, question };
+}
+
+/** Each text of a list once, on one line and cut to `maxLength`. */
+function distinctTexts(list: readonly unknown[], maxLength: number): string[] {
+	const texts = list
+		.filter((item) => typeof item === 'string' || typeof item === 'number')
+		.map((item) => collapseWhitespace(String(item)).slice(0, maxLength))
+		.filter(Boolean);
+
+	return [...new Set(texts)];
+}
+
+/** One question of decide, cleaned up, or what is wrong with it. */
+function normalizeDecideQuestion(raw: unknown): Omit<DecideQuestion, 'id'> | string {
+	const entry = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+	const question = typeof entry.question === 'string' ? entry.question.trim() : '';
+
+	if (!question) return 'the question is empty';
+
+	const options = distinctTexts(asArray(entry.options) ?? [], AGENT_TOOLS.DECIDE_OPTION_MAX_LENGTH);
+	const type = DECIDE_TYPES.includes(String(entry.type))
+		? (entry.type as DecideQuestionType)
+		: options.length > 0
+			? DecideQuestionType.CHOICE
+			: DecideQuestionType.YES_NO;
+
+	if (type === DecideQuestionType.YES_NO) return { options: [...DECIDE_YES_NO], question, type };
+
+	// cutting the list would hide the right answer, so too many options are an error
+	const max =
+		type === DecideQuestionType.SCORE
+			? AGENT_TOOLS.DECIDE_MAX_LEVELS
+			: AGENT_TOOLS.DECIDE_MAX_OPTIONS;
+
+	if (options.length < 2 || options.length > max) {
+		return `a ${type} question needs 2 to ${max} different options, got ${options.length}`;
+	}
+
+	return { options, question, type };
+}
+
+/** The items and questions of decide arguments, cleaned up, or what is wrong with them. */
+export function normalizeDecideArgs(args: Record<string, unknown>): DecideArgs | { error: string } {
+	const rawItems = asArray(args.items) ?? [args.items];
+	const items = rawItems
+		.map((item) =>
+			typeof item === 'string' ? item.trim() : item ? JSON.stringify(item).trim() : ''
+		)
+		.filter(Boolean);
+
+	if (items.length === 0) return { error: 'items is empty, pass the texts or handles to judge' };
+
+	const rawQuestions = asArray(args.questions) ?? (args.questions ? [args.questions] : []);
+
+	if (rawQuestions.length === 0) return { error: 'questions is empty' };
+
+	if (rawQuestions.length > AGENT_TOOLS.DECIDE_MAX_QUESTIONS) {
+		return { error: `at most ${AGENT_TOOLS.DECIDE_MAX_QUESTIONS} questions per call` };
+	}
+
+	const questions: DecideQuestion[] = [];
+
+	for (const [i, raw] of rawQuestions.entries()) {
+		const question = normalizeDecideQuestion(raw);
+
+		if (typeof question === 'string') return { error: `question ${i + 1}: ${question}` };
+
+		const named = (raw as { id?: unknown }).id;
+		const id =
+			typeof named === 'string'
+				? collapseWhitespace(named).slice(0, AGENT_TOOLS.DECIDE_ID_MAX_LENGTH)
+				: '';
+		const taken = questions.some((q) => q.id === id);
+
+		questions.push({ id: id && !taken ? id : `q${i + 1}`, ...question });
+	}
+
+	return {
+		items,
+		offset: Math.floor(clampToolNumber(args.offset, Number.MAX_SAFE_INTEGER)),
+		questions,
+		splitLines: args.split_lines === true || args.split_lines === 'true'
+	};
 }
 
 /** A number argument clamped to 0..max; anything that is not a number reads as 0. */
