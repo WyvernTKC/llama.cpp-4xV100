@@ -2449,7 +2449,7 @@ static constexpr bool ggml_cuda_mmvq_ar_fold_type(const ggml_type type) {
 
 // those whose launches of 2-8 columns can (the verify batch of a draft), with the kernels of small_k and halve_iters off
 static constexpr bool ggml_cuda_mmvq_ar_fold_mt_type(const ggml_type type) {
-    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_1;
+    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_1;
 }
 
 // the types whose one-token launches can write the q8_1 copy of their output (q8 of mul_mat_vec_q); q8_0: LongCat-Next's
