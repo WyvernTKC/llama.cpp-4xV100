@@ -1721,6 +1721,9 @@ static std::string escape_marks(const std::string & s) {
 // [begin, end) of the text of each assistant turn
 static std::vector<std::pair<size_t, size_t>> chat_assistant_spans(const std::string & text, const chat_turn_marks & m) {
     std::vector<std::pair<size_t, size_t>> spans;
+    if (m.open.empty()) {
+        return spans; // an empty mark is found everywhere
+    }
     for (size_t pos = 0;;) {
         const size_t o = text.find(m.open, pos);
         if (o == std::string::npos) {
@@ -1787,6 +1790,11 @@ static bool chat_turn_marks_init(const llama_model * model, const common_params 
         n_open = std::min(n_open, common_prefix_len(h1, t1.substr(t0.size()))); // the generation prompt
     }
     m.open = h1.substr(0, n_open);
+    // no assistant header (Mistral): the end of the user turn opens the assistant turn
+    const bool no_header = m.open.empty();
+    if (no_header) {
+        m.open = u_end;
+    }
 
     // what follows a middle assistant message and the last one: the end of the assistant turn
     const std::string mid  = t.substr(pa1 + a1.size(), pu2 - pa1 - a1.size());
@@ -1797,7 +1805,7 @@ static bool chat_turn_marks_init(const llama_model * model, const common_params 
         m.close.pop_back();
     }
     u_head.erase(0, std::min(u_head.size(), u_head.find_first_not_of(" \t\r\n")));
-    m.turn = m.open.substr(0, common_prefix_len(m.open, u_head));
+    m.turn = no_header ? u_head : m.open.substr(0, common_prefix_len(m.open, u_head));
 
     // the marks must find the two assistant messages of the probe and nothing else
     const auto spans = chat_assistant_spans(t, m);
