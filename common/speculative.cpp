@@ -1377,12 +1377,10 @@ protected:
 
         const int32_t n_swa_dft = llama_model_n_swa(model_dft);
 
-        {
-            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
-            if (is_swa_bounded) {
-                GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
-                swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
-            }
+        // an injected row depends on its own target features alone, so when every layer has the window, no draft reads the
+        // rows that the end of the batch has moved out of it
+        if (n_swa_dft > 1 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft)) {
+            swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
         }
 
         const int32_t n_draft_max = opt.n_draft_max;
