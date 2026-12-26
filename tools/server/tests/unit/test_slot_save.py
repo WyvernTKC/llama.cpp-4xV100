@@ -617,6 +617,12 @@ def swa_server():
     return swa
 
 
+# The server keeps a checkpoint 4 + n_ubatch tokens before the end of a prompt. A second prompt that differs only
+# in the ending goes back to it, and evaluates the last token of the checkpoint again.
+def n_reused_from_checkpoint(server, n_prompt):
+    return n_prompt - (4 + server.n_ubatch) - 1
+
+
 # the non-ASCII name checks that the appendix lands in the same file as the llama state on Windows
 @pytest.mark.parametrize("filename", ["ckpt_slot1.bin", "ckpt_slot1_é.bin"])
 def test_slot_restore_preserves_context_checkpoints(swa_server, filename):
@@ -631,6 +637,7 @@ def test_slot_restore_preserves_context_checkpoints(swa_server, filename):
         "cache_prompt": True,
     })
     assert res.status_code == 200
+    n_prompt = res.body["timings"]["prompt_n"]
 
     res = server.make_request("POST", "/slots/1?action=save", data={
         "filename": filename,
@@ -659,7 +666,7 @@ def test_slot_restore_preserves_context_checkpoints(swa_server, filename):
         "cache_prompt": True,
     })
     assert res.status_code == 200
-    assert res.body["timings"]["cache_n"] > 0
+    assert res.body["timings"]["cache_n"] == n_reused_from_checkpoint(server, n_prompt)
 
 
 # checkpoint appendix: magic(4) version(4) count(4), then per checkpoint
@@ -697,6 +704,7 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
         "cache_prompt": True,
     })
     assert res.status_code == 200
+    n_prompt = res.body["timings"]["prompt_n"]
 
     res = server.make_request("POST", "/slots/1?action=save", data={
         "filename": "ckpt_damaged.bin",
@@ -743,7 +751,7 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
     })
     assert res.status_code == 200
     if damage == "many_checkpoints":
-        assert res.body["timings"]["cache_n"] > 0
+        assert res.body["timings"]["cache_n"] == n_reused_from_checkpoint(server, n_prompt)
     else:
         assert res.body["timings"]["cache_n"] == 0
 
@@ -766,6 +774,7 @@ def test_slot_restore_checkpoints_draft_kv_type_change(swa_server, ctkd_restore)
         "cache_prompt": True,
     })
     assert res.status_code == 200
+    n_prompt = res.body["timings"]["prompt_n"]
 
     res = server.make_request("POST", "/slots/1?action=save", data={
         "filename": "ckpt_draft_slot1.bin",
@@ -787,7 +796,7 @@ def test_slot_restore_checkpoints_draft_kv_type_change(swa_server, ctkd_restore)
         "cache_prompt": True,
     })
     assert res.status_code == 200
-    assert res.body["timings"]["cache_n"] > 0
+    assert res.body["timings"]["cache_n"] == n_reused_from_checkpoint(server, n_prompt)
 
 
 # a SWA window smaller than the prompt, so a saved state holds only the cells inside the window
