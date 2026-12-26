@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <random>
 #include <regex>
 #include <string>
@@ -92,6 +93,93 @@ static void test_server_tokens_common_prefix(testing & t) {
     t.assert_equal("diverge at 0", (size_t) 0, a.get_common_prefix(server_tokens(llama_tokens{9, 2, 3, 4}, false)));
     t.assert_equal("b is prefix",  (size_t) 2, a.get_common_prefix(server_tokens(llama_tokens{1, 2}, false)));
     t.assert_equal("a is prefix",  (size_t) 4, a.get_common_prefix(server_tokens(llama_tokens{1, 2, 3, 4, 5, 6}, false)));
+}
+
+// a small vocab: ids 1..99 are plain text, 100 is a control token and 101 an added token
+static bool align_token_text(llama_token token, std::string & text) {
+    static const std::map<llama_token, std::string> vocab = {
+        { 1, "a" }, { 2, "b" }, { 3, "ab" }, { 4, "c" }, { 5, "bc" }, { 6, "" }, { 7, "." }, { 8, "\n" }, { 9, ".\n" },
+        { 10, "\xE2\x82\xAC" }, { 11, "\xE2" }, { 12, "\x82\xAC" },
+        { 20, "<" }, { 21, "x" }, { 22, ">" },
+    };
+    const auto it = vocab.find(token);
+    if (it == vocab.end()) {
+        return false;
+    }
+    text = it->second;
+    return true;
+}
+
+static void test_server_tokens_align(testing & t) {
+    struct test_case {
+        const char * name;
+        llama_tokens cached;
+        llama_tokens prompt;
+        llama_tokens expected; // the prompt after apply()
+        size_t       n_cached; // tokens of the cached prompt that can be used
+    };
+
+    const std::vector<test_case> cases = {
+        { "same tokens",                 { 100, 1, 2 },          { 100, 1, 2, 100, 4 },    { 100, 1, 2, 100, 4 },       3 },
+        { "one token as two",            { 100, 1, 2 },          { 100, 3, 100, 4 },       { 100, 1, 2, 100, 4 },       3 },
+        { "two tokens as one",           { 100, 3 },             { 100, 1, 2, 100, 4 },    { 100, 3, 100, 4 },          2 },
+        { "other token borders",         { 100, 1, 5, 7 },       { 100, 3, 4, 7, 100 },    { 100, 1, 5, 7, 100 },       4 },
+        { "two places",                  { 1, 2, 4, 9, 101, 3 }, { 3, 4, 7, 8, 101, 1, 2 }, { 1, 2, 4, 9, 101, 3 },     6 },
+        { "token without text, cached",  { 1, 6, 2 },            { 1, 2, 4 },              { 1, 6, 2, 4 },              3 },
+        { "token without text, prompt",  { 1, 2 },               { 1, 6, 2, 4 },           { 1, 2, 4 },                 2 },
+        { "split character",             { 1, 11, 12 },          { 1, 10, 4 },             { 1, 11, 12, 4 },            3 },
+        { "cached ends in a character",  { 1, 11 },              { 1, 10, 4 },             { 1, 10, 4 },                1 },
+        { "cached ends in a token",      { 4, 1 },               { 4, 3, 100 },            { 4, 3, 100 },               1 },
+        { "prompt ends in a token",      { 4, 3 },               { 4, 1 },                 { 4, 1 },                    1 },
+        { "other text",                  { 4, 1, 2, 7 },         { 4, 3, 8 },              { 4, 1, 2, 8 },              3 },
+        { "other text in the token",     { 4, 1, 4 },            { 4, 3, 7 },              { 4, 3, 7 },                 1 },
+        { "control token in the cache",  { 1, 100, 2 },          { 1, 20, 21, 22, 2 },     { 1, 20, 21, 22, 2 },        1 },
+        { "added token in the cache",    { 1, 101, 2 },          { 1, 20, 21, 22, 2 },     { 1, 20, 21, 22, 2 },        1 },
+        { "control token in the prompt", { 1, 20, 21, 22, 2 },   { 1, 100, 2 },            { 1, 100, 2 },               1 },
+        { "empty cache",                 {},                     { 1, 2 },                 { 1, 2 },                    0 },
+        { "empty prompt",                { 1, 2 },               {},                       {},                          0 },
+    };
+
+    for (const auto & c : cases) {
+        const server_tokens cached(c.cached, false);
+        server_tokens       prompt(c.prompt, false);
+
+        const auto alignment = prompt.align(cached, align_token_text);
+        prompt.apply(alignment);
+
+        t.assert_true (std::string(c.name) + ": tokens", prompt.get_tokens() == c.expected);
+        t.assert_equal(std::string(c.name) + ": n_cached", c.n_cached, alignment.n_cached);
+        t.assert_equal(std::string(c.name) + ": common prefix", c.n_cached, cached.get_common_prefix(prompt));
+    }
+
+    // media chunks move with the text around them
+    {
+        mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
+        const mtmd_input_chunk * image = chunks[1];
+        const size_t n_image = mtmd_input_chunk_get_n_tokens(image);
+
+        const auto make = [&](const llama_tokens & before, const llama_tokens & after, int n_images) {
+            server_tokens res(before, true);
+            for (int i = 0; i < n_images; i++) {
+                res.push_back(image);
+                res.insert(after);
+            }
+            return res;
+        };
+
+        const auto cached = make({ 1, 2 }, { 3, 4 }, 1);
+        auto       prompt = make({ 3 }, { 1, 5 }, 2);
+
+        const auto alignment = prompt.align(cached, align_token_text);
+        prompt.apply(alignment);
+
+        t.assert_equal("media: common prefix", cached.size(), cached.get_common_prefix(prompt));
+        t.assert_equal("media: n_media", (size_t) 2, prompt.n_media());
+        t.assert_equal("media: size", 2*(n_image + 2) + 2, prompt.size());
+        t.assert_true ("media: first chunk", prompt.find_chunk(2) != nullptr);
+        t.assert_true ("media: second chunk", prompt.find_chunk(2 + n_image + 2) != nullptr);
+        t.assert_equal("media: text in place of the image", (size_t) 2, make({ 3 }, {}, 1).align(make({ 1, 2, 4 }, {}, 0), align_token_text).n_cached);
+    }
 }
 
 static void test_server_tokens_serialize(testing & t) {
@@ -580,6 +668,7 @@ static void test_server_tokens(testing & t) {
     t.test("pos",           test_server_tokens_pos);
     t.test("keep_first",    test_server_tokens_keep_first);
     t.test("common_prefix", test_server_tokens_common_prefix);
+    t.test("align",         test_server_tokens_align);
     t.test("serialize",     test_server_tokens_serialize);
     t.test("clone",         test_server_tokens_clone);
     t.test("get_hash", test_server_tokens_get_hash);
@@ -716,8 +805,88 @@ static void test_server_slot_sched_donor(testing & t) {
     }
 }
 
+static void test_server_slot_sched_align(testing & t) {
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.tokens = server_tokens(llama_tokens{ 100, 3, 4, 7, 8, 100, 1 }, false);
+
+    const auto make_prompt = [](const llama_tokens & tokens) {
+        server_prompt res;
+        res.tokens = server_tokens(tokens, false);
+        return res;
+    };
+    const auto make_info = [](int id, const server_prompt & prompt) {
+        server_slot_info res;
+        res.id     = id;
+        res.prompt = &prompt;
+        return res;
+    };
+
+    const auto empty    = make_prompt({});
+    const auto shorter  = make_prompt({ 100, 1, 5 });
+    const auto longer   = make_prompt({ 100, 1, 2, 4, 9 });
+    const auto same_ids = make_prompt({ 100, 3, 4, 7, 8, 100 });
+
+    const server_slot_sched sched;
+
+    const auto n_cached = [&](const std::vector<server_slot_info> & slots, const server_prompt_cache * cache = nullptr, const std::vector<common_adapter_lora_info> & lora = {}) {
+        return sched.align_prompt(slots, task, lora, cache, align_token_text).n_cached;
+    };
+
+    t.assert_equal("no state",          (size_t) 0, n_cached({ make_info(0, empty) }));
+    t.assert_equal("the longest match", (size_t) 5, n_cached({ make_info(0, shorter), make_info(1, longer) }));
+    t.assert_true ("the same tokens are the longest match", sched.align_prompt({ make_info(0, longer), make_info(1, same_ids) }, task, {}, nullptr, align_token_text).edits.empty());
+
+    task.id_slot = 0;
+    t.assert_equal("only the slot that is asked for", (size_t) 3, n_cached({ make_info(0, shorter), make_info(1, longer) }));
+    task.id_slot = -1;
+
+    {
+        server_task other(SERVER_TASK_TYPE_COMPLETION);
+        other.tokens = longer.tokens.clone();
+
+        // the slot has processed a part of its prompt
+        auto info = make_info(1, shorter);
+        info.task          = &other;
+        info.is_processing = true;
+        t.assert_equal("busy slot", (size_t) 0, n_cached({ make_info(0, empty), info }));
+
+        info.can_donate = true;
+        t.assert_equal("busy slot that can donate", (size_t) 5, n_cached({ make_info(0, empty), info }));
+    }
+
+    {
+        server_prompt_cache cache(-1, 0);
+        cache.states.push_back({ longer.clone(), {} });
+        t.assert_equal("prompt cache", (size_t) 5, n_cached({ make_info(0, shorter) }, &cache));
+
+        common_adapter_lora_info lora;
+        lora.scale = 1.0f;
+        t.assert_equal("other lora config", (size_t) 0, n_cached({ make_info(0, shorter) }, &cache, { lora }));
+
+        cache.states.clear();
+        llama_tokens tokens = longer.tokens.get_tokens();
+        tokens.resize(100, 50);
+        cache.states.push_back({ make_prompt(tokens), {} });
+        t.assert_equal("prompt cache, the match is a small part of the entry", (size_t) 3, n_cached({ make_info(0, shorter) }, &cache));
+    }
+
+    // the message spans follow the tokens
+    {
+        task.chat_delimiters.emplace();
+        task.chat_delimiters->delimiters.push_back({ COMMON_CHAT_ROLE_USER, "", { 100 } });
+        task.add_child(0, 1);
+
+        task.apply_alignment(sched.align_prompt({ make_info(0, longer) }, task, {}, nullptr, align_token_text));
+        t.assert_true ("aligned tokens", task.tokens.get_tokens() == llama_tokens({ 100, 1, 2, 4, 9, 100, 1 }));
+        t.assert_equal("last user message", 5, task.params.message_spans.last_user_message_pos());
+        t.assert_true ("aligned tokens of the child", task.child_tasks[0].tokens.get_tokens() == task.tokens.get_tokens());
+        t.assert_equal("last user message of the child", 5, task.child_tasks[0].params.message_spans.last_user_message_pos());
+    }
+}
+
 static void test_server_slot_sched(testing & t) {
     t.test("donor", test_server_slot_sched_donor);
+    t.test("align", test_server_slot_sched_align);
 }
 
 //

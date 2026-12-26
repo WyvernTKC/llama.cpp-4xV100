@@ -465,8 +465,11 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     return true;
 }
 
+// a cached prompt is not loaded to keep a smaller part of it than this
+static constexpr float f_keep_load_min = 0.25f;
+
 static bool is_better_match(size_t lcp, float f_keep, size_t lcp_best, float f_keep_best) {
-    return f_keep >= 0.25f && f_keep > f_keep_best && lcp > lcp_best;
+    return f_keep >= f_keep_load_min && f_keep > f_keep_best && lcp > lcp_best;
 }
 
 server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min) {
@@ -1166,6 +1169,53 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
 
     return { ret->id, update_cache };
+}
+
+server_tokens::alignment server_slot_sched::align_prompt(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache, const server_tokens::token_text_fn & token_text) const {
+    server_tokens::alignment best;
+
+    // on a tie the first one wins, so start with the states that are the cheapest to use
+    const auto consider = [&](const server_tokens & cached, float f_keep_min) {
+        auto cur = task.tokens.align(cached, token_text);
+        if (cur.n_cached < f_keep_min * cached.size()) {
+            return;
+        }
+        if (cur.n_match > best.n_match) {
+            best = std::move(cur);
+        }
+    };
+
+    for (const auto & slot : slots) {
+        if (task.id_slot != -1 && slot.id != task.id_slot % (int) slots.size()) {
+            continue;
+        }
+        if (!slot.is_processing && !lora_should_clear_cache(slot.prompt->lora, lora)) {
+            consider(slot.prompt->tokens, 0.0f);
+        }
+    }
+
+    if (prompt_cache) {
+        for (const auto & state : prompt_cache->states) {
+            if (!lora_should_clear_cache(state.prompt.lora, lora)) {
+                consider(state.prompt.tokens, f_keep_load_min);
+            }
+        }
+        if (prompt_cache->disk && !lora_should_clear_cache(prompt_cache->disk->lora, lora)) {
+            for (const auto & entry : prompt_cache->disk->get_entries()) {
+                consider(entry.tokens, f_keep_load_min);
+            }
+        }
+    }
+
+    // the slot of another request, its prompt can be ahead of what is processed so far
+    for (const auto & slot : slots) {
+        if (slot.is_processing && slot.can_donate) {
+            consider(slot.prompt->tokens, 0.0f);
+            consider(slot.task->tokens,   0.0f);
+        }
+    }
+
+    return best;
 }
 
 int32_t server_prompt::get_shareable_prefix(const server_tokens & input, bool exact) const {

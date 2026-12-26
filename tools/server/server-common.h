@@ -173,6 +173,9 @@ struct server_tokens {
 
 private: // disallow accessing these members directly, risking out-of-sync
 
+    // number of tokens of the media chunk at idx, 0 if b has another chunk at idx_b
+    size_t match_media(size_t idx, const server_tokens & b, size_t idx_b) const;
+
     // map a **start** index in tokens to the image chunk
     // note: the order need to be in-sync with tokens
     std::map<size_t, mtmd::input_chunk_ptr> map_idx_to_media;
@@ -267,6 +270,28 @@ public:
     std::string detokenize(const llama_context * ctx, bool special) const;
 
     size_t get_common_prefix(const server_tokens & b) const;
+
+    // returns false if the token is not plain text (a control token, or an added token like <think>)
+    using token_text_fn = std::function<bool(llama_token token, std::string & text)>;
+
+    struct alignment {
+        struct edit {
+            size_t       pos;    // replace the tokens [pos, pos + len) of this prompt
+            size_t       len;
+            llama_tokens tokens; // with these tokens of the cached prompt
+        };
+
+        std::vector<edit> edits;
+
+        size_t n_match  = 0; // tokens of this prompt with the same text as the start of the cached prompt
+        size_t n_cached = 0; // tokens of the cached prompt for that text
+    };
+
+    // same as get_common_prefix(), but goes on where both prompts have the same text with other tokens
+    // the tokens that a model samples are not always the ones that the tokenizer picks for the text
+    alignment align(const server_tokens & cached, const token_text_fn & token_text) const;
+
+    void apply(const alignment & alignment);
 
     // hash of the text tokens and the media ids
     prompt_hash get_hash() const;

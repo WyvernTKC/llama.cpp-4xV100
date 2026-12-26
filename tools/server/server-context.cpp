@@ -2544,19 +2544,16 @@ private:
             && task.n_tokens_shared == 0;
     }
 
-    // a busy slot that the task can copy the start of its prompt from, call after the prompt cache update
-    server_slot_donor find_donor(const server_slot & slot, const server_task & task) {
-        if (!can_share_prompt || !can_share_task(task)) {
-            return {};
-        }
+    // the slots, can_donate is set for the busy ones that the task can copy the start of its prompt from
+    std::vector<server_slot_info> get_donor_infos(const server_task & task) const {
+        auto infos = get_slot_infos();
 
         // the state is only valid for the same adapters, see launch_slot_with_task()
         const auto task_loras = get_task_lora(task);
-        if (lora_all_alora(task_loras)) {
-            return {};
+        if (!can_share_prompt || !can_share_task(task) || lora_all_alora(task_loras)) {
+            return infos;
         }
 
-        auto infos = get_slot_infos();
         for (size_t i = 0; i < infos.size(); i++) {
             const server_slot & other = slots[i];
             infos[i].can_donate = other.is_processing()
@@ -2567,6 +2564,52 @@ private:
             const bool is_started = other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_WAIT_OTHER && other.state != SLOT_STATE_STARTED;
             infos[i].n_task_done = is_started ? other.prompt.n_tokens() : -1;
         }
+
+        return infos;
+    }
+
+    // give the prompt of a chat the tokens of the cached state where the text is the same
+    void align_prompt(server_task & task) const {
+        if (!task.chat_delimiters || !task.params.cache_prompt) {
+            return;
+        }
+
+        const auto token_text = [this](llama_token token, std::string & text) {
+            const auto attr = llama_vocab_get_attr(vocab, token);
+            if (!(attr & (LLAMA_TOKEN_ATTR_NORMAL | LLAMA_TOKEN_ATTR_BYTE)) || llama_vocab_is_eog(vocab, token)) {
+                return false;
+            }
+            text = common_token_to_piece(vocab, token, true);
+            return true;
+        };
+
+        const auto alignment = slot_sched.align_prompt(get_donor_infos(task), task, get_task_lora(task), prompt_cache.get(), token_text);
+        if (alignment.edits.empty()) {
+            return;
+        }
+
+        const int32_t n_tokens_old = task.n_tokens();
+        const int32_t n_tokens_new = n_tokens_old - alignment.n_match + alignment.n_cached;
+
+        // the cached tokens can take more space, a prompt that fits must not become too long
+        if (n_tokens_new > n_tokens_old && n_tokens_new >= slots[0].n_ctx) {
+            return;
+        }
+
+        SRV_INF("same text with other tokens in the cache at %zu places, n_match = %zu -> %zu, n_tokens = %d -> %d\n",
+                alignment.edits.size(), alignment.edits[0].pos, alignment.n_cached, n_tokens_old, n_tokens_new);
+
+        task.apply_alignment(alignment);
+    }
+
+    // a busy slot that the task can copy the start of its prompt from, call after the prompt cache update
+    server_slot_donor find_donor(const server_slot & slot, const server_task & task) {
+        if (!can_share_prompt || !can_share_task(task)) {
+            return {};
+        }
+
+        const auto infos      = get_donor_infos(task);
+        const auto task_loras = get_task_lora(task);
 
         // the cached tokens are kept only if the adapters do not change
         const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
@@ -4040,6 +4083,8 @@ private:
                     }
 
                     const int id_task = task.id;
+
+                    align_prompt(task);
 
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
 

@@ -299,6 +299,10 @@ struct server_slot_sched {
     // no slot while a request is paused
     server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const;
 
+    // the longest match of the prompt with the text of an idle slot, a cached prompt or a slot that can donate, see server_tokens::align()
+    // no edits if the tokens of the task already are the best ones
+    server_tokens::alignment align_prompt(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache, const server_tokens::token_text_fn & token_text) const;
+
     // id_slot: the slot of the task
     // n_have: tokens of the task that its slot already has
     server_slot_donor select_donor(const std::vector<server_slot_info> & slots, const server_task & task, int id_slot, int32_t n_have) const;

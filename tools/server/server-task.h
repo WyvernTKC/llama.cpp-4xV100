@@ -9,6 +9,7 @@
 #include <map>
 #include <atomic>
 #include <memory>
+#include <optional>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
@@ -220,6 +221,9 @@ struct server_task {
     task_params   params;
     server_tokens tokens;
 
+    // set if the tokens come from the text of a chat, cached tokens with the same text can replace them
+    std::optional<common_chat_msg_delimiters> chat_delimiters;
+
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
     bool                    cli = false;
@@ -374,6 +378,17 @@ struct server_task {
         params.chat_format = session.format();
         params.antiprompt.insert(params.antiprompt.end(), session.additional_stops().begin(), session.additional_stops().end());
         params.message_spans = tokens.find_message_spans(session.message_delimiters());
+        chat_delimiters      = session.message_delimiters();
+    }
+
+    void apply_alignment(const server_tokens::alignment & alignment) {
+        GGML_ASSERT(chat_delimiters);
+        tokens.apply(alignment);
+        params.message_spans = tokens.find_message_spans(*chat_delimiters);
+        for (auto & child : child_tasks) {
+            child.tokens               = tokens.clone();
+            child.params.message_spans = params.message_spans;
+        }
     }
 
     void add_child(int id_parent, int id_child) {

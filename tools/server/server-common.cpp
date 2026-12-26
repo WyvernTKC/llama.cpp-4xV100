@@ -843,6 +843,26 @@ std::string server_tokens::detokenize(const llama_context * ctx, bool special) c
     return common_detokenize(ctx, text_tokens, special);
 }
 
+size_t server_tokens::match_media(size_t idx, const server_tokens & b, size_t idx_b) const {
+    const auto & a_chunk =   find_chunk(idx);
+    const auto & b_chunk = b.find_chunk(idx_b);
+
+    GGML_ASSERT(a_chunk && b_chunk);
+
+    const std::string id_a = mtmd_input_chunk_get_id(a_chunk.get());
+    const std::string id_b = mtmd_input_chunk_get_id(b_chunk.get());
+
+    const size_t n_tok_a = mtmd_input_chunk_get_n_tokens(a_chunk.get());
+    const size_t n_tok_b = mtmd_input_chunk_get_n_tokens(b_chunk.get());
+
+    if (id_a != id_b || n_tok_a != n_tok_b) {
+        return 0;
+    }
+
+    GGML_ASSERT(n_tok_a > 0 && "Invalid media chunk"); // should never happen
+    return n_tok_a;
+}
+
 size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     const size_t max_idx = std::min(tokens.size(), b.tokens.size());
 
@@ -863,20 +883,9 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
         const llama_token bi = b.tokens[i];
 
         if (ai == LLAMA_TOKEN_NULL && bi == LLAMA_TOKEN_NULL) {
-            const auto & a_chunk =   find_chunk(i);
-            const auto & b_chunk = b.find_chunk(i);
-
-            GGML_ASSERT(a_chunk && b_chunk);
-
-            const std::string id_ai = mtmd_input_chunk_get_id(a_chunk.get());
-            const std::string id_bi = mtmd_input_chunk_get_id(b_chunk.get());
-
-            const size_t n_tok_a = mtmd_input_chunk_get_n_tokens(a_chunk.get());
-            const size_t n_tok_b = mtmd_input_chunk_get_n_tokens(b_chunk.get());
-
-            if (id_ai == id_bi && n_tok_a == n_tok_b) {
-                GGML_ASSERT(n_tok_a > 0 && "Invalid media chunk"); // should never happen
-                i += n_tok_a - 1; // will be +1 by the for loop
+            const size_t n_tok = match_media(i, b, i);
+            if (n_tok > 0) {
+                i += n_tok - 1; // will be +1 by the for loop
                 continue;
             }
 
@@ -891,6 +900,97 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     }
 
     return max_idx; // all tokens are equal
+}
+
+server_tokens::alignment server_tokens::align(const server_tokens & cached, const token_text_fn & token_text) const {
+    alignment res;
+
+    size_t i = 0; // index in cached
+    size_t j = 0; // index in this prompt
+
+    std::string text_i;
+    std::string text_j;
+    std::string piece;
+
+    while (i < cached.size() && j < size()) {
+        if (cached[i] == tokens[j]) {
+            const size_t n = tokens[j] == LLAMA_TOKEN_NULL ? match_media(j, cached, i) : 1;
+            if (n == 0) {
+                break;
+            }
+            i += n;
+            j += n;
+            continue;
+        }
+
+        // other tokens: read both sides until they end at the same place of the same text
+        size_t i_end = i;
+        size_t j_end = j;
+        text_i.clear();
+        text_j.clear();
+
+        bool is_same = true;
+        do {
+            const bool is_cached = text_i.size() <= text_j.size();
+
+            const server_tokens & src  = is_cached ? cached : *this;
+            size_t              & pos  = is_cached ? i_end  : j_end;
+            std::string         & text = is_cached ? text_i : text_j;
+
+            if (pos == src.size() || src[pos] == LLAMA_TOKEN_NULL || !token_text(src[pos], piece)) {
+                is_same = false;
+                break;
+            }
+
+            const size_t n_prev = std::min(text_i.size(), text_j.size());
+            text += piece;
+            pos++;
+            const size_t n_cur  = std::min(text_i.size(), text_j.size());
+
+            is_same = text_i.compare(n_prev, n_cur - n_prev, text_j, n_prev, n_cur - n_prev) == 0;
+        } while (is_same && text_i.size() != text_j.size());
+
+        if (!is_same) {
+            break;
+        }
+
+        res.edits.push_back({ j, j_end - j, llama_tokens(cached.tokens.begin() + i, cached.tokens.begin() + i_end) });
+
+        i = i_end;
+        j = j_end;
+    }
+
+    res.n_match  = j;
+    res.n_cached = i;
+
+    return res;
+}
+
+void server_tokens::apply(const alignment & alignment) {
+    llama_tokens res;
+    std::map<size_t, mtmd::input_chunk_ptr> res_media;
+
+    size_t idx = 0;
+
+    // keep the tokens up to end, the media chunks move with them
+    const auto keep_until = [&](size_t end) {
+        GGML_ASSERT(idx <= end && end <= tokens.size());
+        for (auto it = map_idx_to_media.lower_bound(idx); it != map_idx_to_media.end() && it->first < end; ++it) {
+            res_media[res.size() + it->first - idx] = std::move(it->second);
+        }
+        res.insert(res.end(), tokens.begin() + idx, tokens.begin() + end);
+        idx = end;
+    };
+
+    for (const auto & edit : alignment.edits) {
+        keep_until(edit.pos);
+        res.insert(res.end(), edit.tokens.begin(), edit.tokens.end());
+        idx += edit.len;
+    }
+    keep_until(tokens.size());
+
+    tokens           = std::move(res);
+    map_idx_to_media = std::move(res_media);
 }
 
 server_tokens::prompt_hash server_tokens::get_hash() const {

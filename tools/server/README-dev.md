@@ -111,6 +111,7 @@ Here is an example trace of an API request for text completion:
 - `server_res_generator` creates a new `task_result_state` for each task:
     - `task_result_state` stays in the HTTP layer, responsible for keeping track of the current state of the response (e.g., parsing tool calls or thinking messages).
     - `server_task` is moved into `server_queue` inside `server_context`.
+- For a chat, `server_context` first gives the prompt the tokens of the cached state where both have the same text (see `server_tokens::align()`). The tokens that a model samples are not always the ones that the tokenizer picks for the same text.
 - `server_context` launches the task by moving it into an available slot (see `launch_slot_with_task()`).
 - `update_slot()` processes the task as described in the "Batching" section above.
 - Results may be sent using `send_partial_response` or `send_final_response`, which creates a new `server_task_result` and pushes it to the response queue.
