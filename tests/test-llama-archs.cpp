@@ -186,6 +186,9 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
     }
 }
 
+// the fixtures get a context of 4 ubatches and the prompt fills 2 of them
+static uint32_t g_n_ubatch = 64;
+
 static void usage(char ** argv) {
     LOG("Usage: %s [options]\n\n", argv[0]);
     LOG("Options:\n");
@@ -194,6 +197,7 @@ static void usage(char ** argv) {
     LOG("  -d, --stdev <stdev>      Set the standard deviation of the tensor initialization distribution (default: 0.1f)\n");
     LOG("  -o, --out <dir>          Save generated test models to <dir> instead of running backend tests\n");
     LOG("  -ts, --tensor-split <t0,t1,..>  Weighted device split for the tensor split mode test\n");
+    LOG("  -ub, --ubatch-size <N>   Physical batch size, the prompt has twice as many tokens (default: 64)\n");
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
@@ -339,7 +343,7 @@ struct kv_writer {
 static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
-    const uint32_t n_ctx = 256;
+    const uint32_t n_ctx = 4*g_n_ubatch;
 
     uint32_t n_vocab = 128;
     uint32_t n_embd  = 256;
@@ -417,6 +421,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         }
         if (arch == LLM_ARCH_HY_V4_FLASH) {
             n_layer = 4; // dense + MoE across both sparse and sliding attention layers
+            n_head  = 16; // -sm tensor needs 4 heads per device, on the sparse layers too
         }
     } else if (arch == LLM_ARCH_GLM5_NEXT) {
         // several heads so that -sm tensor can split them and the MLA flash attention has GQA > 1
@@ -1228,7 +1233,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     ctx_params.n_threads = 4;
     ctx_params.n_threads_batch = 4;
     if (!encode) {
-        ctx_params.n_ubatch = 64;
+        ctx_params.n_ubatch = g_n_ubatch;
     }
     if (moe_cache_size > 0) {
         // the MoE cache is only used for small ubatches
@@ -1817,7 +1822,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         }
     }, &ud);
 
-    const std::vector<llama_token> tokens = get_tokens(128, 128, seed);
+    const std::vector<llama_token> tokens = get_tokens(2*g_n_ubatch, 128, seed);
 
     struct device_config {
         std::vector<ggml_backend_dev_t> devs;
@@ -2601,6 +2606,13 @@ int main(int argc, char ** argv) {
                 while (std::getline(ss, value, ',')) {
                     g_tensor_split.push_back(std::stof(value));
                 }
+            } else {
+                usage(argv);
+                return 1;
+            }
+        } else if (strcmp(argv[i], "-ub") == 0 || strcmp(argv[i], "--ubatch-size") == 0) {
+            if (i + 1 < argc) {
+                g_n_ubatch = std::stoul(argv[++i]);
             } else {
                 usage(argv);
                 return 1;

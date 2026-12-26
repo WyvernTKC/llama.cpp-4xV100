@@ -837,8 +837,20 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
 
     ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_pool->tail_idxs : nullptr;
 
+    // a pick scored -inf (another sequence, a later or unused pool) is only taken once every visible pool is,
+    //   so its cells are either hidden by the kq_mask or already kept: the mask is the same without the score
+
+    // under -sm tensor a prefill indexer scores a slice of the tokens per device (handle_lightning_indexer in the meta backend),
+    //   but every device needs all rows for the mask: gather the token-major flattening of the picks
+    if (cparams.split_tensor && n_tokens > 1) {
+        top_k = ggml_cont(ctx0, ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens));
+        top_k->flags |= GGML_TENSOR_FLAG_MIRRORED;
+        cb(top_k, "indexer_top_k_gathered", il);
+        top_k = ggml_reshape_2d(ctx0, top_k, n_top_pool, n_tokens);
+        score = nullptr;
+    }
+
     if (cparams.fused_top_k_mask) {
-        // a pick scored -inf (another sequence, a later or unused pool) is dropped
         ggml_tensor * sel = ggml_top_k_mask(ctx0, kq_mask, top_k, score, inp_pool->pool_idxs, tail);
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
@@ -847,7 +859,6 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
     }
 
     // without the fused op, the picks are expanded to their cells
-    // a pick scored -inf is only taken once every visible pool is, so its cells are either hidden by the kq_mask or already kept
     ggml_tensor * cells = ggml_get_rows(ctx0, inp_pool->pool_idxs,
             ggml_reshape_1d(ctx0, ggml_cont(ctx0, top_k), n_top_pool*n_tokens)); // [kpool, n_top_pool*n_tokens]
     cells = ggml_reshape_2d(ctx0, cells, kpool*n_top_pool, n_tokens);

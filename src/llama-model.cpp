@@ -962,7 +962,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         //   all-reduce as theirs if the model adds it right after them. Otherwise it is mirrored.
         if (is_dsv4 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_QWEN4EXP ||
                 ud->model->arch == LLM_ARCH_GLM5_NEXT || ud->model->arch == LLM_ARCH_MINIMAX_M3 ||
-                ud->model->arch == LLM_ARCH_MISTRAL_LARGE4 || is_nemochonk) {
+                ud->model->arch == LLM_ARCH_MISTRAL_LARGE4 || ud->model->arch == LLM_ARCH_HY_V4_FLASH || is_nemochonk) {
             if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                     std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");

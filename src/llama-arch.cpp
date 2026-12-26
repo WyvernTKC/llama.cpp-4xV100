@@ -1734,8 +1734,6 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_MOSHI:
         case LLM_ARCH_OLMO2:
         case LLM_ARCH_OLMOE:
-        // b12767 (#32960): DSA iSWA cache with a pooled indexer, Engram tables, not validated under -sm tensor
-        case LLM_ARCH_HY_V4_FLASH:
         case LLM_ARCH_DOTS3NOTE:
         case LLM_ARCH_XING4_0:
         // b13719 (#35707): the second pass joins the DSA and the sliding window KV cache, not validated under -sm tensor

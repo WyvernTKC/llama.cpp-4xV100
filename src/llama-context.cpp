@@ -374,7 +374,8 @@ llama_context::llama_context(
 
     // only the indexer models build this mask, skip the probe for the others
     // not under -sm tensor: the indexer may score a slice of the tokens per device, ggml_top_k_mask needs them all
-    cparams.fused_top_k_mask = model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
+    //   Hy4 Flash gathers the picks and masks without the score
+    cparams.fused_top_k_mask = model.split_mode() != LLAMA_SPLIT_MODE_TENSOR || model.arch == LLM_ARCH_HY_V4_FLASH;
     cparams.auto_ftkm        = cparams.fused_top_k_mask && hparams.indexer_top_k > 0;
     cparams.n_tp_dev         = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ? model.get_split_state_ud.n_devices : 0;
     cparams.split_tensor     = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR;

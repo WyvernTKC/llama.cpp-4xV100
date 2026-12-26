@@ -7082,10 +7082,22 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 return idr;
             };
 
+            // W*AllReduce(a) == AllReduce(W*a) for a MIRRORED W, e.g. the projection of latent experts back to n_embd
+            auto is_mirrored_projection = [&](const int id, const ggml_tensor * node) -> bool {
+                const ggml_tensor * proj = cgraph->nodes[id];
+                return proj->op == GGML_OP_MUL_MAT && proj->src[1] == node && proj->src[0] != node &&
+                    ggml_backend_meta_has_split_state(proj->src[0]) &&
+                    ggml_backend_meta_get_split_state(proj->src[0], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                    ggml_node_get_use_count(cgraph, id) == 1;
+            };
+
             // AllReduce(a) + AllReduce(b) == AllReduce(a + b) for independent partial branches.
+            // The first branch may have a projection before the sum. It is only delayed past it to share the AllReduce of the
+            //   second branch: on its own, the AllReduce of the narrower input is the cheaper one.
             auto get_i_delayed = [&](const int i) -> int {
                 const int i_delayed = get_i_delayed_branch(i);
                 ggml_tensor * node = cgraph->nodes[i_delayed];
+                bool projected = false;
 
                 if (ggml_node_get_use_count(cgraph, i_delayed) != 1) {
                     return i_delayed;
@@ -7093,6 +7105,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
                 for (int id = i_delayed + 1; id < cgraph->n_nodes; id++) {
                     ggml_tensor * next = cgraph->nodes[id];
+                    if (!projected && is_mirrored_projection(id, node)) {
+                        node      = next;
+                        projected = true;
+                        continue;
+                    }
                     if (next->view_src == node) {
                         return i_delayed;
                     }
