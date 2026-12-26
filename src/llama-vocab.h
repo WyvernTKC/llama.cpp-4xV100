@@ -80,8 +80,8 @@ enum llama_vocab_pre_type {
     LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3       = 66,
     LLAMA_VOCAB_PRE_TYPE_ZONOS3            = 67,
     LLAMA_VOCAB_PRE_TYPE_RAON              = 68,
-    LLAMA_VOCAB_PRE_TYPE_LONGCAT_FLASH     = 69,
-    LLAMA_VOCAB_PRE_TYPE_BILGE             = 70,
+    LLAMA_VOCAB_PRE_TYPE_BILGE             = 69,
+    LLAMA_VOCAB_PRE_TYPE_LONGCAT_FLASH     = 70, // not upstream, keep it last: tests/pre-tokenizer uses the numbers
 };
 
 // HF Metaspace pre-tokenizer prepend_scheme
