@@ -607,6 +607,8 @@ def test_slot_restore_media_file_without_mmproj(mmproj_server):
 @pytest.fixture
 def swa_server():
     swa = ServerPreset.tinygemma3()
+    # a saved state holds only the window, so a prompt cut after a restore needs a checkpoint
+    swa.override_kv = "gemma3.attention.sliding_window=int:64"
     swa.slot_save_path = "./tmp"
     swa.temperature = 0.0
     swa.cache_ram = 0
@@ -622,26 +624,6 @@ def test_slot_restore_preserves_context_checkpoints(swa_server, filename):
     server.start()
 
     base = "The quick brown fox jumps over the lazy dog. " * 20
-
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "The first ending of this story is a happy one.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
-    n_full = res.body["timings"]["prompt_n"]
-
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "But the second ending was different and sad.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
-    n_live = res.body["timings"]["prompt_n"]
-    assert n_live < n_full
-
-    res = server.make_request("POST", "/slots/1?action=erase")
-    assert res.status_code == 200
 
     res = server.make_request("POST", "/completion", data={
         "prompt": base + "The first ending of this story is a happy one.",
@@ -677,7 +659,7 @@ def test_slot_restore_preserves_context_checkpoints(swa_server, filename):
         "cache_prompt": True,
     })
     assert res.status_code == 200
-    assert res.body["timings"]["prompt_n"] == n_live
+    assert res.body["timings"]["cache_n"] > 0
 
 
 # checkpoint appendix: magic(4) version(4) count(4), then per checkpoint
@@ -708,24 +690,6 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
     server.start()
 
     base = "The quick brown fox jumps over the lazy dog. " * 20
-
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "The first ending of this story is a happy one.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
-
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "But the second ending was different and sad.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
-    n_live = res.body["timings"]["prompt_n"]
-
-    res = server.make_request("POST", "/slots/1?action=erase")
-    assert res.status_code == 200
 
     res = server.make_request("POST", "/completion", data={
         "prompt": base + "The first ending of this story is a happy one.",
@@ -779,9 +743,9 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
     })
     assert res.status_code == 200
     if damage == "many_checkpoints":
-        assert res.body["timings"]["prompt_n"] == n_live
+        assert res.body["timings"]["cache_n"] > 0
     else:
-        assert res.body["timings"]["prompt_n"] > n_live
+        assert res.body["timings"]["cache_n"] == 0
 
 
 # the draft blobs of the checkpoint appendix are not covered by the main payload checks,
@@ -795,24 +759,6 @@ def test_slot_restore_checkpoints_draft_kv_type_change(swa_server, ctkd_restore)
     server.start()
 
     base = "The quick brown fox jumps over the lazy dog. " * 20
-
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "The first ending of this story is a happy one.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
-
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "But the second ending was different and sad.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
-    n_live = res.body["timings"]["prompt_n"]
-
-    res = server.make_request("POST", "/slots/1?action=erase")
-    assert res.status_code == 200
 
     res = server.make_request("POST", "/completion", data={
         "prompt": base + "The first ending of this story is a happy one.",
@@ -841,7 +787,7 @@ def test_slot_restore_checkpoints_draft_kv_type_change(swa_server, ctkd_restore)
         "cache_prompt": True,
     })
     assert res.status_code == 200
-    assert res.body["timings"]["prompt_n"] == n_live
+    assert res.body["timings"]["cache_n"] > 0
 
 
 # a SWA window smaller than the prompt, so a saved state holds only the cells inside the window

@@ -812,6 +812,7 @@ def test_completion_checkpoint_after_unrelated_prompt():
 def test_completion_checkpoint_kept_after_restore():
     global server
     server = ServerPreset.tinygemma3()
+    server.override_kv = "gemma3.attention.sliding_window=int:64"
     server.n_slots = 1
     server.n_batch = 16
     server.n_ubatch = 16
@@ -834,7 +835,8 @@ def test_completion_checkpoint_kept_after_restore():
         return res.body["timings"]["cache_n"]
 
     prefix = tokenize("Purple elephants quietly compose sonnets about tax law in the moonlight")
-    suffixes = [tokenize(s) for s in [
+    # longer than the SWA cache (256 cells), so that the live state loses the prefix
+    suffixes = [tokenize(s) * 16 for s in [
         "The quick brown fox jumps over the lazy dog while the farmer counts his sheep and the sun slowly sets behind the distant hills",
         "Seven tiny robots repaired the broken lighthouse lens before the storm arrived, then danced on the rocks until the morning tide came in",
         "Green apples rolled down the hill toward the river, where a curious otter collected them one by one and stacked them on a flat stone",
@@ -842,6 +844,9 @@ def test_completion_checkpoint_kept_after_restore():
 
     # 4 tokens: the checkpoint 4 tokens before the end of the prompt holds exactly the prefix
     cache_n(prefix + suffixes[0][:4])
+
+    # shorter than the window: the live state is complete, no checkpoint is needed
+    assert cache_n(prefix + suffixes[0]) == len(prefix) + 4
 
     # suffixes longer than n_ubatch + 4: no new checkpoint within the prefix, only the restored one can be reused
     for suffix in suffixes[1:]:

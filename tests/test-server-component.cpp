@@ -896,6 +896,24 @@ static void test_server_prompt_reuse(testing & t) {
         res = prompt.get_reuse(95, true, 8, pos_min);
         t.assert_true("cut at 95, no checkpoint", res.ckpt == nullptr);
         t.assert_equal("cut at 95, n_past", 0, res.n_past);
+
+        // the prompt is shorter than the window: a live state starting at 0 is complete, no checkpoint is needed
+        res = prompt.get_reuse(110, true, 512, 0);
+        t.assert_true("inside the window, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("inside the window, n_past", 110, res.n_past);
+
+        res = prompt.get_reuse(110, false, 512, 0);
+        t.assert_true("inside the window, same prompt, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("inside the window, same prompt, n_past", 110, res.n_past);
+
+        res = prompt.get_reuse(104, true, 512, 0);
+        t.assert_true("inside the window, cut at 104, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("inside the window, cut at 104, n_past", 104, res.n_past);
+
+        // a live state starting at 1 lacks the first token
+        res = prompt.get_reuse(110, true, 512, 1);
+        t.assert_true("inside the window, first token missing, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("inside the window, first token missing, n_past", 0, res.n_past);
     });
 }
 
