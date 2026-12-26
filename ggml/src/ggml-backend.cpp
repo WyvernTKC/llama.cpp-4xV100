@@ -1544,13 +1544,15 @@ static void ggml_backend_sched_sig_mix(uint64_t * h, uint64_t v) {
 //   ggml_context, so addresses recur and prefill and decode share them with different ne[]. Shape is not
 //   enough either: two graphs at the same addresses with the same shapes can still differ in what a node
 //   reads or writes - a view into a cache at another offset (the recurrent state slot of a different
-//   sequence), an op parameter, a source. A reused uid makes ggml-cuda skip its own per-node comparison,
+//   sequence), an op parameter, a source - or in the compute flag alone, when ggml_build_forward_select
+//   takes another branch. A reused uid makes ggml-cuda skip its own per-node comparison,
 //   so cover what that comparison would have seen.
 static uint64_t ggml_backend_sched_node_sig(const struct ggml_tensor * node) {
     uint64_t h = 1469598103934665603ULL;
 
     ggml_backend_sched_sig_mix(&h, (uint64_t) (uintptr_t) node);
     ggml_backend_sched_sig_mix(&h, (uint64_t) node->op);
+    ggml_backend_sched_sig_mix(&h, (uint64_t) (uint32_t) node->flags);
     ggml_backend_sched_sig_mix(&h, (uint64_t) (uintptr_t) node->data);
     ggml_backend_sched_sig_mix(&h, (uint64_t) node->view_offs);
     for (int i = 0; i < GGML_MAX_DIMS; i++) {

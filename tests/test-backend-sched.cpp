@@ -1110,6 +1110,64 @@ static test_result test_mul_mat_shared_src1(ggml_backend_t backend, ggml_backend
     return TEST_OK;
 }
 
+// a graph rebuilt at the same addresses that computes the other branch differs from the last one only in the compute flags
+static test_result test_forward_select(ggml_backend_t backend, ggml_backend_t cpu, bool use_device_host_buft) {
+    const std::vector<ggml_backend_t> backends = { backend, cpu };
+
+    const int64_t ne         = 64;
+    const size_t  graph_size = 16;
+
+    backend_consts consts(backends, ne);
+    ggml_tensor * x = consts.one[0];
+
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, use_device_host_buft);
+
+    ggml_context_ptr ctx(ggml_init({ graph_size*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true }));
+
+    // enough rounds per branch for a backend to capture the graph
+    const int n_rounds = 4;
+
+    std::vector<float> data(ne);
+    for (int i = 0; i < 3*n_rounds; i++) {
+        const int idx = i/n_rounds % 2;
+
+        ggml_reset(ctx.get());
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_size, /*grads =*/ false);
+
+        ggml_tensor * branches[2] = { ggml_scale(ctx.get(), x, 2.0f), ggml_scale(ctx.get(), x, 3.0f) };
+        if (!backend_supports_op(backend, branches[0])) {
+            return skip("%s does not support %s", ggml_backend_name(backend), ggml_op_name(branches[0]->op));
+        }
+
+        ggml_backend_sched_reset(sched.get());
+        for (ggml_tensor * branch : branches) {
+            ggml_set_output(branch);
+            ggml_backend_sched_set_tensor_backend(sched.get(), branch, backend);
+        }
+        ggml_tensor * out = ggml_build_forward_select(gf, branches, 2, idx);
+
+        std::fill(data.begin(), data.end(), (float) (i + 1));
+        ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
+
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            return fail("failed to allocate the graph");
+        }
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            return fail("failed to compute the graph");
+        }
+
+        const float expected = (float) ((i + 1)*(idx + 2));
+        ggml_backend_tensor_get(out, data.data(), 0, ggml_nbytes(out));
+        for (float value : data) {
+            if (value != expected) {
+                return fail("round %d, branch %d: got %f, expected %f", i, idx, value, expected);
+            }
+        }
+    }
+
+    return TEST_OK;
+}
+
 static const char * dev_type_name(enum ggml_backend_dev_type type) {
     switch (type) {
         case GGML_BACKEND_DEVICE_TYPE_CPU:   return "CPU";
@@ -1216,6 +1274,9 @@ int main(int argc, char ** argv) {
 
             case_begin("test_mul_mat_shared_src1              %-8s", name_backend);
             case_end(test_mul_mat_shared_src1(backend, cpu, use_device_host_buft));
+
+            case_begin("test_forward_select                   %-8s", name_backend);
+            case_end(test_forward_select(backend, cpu, use_device_host_buft));
 
             for (int32_t sleep_us : {50, 60, 70, 80,  400, 500, 600, 700, 1000, 10000}) {
                 for (int tensor_len : { 2, 2048, 4096, 8192, 1600}) {
