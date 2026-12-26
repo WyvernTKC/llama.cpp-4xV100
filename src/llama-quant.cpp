@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -282,6 +283,193 @@ static void llama_tensor_dequantize_impl(ggml_type type,
     }
     for (auto & w : workers) { w.join(); }
     workers.clear();
+}
+
+// the pairs below store one scale (and one minimum) per 32 weights on both sides, so the codes can be copied or fitted per block of 32
+static bool llama_repack_supported(ggml_type src_type, ggml_type dst_type) {
+    switch (src_type) {
+        case GGML_TYPE_Q5_K:   return dst_type == GGML_TYPE_Q5_1;
+        case GGML_TYPE_IQ3_S:  return dst_type == GGML_TYPE_Q4_1 || dst_type == GGML_TYPE_Q5_1;
+        case GGML_TYPE_IQ4_XS: return dst_type == GGML_TYPE_Q4_1 || dst_type == GGML_TYPE_Q5_1 || dst_type == GGML_TYPE_Q8_0;
+        default:               return false;
+    }
+}
+
+static float llama_repack_fp16(float v) {
+    return ggml_fp16_to_fp32(ggml_fp32_to_fp16(v));
+}
+
+// Q4_1 or Q5_1 block of 32 weights: d*q + m
+static void llama_repack_write_affine(ggml_type dst_type, uint8_t * y, float d, float m, const int * q) {
+    const ggml_fp16_t d16 = ggml_fp32_to_fp16(d);
+    const ggml_fp16_t m16 = ggml_fp32_to_fp16(m);
+    memcpy(y + 0, &d16, sizeof(d16));
+    memcpy(y + 2, &m16, sizeof(m16));
+    uint8_t * qs = y + 4;
+    if (dst_type == GGML_TYPE_Q5_1) {
+        uint32_t qh = 0;
+        for (int j = 0; j < 32; ++j) {
+            qh |= (uint32_t) ((q[j] >> 4) & 1) << j;
+        }
+        memcpy(y + 4, &qh, sizeof(qh));
+        qs = y + 8;
+    }
+    for (int j = 0; j < 16; ++j) {
+        qs[j] = (uint8_t) ((q[j] & 0x0F) | ((q[j + 16] & 0x0F) << 4));
+    }
+}
+
+// least squares fit of 32 values to nmax + 1 even levels, from several start ranges
+static void llama_repack_fit_affine(const float * v, int nmax, float & d_best, float & m_best, int * q_best) {
+    static const float shrink[] = { 1.0f, 0.98f, 0.95f, 0.92f, 0.88f };
+
+    const float vmin = *std::min_element(v, v + 32);
+    const float vmax = *std::max_element(v, v + 32);
+
+    d_best = 0.0f;
+    m_best = vmin;
+    std::fill(q_best, q_best + 32, 0);
+    if (!(vmax > vmin)) {
+        return;
+    }
+
+    float best = INFINITY;
+    for (const float s : shrink) {
+        float d = (vmax - vmin)*s/nmax;
+        float m = 0.5f*(vmin + vmax) - 0.5f*(vmax - vmin)*s;
+        for (int it = 0; it < 12; ++it) {
+            const float d16 = llama_repack_fp16(d);
+            const float m16 = llama_repack_fp16(m);
+            if (!(d16 > 0.0f)) {
+                break;
+            }
+            const float id = 1.0f/d16;
+            int   q[32];
+            float err = 0.0f;
+            float sq  = 0.0f;
+            float sv  = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                q[j] = (int) std::min((float) nmax, std::max(0.0f, floorf((v[j] - m16)*id + 0.5f)));
+                const float diff = d16*q[j] + m16 - v[j];
+                err += diff*diff;
+                sq  += q[j];
+                sv  += v[j];
+            }
+            if (err < best) {
+                best   = err;
+                d_best = d16;
+                m_best = m16;
+                std::copy(q, q + 32, q_best);
+            } else if (it > 0) {
+                break;
+            }
+            sq /= 32;
+            sv /= 32;
+            float num = 0.0f;
+            float den = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                num += (q[j] - sq)*(v[j] - sv);
+                den += (q[j] - sq)*(q[j] - sq);
+            }
+            if (!(den > 0.0f) || !(num > 0.0f)) {
+                break;
+            }
+            d = num/den;
+            m = sv - d*sq;
+        }
+    }
+}
+
+// x: nblocks blocks of 256 weights, v: the same weights as floats
+static void llama_repack_blocks(ggml_type src_type, ggml_type dst_type, const uint8_t * x, const float * v, uint8_t * y, int64_t nblocks) {
+    const size_t src_bs = ggml_type_size(src_type);
+    const size_t dst_bs = ggml_type_size(dst_type);
+    GGML_ASSERT(ggml_blck_size(src_type) == 256 && ggml_blck_size(dst_type) == 32);
+
+    const auto fp16_at = [](const uint8_t * p) {
+        ggml_fp16_t h;
+        memcpy(&h, p, sizeof(h));
+        return ggml_fp16_to_fp32(h);
+    };
+
+    for (int64_t ib = 0; ib < nblocks; ++ib, x += src_bs) {
+        for (int i = 0; i < 8; ++i, v += 32, y += dst_bs) {
+            int q[32];
+            float d = 0.0f;
+            float m = 0.0f;
+            if (src_type == GGML_TYPE_Q5_K) {
+                const uint8_t * sc = x + 4;
+                const int ls = i < 4 ? sc[i]     & 63 : (sc[i + 4] & 15) | ((sc[i - 4] >> 6) << 4);
+                const int lm = i < 4 ? sc[i + 4] & 63 : (sc[i + 4] >> 4) | ((sc[i]     >> 6) << 4);
+                d =  fp16_at(x + 0)*ls;
+                m = -fp16_at(x + 2)*lm;
+                for (int j = 0; j < 32; ++j) {
+                    q[j] = d != 0.0f ? std::min(31, std::max(0, (int) lroundf((v[j] - m)/d))) : 0;
+                }
+                llama_repack_write_affine(dst_type, y, d, m, q);
+            } else if (src_type == GGML_TYPE_IQ3_S) {
+                // the values are odd multiples of db, from -15 to 15
+                const float db = fp16_at(x)*(1 + 2*((x[106 + i/2] >> (4*(i%2))) & 15));
+                for (int j = 0; j < 32; ++j) {
+                    q[j] = db != 0.0f ? std::min(15, std::max(0, ((int) lroundf(v[j]/db) + 15)/2)) : 0;
+                }
+                llama_repack_write_affine(dst_type, y, 2*db, -15*db, q);
+            } else if (dst_type == GGML_TYPE_Q8_0) {
+                // IQ4_XS: the values are integers in [-127, 113] times the scale
+                const int ls = ((x[4 + i/2] >> (4*(i%2))) & 15) | (((x[2 + i/4] >> (2*(i%4))) & 3) << 4);
+                d = fabsf(fp16_at(x)*(ls - 32));
+                const ggml_fp16_t d16 = ggml_fp32_to_fp16(d);
+                memcpy(y, &d16, sizeof(d16));
+                for (int j = 0; j < 32; ++j) {
+                    y[2 + j] = (uint8_t) (int8_t) (d != 0.0f ? std::min(127, std::max(-127, (int) lroundf(v[j]/d))) : 0);
+                }
+            } else {
+                llama_repack_fit_affine(v, dst_type == GGML_TYPE_Q5_1 ? 31 : 15, d, m, q);
+                llama_repack_write_affine(dst_type, y, d, m, q);
+            }
+        }
+    }
+}
+
+// adds the squared error of the repack and the squared norm of the source to err and norm
+static void llama_tensor_repack(ggml_type src_type, ggml_type dst_type, const uint8_t * src, const float * f32, uint8_t * dst, int64_t nelements, int nthread, double & err, double & norm) {
+    const int64_t nblocks = nelements/256;
+    const size_t  src_bs  = ggml_type_size(src_type);
+    const size_t  dst_bs  = ggml_type_size(dst_type)*8;
+    GGML_ASSERT(nelements % 256 == 0);
+
+    const int64_t chunk = 1024;
+    std::atomic<int64_t> next(0);
+    std::mutex mutex;
+    auto work = [&]() {
+        std::vector<float> check(chunk*256);
+        double err_cur  = 0.0;
+        double norm_cur = 0.0;
+        for (int64_t ib = next.fetch_add(chunk); ib < nblocks; ib = next.fetch_add(chunk)) {
+            const int64_t n = std::min(chunk, nblocks - ib);
+            const float * v = f32 + ib*256;
+            uint8_t     * y = dst + ib*dst_bs;
+            llama_repack_blocks(src_type, dst_type, src + ib*src_bs, v, y, n);
+            ggml_get_type_traits(dst_type)->to_float(y, check.data(), n*256);
+            for (int64_t j = 0; j < n*256; ++j) {
+                const double diff = (double) check[j] - v[j];
+                err_cur  += diff*diff;
+                norm_cur += (double) v[j]*v[j];
+            }
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        err  += err_cur;
+        norm += norm_cur;
+    };
+
+    std::vector<std::thread> threads;
+    for (int i = 1; i < nthread; ++i) {
+        threads.emplace_back(work);
+    }
+    work();
+    for (auto & t : threads) {
+        t.join();
+    }
 }
 
 // do we allow this tensor to be quantized?
@@ -3935,7 +4123,11 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     throw std::runtime_error(format("requantizing from type %s is disabled", ggml_type_name(tensor->type)));
                 }
 
-                LLAMA_LOG_INFO("converting to %7s ", ggml_type_name(new_type));
+                const bool repack = llama_repack_supported(tensor->type, new_type);
+                double repack_err  = 0.0;
+                double repack_norm = 0.0;
+
+                LLAMA_LOG_INFO("%s %7s ", repack ? "repacking to " : "converting to", ggml_type_name(new_type));
                 fflush(stdout);
 
                 const int64_t n_per_row = tensor->ne[0];
@@ -3975,6 +4167,17 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                         work.resize(nrows_cur*row_size_dst);
                     }
 
+                    if (repack) {
+                        const size_t size_cur = nrows_cur*row_size_dst;
+                        llama_tensor_repack(tensor->type, new_type, (const uint8_t *) src, f32_data, (uint8_t *) work.data(), nelements_cur, nthread, repack_err, repack_norm);
+                        if (!ggml_validate_row_data(new_type, work.data(), size_cur)) {
+                            throw std::runtime_error("quantized data validation failed");
+                        }
+                        fout.write((const char *) work.data(), size_cur);
+                        new_size += size_cur;
+                        continue;
+                    }
+
                     const int64_t nchunk = (nelements_cur + chunk_size - 1)/chunk_size;
                     const int64_t nthread_use = nthread > 1 ? std::max((int64_t)1, std::min((int64_t)nthread, nchunk)) : 1;
 
@@ -3983,7 +4186,11 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     fout.write((const char *) work.data(), size_cur);
                     new_size += size_cur;
                 }
-                LLAMA_LOG_INFO("size = %.2f MiB -> %.2f MiB\n", tensor_size/1024.0/1024.0, new_size/1024.0/1024.0);
+                LLAMA_LOG_INFO("size = %.2f MiB -> %.2f MiB", tensor_size/1024.0/1024.0, new_size/1024.0/1024.0);
+                if (repack) {
+                    LLAMA_LOG_INFO(", relative squared error %.2e", repack_norm > 0.0 ? repack_err/repack_norm : 0.0);
+                }
+                LLAMA_LOG_INFO("\n");
             }
             total_size_org += tensor_size;
             total_size_new += new_size;
