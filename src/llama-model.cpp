@@ -597,6 +597,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_kda_conv1d      ("blk\\.\\d*\\.ssm_conv1d_(q|k|v)\\.weight");
     static const std::regex pattern_kda_gate_b      ("blk\\.\\d*\\.ssm_(f|g)_b\\.weight");
 
+    // engram lookups
+    static const std::regex pattern_engram_kv       ("blk\\.\\d*\\.engram_kv\\.weight");
+    static const std::regex pattern_engram_norm     ("blk\\.\\d*\\.engram_lookup_norm\\.weight");
+
     // LFM2 short convolution
     static const std::regex pattern_shortconv_in    ("blk\\.\\d*\\.shortconv\\.in_proj\\.weight");
     static const std::regex pattern_shortconv_conv  ("blk\\.\\d*\\.shortconv\\.conv\\.weight");
@@ -969,6 +973,18 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
             if (std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down_shexp.weight");
+            }
+        }
+
+        // The projection of the engram lookups split by lookup head: each device multiplies its heads of the mirrored rows and the
+        //   partial sums are reduced. LLAMA_ENGRAM_MIRRORED=1 mirrors it.
+        if (ud->model->arch == LLM_ARCH_HY_V4_FLASH) {
+            static const bool engram_mirrored = getenv("LLAMA_ENGRAM_MIRRORED") != nullptr;
+            if (!engram_mirrored && std::regex_match(tensor_name, pattern_engram_kv)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "engram_kv.weight");
+            }
+            if (!engram_mirrored && std::regex_match(tensor_name, pattern_engram_norm)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "engram_kv.weight");
             }
         }
 
@@ -1574,6 +1590,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             // whole blocks of the weight and of the table, nothing coarser: a head has only 128 columns
             const int64_t g = std::lcm(blck_size, (int64_t) ggml_blck_size(ud->model->per_layer_tok_embd->type));
             return std::vector<int64_t>(segments.size(), g);
+        }
+        if (ud->model->arch == LLM_ARCH_HY_V4_FLASH &&
+                (std::regex_match(tensor_name, pattern_engram_kv) || std::regex_match(tensor_name, pattern_engram_norm))) {
+            // whole lookup heads that make whole blocks: columns of the projection, rows of the norm
+            const int64_t head_dim = hparams.ple_head_dim;
+            const int64_t g        = std::lcm(blck_size, head_dim);
+            return std::vector<int64_t>(segments.size(), std::regex_match(tensor_name, pattern_engram_kv) ? g : g/head_dim);
         }
         // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
         {

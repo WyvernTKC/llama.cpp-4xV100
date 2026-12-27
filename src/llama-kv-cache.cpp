@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -93,7 +94,7 @@ llama_kv_cache::llama_kv_cache(
     const layer_filter_cb & filter_mmap) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
-    attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
+    attn_rot_bufs(no_alloc), kpool_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
     v_cells(*v_cells_impl) {
@@ -537,6 +538,139 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 }
 
+void llama_kv_cache::init_kpool(uint32_t kpool, uint32_t n_key) {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_DSA_KPOOL_CONST");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    static const bool with_keys = [] {
+        const char * env = getenv("LLAMA_DSA_KPOOL_KEYS");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    const int64_t n_pool = get_size()/kpool;
+    if (!enabled || layers.empty() || other || n_stream != 1 || n_pool == 0) {
+        return;
+    }
+
+    this->kpool = kpool;
+
+    // the layers on one buffer type share the lists
+    std::map<ggml_backend_buffer_type_t, std::pair<ggml_tensor *, ggml_tensor *>> lists;
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_keys;
+    for (auto & layer : layers) {
+        const auto buft = ggml_backend_buffer_get_type(layer.k->buffer);
+        if (with_keys) {
+            auto & ctx = ctx_keys[buft];
+            if (!ctx) {
+                ggml_init_params params = { layers.size()*ggml_tensor_overhead(), nullptr, true };
+                ctx.reset(ggml_init(params));
+                if (!ctx) {
+                    throw std::runtime_error("failed to create ggml context for the pool keys");
+                }
+            }
+            layer.kpool_keys = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_key, n_pool);
+            ggml_format_name(layer.kpool_keys, "cache_kpool_keys_l%d", layer.il);
+        }
+        auto & [idxs, pos] = lists[buft];
+        if (!idxs) {
+            ggml_init_params params = { 2*ggml_tensor_overhead(), nullptr, true };
+            ggml_context_ptr ctx { ggml_init(params) };
+            if (!ctx) {
+                throw std::runtime_error("failed to create ggml context for the pool lists");
+            }
+            idxs = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, kpool, n_pool);
+            pos  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_pool);
+            ggml_format_name(idxs, "cache_kpool_idxs_l%d", layer.il);
+            ggml_format_name(pos,  "cache_kpool_pos_l%d",  layer.il);
+
+            auto * buf = kpool_bufs.emplace(std::move(ctx), buft, "pool lists");
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            LLAMA_LOG_INFO("%s: %10s pool list buffer size = %8.2f MiB\n", __func__,
+                    ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+        }
+        layer.kpool_idxs = idxs;
+        layer.kpool_pos  = pos;
+    }
+    for (auto & [buft, ctx] : ctx_keys) {
+        auto * buf = kpool_bufs.emplace(std::move(ctx), buft, "pool keys");
+        if (!kpool_bufs.no_alloc) {
+            ggml_backend_buffer_clear(buf, 0); // the scores of the pools without a key are masked, they must be finite
+        }
+        LLAMA_LOG_INFO("%s: %10s pool key buffer size = %8.2f MiB\n", __func__,
+                ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    if (!kpool_bufs.no_alloc) {
+        std::vector<int32_t> data(kpool*n_pool);
+        for (const auto & [_, list] : lists) {
+            std::iota(data.begin(), data.end(), 0);
+            ggml_backend_tensor_set(list.first, data.data(), 0, ggml_nbytes(list.first));
+            for (int64_t p = 0; p < n_pool; ++p) {
+                data[p] = (int32_t) (kpool*p);
+            }
+            ggml_backend_tensor_set(list.second, data.data(), 0, ggml_nbytes(list.second));
+        }
+    }
+}
+
+bool llama_kv_cache::can_kpool_const(const llama_ubatch & ubatch) const {
+    if (!cells_linear || layers.empty() || layers[0].kpool_idxs == nullptr) {
+        return false;
+    }
+    // the n cells of the sequence hold n positions up to n - 1: they are the cells 0..n - 1, the last one that of the token
+    const uint32_t n = get_n_seq_cells(ubatch);
+    return n > 0 && ubatch.pos[0] == (llama_pos) (n - 1);
+}
+
+bool llama_kv_cache::has_kpool_keys() const {
+    return !layers.empty() && layers[0].kpool_keys != nullptr;
+}
+
+bool llama_kv_cache::can_kpool_keys(const llama_ubatch & ubatch) const {
+    if (!has_kpool_keys() || !can_kpool_const(ubatch)) {
+        return false;
+    }
+    const uint32_t group = ubatch.pos[0]/kpool;
+    return group > 0 && kpool_n_keys + 1 >= group;
+}
+
+void llama_kv_cache::set_kpool_keys(const llama_ubatch & ubatch, bool next) {
+    if (next) {
+        kpool_n_next = ubatch.pos[0]/kpool;
+        return;
+    }
+    // the pools of the graph are those of the constant lists if the cells are 0..n - 1, all of the sequence of the ubatch
+    const auto & cells = v_cells[0];
+    const uint32_t n = cells.get_used();
+    const bool regular = cells_linear && cells.used_max_p1() == n && ubatch.n_seqs_unq == 1 && cells.seq_n_cells(ubatch.seq_id_unq[0]) == n;
+    kpool_n_next = regular ? n/kpool : 0;
+}
+
+ggml_tensor * llama_kv_cache::get_kpool_keys(ggml_context * ctx, int32_t il, uint32_t n_pool) const {
+    ggml_tensor * keys = layers[map_layer_ids.at(il)].kpool_keys;
+    GGML_ASSERT(n_pool <= keys->ne[1]);
+    return ggml_view_3d(ctx, keys, keys->ne[0], 1, n_pool, keys->nb[1], keys->nb[1], 0);
+}
+
+ggml_tensor * llama_kv_cache::cpy_kpool_key(ggml_context * ctx, ggml_tensor * key, ggml_tensor * pool, int32_t il, uint32_t n_pool) const {
+    ggml_tensor * keys = layers[map_layer_ids.at(il)].kpool_keys;
+    GGML_ASSERT(n_pool <= keys->ne[1]);
+    keys = ggml_set_rows(ctx, keys, ggml_reshape_2d(ctx, key, keys->ne[0], 1), pool);
+    return ggml_view_3d(ctx, keys, keys->ne[0], 1, n_pool, keys->nb[1], keys->nb[1], 0);
+}
+
+ggml_tensor * llama_kv_cache::get_kpool_idxs(ggml_context * ctx, int32_t il, uint32_t n_pool) const {
+    ggml_tensor * idxs = layers[map_layer_ids.at(il)].kpool_idxs;
+    GGML_ASSERT(n_pool <= idxs->ne[1]);
+    return ggml_view_2d(ctx, idxs, idxs->ne[0], n_pool, idxs->nb[1], 0);
+}
+
+ggml_tensor * llama_kv_cache::get_kpool_pos(ggml_context * ctx, int32_t il, uint32_t n_pool) const {
+    ggml_tensor * pos = layers[map_layer_ids.at(il)].kpool_pos;
+    GGML_ASSERT(n_pool <= pos->ne[0]);
+    return ggml_view_1d(ctx, pos, n_pool, 0);
+}
+
 void llama_kv_cache::clear(bool data) {
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
@@ -546,6 +680,10 @@ void llama_kv_cache::clear(bool data) {
     // an empty cache: every page gets its statistics again as it fills
     sp_ordered = n_stream == 1;
     sp_dirty   = false;
+
+    cells_linear = n_stream == 1;
+    kpool_n_keys = 0;
+    kpool_n_next = -1;
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
@@ -616,6 +754,11 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
         const uint32_t new_head = cells.seq_rm(seq_id, p0, p1);
 
+        if (new_head != cells.size()) {
+            kpool_n_next = -1;
+            kpool_cut_keys(new_head);
+        }
+
         // If we freed up a slot, set head to it so searching can start there.
         if (new_head != cells.size() && new_head < head) {
             head = new_head;
@@ -646,6 +789,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 head = new_head;
             }
         }
+        kpool_n_keys = 0;
+        kpool_n_next = -1;
     }
 
     return true;
@@ -873,6 +1018,22 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
 }
 
 void llama_kv_cache::sparse_rescan() {
+    kpool_n_keys = 0;
+    kpool_n_next = -1;
+    cells_linear = n_stream == 1;
+    if (cells_linear) {
+        const auto & cells = v_cells[0];
+        const bool planes = hparams.n_pos_per_embd() > 1;
+        const uint32_t i_end = cells.used_max_p1();
+        for (uint32_t i = cells.used_min(); i < i_end && cells_linear; ++i) {
+            if (cells.is_empty(i)) {
+                continue;
+            }
+            const llama_pos p = cells.pos_get(i);
+            cells_linear = p == (llama_pos) i && (!planes || (cells.ext_get(i).x == p && cells.ext_get(i).y == p));
+        }
+    }
+
     sp_ordered = n_stream == 1;
     if (!sp_ordered) {
         return;
@@ -893,6 +1054,25 @@ void llama_kv_cache::sparse_rescan() {
 }
 
 void llama_kv_cache::sparse_track(const slot_info & sinfo, const llama_ubatch & ubatch) {
+    // cells that were removed leave no trace: an empty cache is linear again
+    cells_linear = n_stream == 1 && sinfo.n_stream() == 1 && sinfo.size() == ubatch.n_tokens &&
+        (hparams.n_pos_per_embd() == 1 || ubatch.is_pos_2d()) && (cells_linear || v_cells[0].get_used() == 0);
+    const uint32_t n_planes = std::min(ubatch.n_pos, 3u);
+    for (uint32_t i = 0; i < ubatch.n_tokens && cells_linear; ++i) {
+        for (uint32_t j = 0; j < n_planes; ++j) {
+            cells_linear = cells_linear && ubatch.pos[j*ubatch.n_tokens + i] == (llama_pos) sinfo.idxs[0][i];
+        }
+    }
+    if (kpool_n_next >= 0) {
+        kpool_n_keys = kpool_n_next;
+        kpool_n_next = -1;
+    }
+    for (const auto & idxs : sinfo.idxs) {
+        for (const uint32_t idx : idxs) {
+            kpool_cut_keys(idx);
+        }
+    }
+
     if (!sp_ordered) {
         return;
     }
@@ -944,8 +1124,10 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
     auto ret = ctxs_bufs.memory_breakdown();
 
-    for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
-        ret[buft] += size;
+    for (const auto * bufs : { &attn_rot_bufs, &kpool_bufs }) {
+        for (const auto & [buft, size] : bufs->memory_breakdown()) {
+            ret[buft] += size;
+        }
     }
 
     return ret;
@@ -2779,9 +2961,30 @@ void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch 
 void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const {
     GGML_ASSERT(n_stream == 1 && "TODO: support multiple streams");
-    GGML_ASSERT(pool_idxs->ne[0] == kpool && tail_idxs->ne[0] == kpool);
+    GGML_ASSERT(tail_idxs->ne[0] == kpool);
     GGML_ASSERT(pool_mask->type == GGML_TYPE_F16);
     GGML_ASSERT(sinfo.idxs.size() == 1 && sinfo.idxs[0].size() == ubatch->n_tokens);
+
+    if (pool_idxs == nullptr) {
+        // the graph reads the constant lists
+        GGML_ASSERT(can_kpool_const(*ubatch) && sinfo.idxs[0][0] == (uint32_t) ubatch->pos[0]);
+        const uint32_t own    = sinfo.idxs[0][0];
+        const uint32_t group  = own/kpool; // the token's own pool
+        const uint32_t n_pool = pool_mask->ne[0];
+        GGML_ASSERT(n_kv <= kpool*n_pool && ggml_nrows(pool_mask) == 1);
+
+        std::vector<int32_t> tail(kpool);
+        for (uint32_t m = 0; m < kpool; ++m) {
+            tail[m] = (int32_t) std::min(group*kpool + m, own);
+        }
+        std::vector<ggml_fp16_t> mask(n_pool, ggml_fp32_to_fp16(-INFINITY));
+        std::fill(mask.begin(), mask.begin() + group, ggml_fp32_to_fp16(0.0f));
+
+        ggml_backend_tensor_set(tail_idxs, tail.data(), 0, ggml_nbytes(tail_idxs));
+        ggml_backend_tensor_set(pool_mask, mask.data(), 0, ggml_nbytes(pool_mask));
+        return;
+    }
+    GGML_ASSERT(pool_idxs->ne[0] == kpool);
 
     const auto & cells = v_cells[0];
 
@@ -2789,6 +2992,56 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
     const int64_t  n_pool   = pool_idxs->ne[1];
     const uint32_t n_planes = hparams.n_pos_per_embd();
     GGML_ASSERT(pool_mask->ne[0] == n_pool && pool_pos->ne[0] == n_pool*n_planes && n_kv <= cells.size());
+
+    // the pooled key is rotated at the position of its first member, the M-RoPE planes are t, y, x, t
+    const auto set_pool_pos = [&](int32_t * data, size_t k, int32_t cell) {
+        const llama_pos t = cells.pos_get(cell);
+        data[k] = t;
+        if (n_planes == 4) {
+            const auto & e = cells.ext_get(cell);
+            data[1*n_pool + k] = e.y;
+            data[2*n_pool + k] = e.x;
+            data[3*n_pool + k] = t;
+        }
+    };
+
+    // the next token of a lone sequence: its pools are the groups of its cells in order, no other sequence to look at.
+    // LLAMA_DSA_KPOOL_NEXT=0 takes the general path
+    static const bool next_enabled = [] {
+        const char * env = getenv("LLAMA_DSA_KPOOL_NEXT");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    const uint32_t n_seq_cells = next_enabled && ubatch->n_seqs_unq == 1 ? get_n_seq_cells(*ubatch) : 0;
+    bool host = true; // the lists grow with the context: they are written in place
+    for (const ggml_tensor * t : { pool_idxs, pool_pos, pool_mask, tail_idxs }) {
+        host = host && ggml_backend_buffer_is_host(t->buffer);
+    }
+    if (host && n_seq_cells > 0 && (int64_t) n_seq_cells <= kpool*n_pool) {
+        int32_t * idxs = (int32_t *) pool_idxs->data;
+        cells.get_seq_cells({ { { ubatch->seq_id[0][0] }, 0 } }, idxs, kpool*n_pool);
+
+        const uint32_t own = sinfo.idxs[0][0];
+        if (idxs[n_seq_cells - 1] == (int32_t) own) {
+            const uint32_t n_full = n_seq_cells/kpool;       // complete pools, the token's own may be one
+            const uint32_t group  = (n_seq_cells - 1)/kpool; // the token's own pool
+
+            int32_t * tail = (int32_t *) tail_idxs->data;
+            std::fill(tail, tail + kpool, (int32_t) own);
+            std::copy(idxs + group*kpool, idxs + n_seq_cells, tail);
+            std::fill(idxs + n_full*kpool, idxs + kpool*n_pool, 0);
+
+            int32_t * pos = (int32_t *) pool_pos->data;
+            std::fill(pos, pos + n_pool*n_planes, 0);
+            for (uint32_t k = 0; k < n_full; ++k) {
+                set_pool_pos(pos, k, idxs[k*kpool]);
+            }
+
+            ggml_fp16_t * mask = (ggml_fp16_t *) pool_mask->data;
+            std::fill(mask, mask + group, ggml_fp32_to_fp16(0.0f));
+            std::fill(mask + group, mask + n_pool, ggml_fp32_to_fp16(-INFINITY));
+            return;
+        }
+    }
 
     // one pool per kpool consecutive tokens of each sequence of the ubatch, in sequence order
     // the order is the position, then the cell: the tokens of an image share their position with M-RoPE
@@ -2853,17 +3106,9 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
     std::vector<int32_t> pool_idxs_data(kpool*n_pool, 0);
     std::copy(idxs.begin(), idxs.end(), pool_idxs_data.begin());
 
-    // the pooled key is rotated at the position of its first member, the M-RoPE planes are t, y, x, t
     std::vector<int32_t> pool_pos_data(n_pool*n_planes, 0);
     for (size_t k = 0; k < first.size(); ++k) {
-        const llama_pos t = cells.pos_get(first[k]);
-        pool_pos_data[k] = t;
-        if (n_planes == 4) {
-            const auto & e = cells.ext_get(first[k]);
-            pool_pos_data[1*n_pool + k] = e.y;
-            pool_pos_data[2*n_pool + k] = e.x;
-            pool_pos_data[3*n_pool + k] = t;
-        }
+        set_pool_pos(pool_pos_data.data(), k, first[k]);
     }
 
     std::vector<ggml_fp16_t> pool_mask_data(n_pool*n_tokens, ggml_fp32_to_fp16(-INFINITY));
@@ -2894,6 +3139,17 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
     ggml_backend_tensor_set(pool_pos,  pool_pos_data.data(),  0, ggml_nbytes(pool_pos));
     ggml_backend_tensor_set(pool_mask, pool_mask_data.data(), 0, ggml_nbytes(pool_mask));
     ggml_backend_tensor_set(tail_idxs, tail_idxs_data.data(), 0, ggml_nbytes(tail_idxs));
+}
+
+uint32_t llama_kv_cache::get_n_seq_cells(const llama_ubatch & ubatch) const {
+    if (n_stream != 1 || ubatch.n_tokens != 1 || ubatch.token == nullptr) {
+        return 0;
+    }
+    const auto & cells = v_cells[0];
+    const llama_seq_id seq_id = ubatch.seq_id[0][0];
+
+    // the ubatch is in the cells already
+    return cells.seq_pos_max(seq_id) == ubatch.pos[0] ? cells.seq_n_cells(seq_id) : 0;
 }
 
 bool llama_kv_cache::has_cell_ext() const {
@@ -4281,6 +4537,42 @@ void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama
 void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         const llama_ubatch * ubatch, uint32_t kpool) const {
     kv->set_input_kpool(pool_idxs, pool_pos, pool_mask, tail_idxs, ubatch, sinfos[i_cur], kpool, n_kv);
+}
+
+uint32_t llama_kv_cache_context::get_n_seq_cells(const llama_ubatch & ubatch) const {
+    return kv->get_n_seq_cells(ubatch);
+}
+
+bool llama_kv_cache_context::can_kpool_const(const llama_ubatch & ubatch, uint32_t kpool) const {
+    return n_kv % kpool == 0 && kv->can_kpool_const(ubatch);
+}
+
+bool llama_kv_cache_context::has_kpool_keys() const {
+    return kv->has_kpool_keys();
+}
+
+bool llama_kv_cache_context::can_kpool_keys(const llama_ubatch & ubatch) const {
+    return kv->can_kpool_keys(ubatch);
+}
+
+void llama_kv_cache_context::set_kpool_keys(const llama_ubatch & ubatch, bool next) const {
+    kv->set_kpool_keys(ubatch, next);
+}
+
+ggml_tensor * llama_kv_cache_context::get_kpool_keys(ggml_context * ctx, int32_t il, uint32_t n_pool) const {
+    return kv->get_kpool_keys(ctx, il, n_pool);
+}
+
+ggml_tensor * llama_kv_cache_context::cpy_kpool_key(ggml_context * ctx, ggml_tensor * key, ggml_tensor * pool, int32_t il, uint32_t n_pool) const {
+    return kv->cpy_kpool_key(ctx, key, pool, il, n_pool);
+}
+
+ggml_tensor * llama_kv_cache_context::get_kpool_idxs(ggml_context * ctx, int32_t il, uint32_t n_pool) const {
+    return kv->get_kpool_idxs(ctx, il, n_pool);
+}
+
+ggml_tensor * llama_kv_cache_context::get_kpool_pos(ggml_context * ctx, int32_t il, uint32_t n_pool) const {
+    return kv->get_kpool_pos(ctx, il, n_pool);
 }
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {

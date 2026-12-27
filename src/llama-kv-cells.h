@@ -510,6 +510,24 @@ public:
                     GGML_ASSERT(sp.size() <= (size_t) n_per_seq);
                     const auto & bits = seq_bits[seq_id];
                     for (uint32_t w = 0; w < n_words; ++w) {
+                        // 64 cells in a row at positions in a row
+                        if (bits[w] == ~uint64_t(0)) {
+                            const int32_t     i0 = 64*w;
+                            const llama_pos * p  = pos.data() + i0;
+                            int32_t         * d  = dst + (p[0] - base);
+                            int32_t taken = 0;
+                            if (p[0] <= sp.rbegin()->first - 63) {
+                                for (int32_t k = 0; k < 64; ++k) {
+                                    taken |= (p[k] - p[0] - k) | (d[k] + 1);
+                                }
+                                if (taken == 0) {
+                                    for (int32_t k = 0; k < 64; ++k) {
+                                        d[k] = i0 + k;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         for (uint64_t b = bits[w]; b != 0; b &= b - 1) {
                             const int32_t i = 64*w + ctz64(b);
                             const int32_t j = pos[i] - base;

@@ -5400,6 +5400,12 @@ llm_graph_input_attn_k_dsa_iswa * llm_graph_context::build_attn_inp_k_dsa_iswa()
 
     inp_swa->self_attn_mask.raw = build_attn_inp_kq_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
 
+    // the KV ranges of the mask rows, as for build_attn_inp_kv_iswa
+    inp_swa->self_attn_mask.ranges = build_attn_inp_kq_ranges(ctx0, inp_swa->self_attn_mask, cparams);
+    if (inp_swa->self_attn_mask.ranges) {
+        res->kq_ranges[inp_swa->self_attn_mask.raw] = { inp_swa->self_attn_mask.ranges, kq_ranges_n_visible_max(hparams) };
+    }
+
     auto inp = std::make_unique<llm_graph_input_attn_k_dsa_iswa>(std::move(inp_dsa), std::move(inp_swa), mctx_cur);
 
     return (llm_graph_input_attn_k_dsa_iswa *) res->add_input(std::move(inp));

@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <algorithm>
 #include <memory>
 #include <set>
 #include <unordered_map>
@@ -295,6 +296,25 @@ public:
     //   tail_idxs [kpool, n_tokens]        I32: cells of the token's own pool, the token's cell for the members it does not have yet
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
+    // the cells of the sequence of a single text token at its end, with that of the token, 0 for any other ubatch
+    uint32_t get_n_seq_cells(const llama_ubatch & ubatch) const;
+
+    // While cell i holds position i of a text, the members of pool p are the cells kpool*p.. and its position is kpool*p: constants
+    //   on the device of each layer, for a graph of one token. As inputs they grow with the context, and every token copies them.
+    //   set_input_kpool then takes nullptr for pool_idxs and pool_pos. LLAMA_DSA_KPOOL_CONST=0 turns it off
+    // The key of a complete pool stays the same too: F32 rows of n_key values next to the lists, written by the graphs that compute all
+    //   pools. kpool_n_keys says how many pools from the first on have theirs. LLAMA_DSA_KPOOL_KEYS=0 turns it off
+    void init_kpool(uint32_t kpool, uint32_t n_key);
+    bool can_kpool_const(const llama_ubatch & ubatch) const;
+    bool has_kpool_keys() const;
+    // the pools before that of the token have their keys, except perhaps the last one
+    bool can_kpool_keys(const llama_ubatch & ubatch) const;
+    // the graph of the ubatch writes the keys of all its pools, or (next) that of the last pool before the token's own
+    void set_kpool_keys(const llama_ubatch & ubatch, bool next);
+    ggml_tensor * get_kpool_keys(ggml_context * ctx, int32_t il, uint32_t n_pool) const; // F32 [n_key, 1, n_pool]
+    ggml_tensor * cpy_kpool_key (ggml_context * ctx, ggml_tensor * key, ggml_tensor * pool, int32_t il, uint32_t n_pool) const; // all keys
+    ggml_tensor * get_kpool_idxs(ggml_context * ctx, int32_t il, uint32_t n_pool) const; // I32 [kpool, n_pool]
+    ggml_tensor * get_kpool_pos (ggml_context * ctx, int32_t il, uint32_t n_pool) const; // I32 [n_pool]
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
     // the inputs of a mask built by ggml_kq_mask: per stream the position of each cell its sequence sees (-1 for the
@@ -343,6 +363,11 @@ private:
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
 
+        // see init_kpool
+        ggml_tensor * kpool_idxs = nullptr;
+        ggml_tensor * kpool_pos  = nullptr;
+        ggml_tensor * kpool_keys = nullptr;
+
         // page statistics for page-sparse decode (LLAMA_SPARSE_DECODE_STATS): [mean, var, max, min] of K per page of 64 cells
         ggml_tensor * ps = nullptr; // [4*n_embd_head_k, n_head_kv, kv_size/64]
     };
@@ -355,7 +380,15 @@ private:
     // page-sparse decode, see sparse_ordered()
     bool sp_ordered = true;
     bool sp_dirty   = false;
+    // every used cell i holds position i, in all planes of M-RoPE. Tracked like sp_ordered, for any sequences
+    bool cells_linear = true;
     void sparse_rescan();
+
+    uint32_t kpool        = 0;
+    uint32_t kpool_n_keys = 0;
+    int32_t  kpool_n_next = -1; // the count after the last graph if it did not fail: taken by the next ubatch, dropped if tokens are removed first
+    // the cells from i on change
+    void kpool_cut_keys(uint32_t i) { kpool_n_keys = kpool > 0 ? std::min(kpool_n_keys, i/kpool) : 0; }
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
@@ -379,6 +412,7 @@ private:
 
     // keep constants separate from mutable KV buffers
     llama_memory_bufs attn_rot_bufs;
+    llama_memory_bufs kpool_bufs;
 
     void init_rotation(const char * name_tag);
 
@@ -568,6 +602,15 @@ public:
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;
+    uint32_t get_n_seq_cells(const llama_ubatch & ubatch) const;
+    bool can_kpool_const(const llama_ubatch & ubatch, uint32_t kpool) const;
+    bool has_kpool_keys() const;
+    bool can_kpool_keys(const llama_ubatch & ubatch) const;
+    void set_kpool_keys(const llama_ubatch & ubatch, bool next) const;
+    ggml_tensor * get_kpool_keys(ggml_context * ctx, int32_t il, uint32_t n_pool) const;
+    ggml_tensor * cpy_kpool_key (ggml_context * ctx, ggml_tensor * key, ggml_tensor * pool, int32_t il, uint32_t n_pool) const;
+    ggml_tensor * get_kpool_idxs(ggml_context * ctx, int32_t il, uint32_t n_pool) const;
+    ggml_tensor * get_kpool_pos (ggml_context * ctx, int32_t il, uint32_t n_pool) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
     // the rows of a mask built by ggml_kq_mask_prefix, I32 [n_desc, n_tokens/n_stream, 1, n_stream]

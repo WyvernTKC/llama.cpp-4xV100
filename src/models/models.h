@@ -2820,11 +2820,18 @@ struct llama_model_hy_v4_flash : public llama_model_base {
                 ggml_tensor * cur,
                 int il) const;
 
+        // the keys and the value of an engram from its looked-up rows
+        ggml_tensor * build_engram_kv(
+                const llama_model & model,
+                ggml_tensor * rows,
+                ggml_tensor * valid,
+                int il) const;
+
         // Engram adds its delta to the hc streams before the attention
         ggml_tensor * build_engram(
                 const llama_model & model,
                 ggml_tensor * x,
-                ggml_tensor * rows,
+                ggml_tensor * kv,
                 ggml_tensor * valid,
                 int il) const;
     };

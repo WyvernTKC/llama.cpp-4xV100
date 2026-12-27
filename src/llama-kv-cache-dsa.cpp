@@ -64,6 +64,10 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
             model, no_alloc, hparams_lid, type_k, type_v,
             v_trans, offload, unified, kv_size, n_seq_max,
             n_swa, swa_type, nullptr, filter_lid, nullptr, nullptr, "", true);
+
+    if (model.hparams.indexer_kpool > 0) {
+        kv_lid->init_kpool(model.hparams.indexer_kpool, model.hparams.indexer_head_size);
+    }
 }
 
 void llama_kv_cache_dsa::clear(bool data) {

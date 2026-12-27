@@ -50,6 +50,32 @@ int main() {
         GGML_ASSERT(rows == expected);
     }
 
+    // long runs of cells: in order, two halves swapped, a pair swapped inside a word, a gap with a repeated position
+    for (int variant = 0; variant < 4; ++variant) {
+        const int32_t n = 333;
+        llama_kv_cells cells;
+        cells.resize(512);
+        std::vector<std::pair<llama_pos, int32_t>> order;
+        for (int32_t i = 0; i < n; ++i) {
+            llama_pos pos = 7 + i;
+            if (variant == 1) {
+                pos = 7 + (i + 160) % n;
+            } else if (variant == 2 && (i == 100 || i == 101)) {
+                pos = 7 + 201 - i;
+            } else if (variant == 3 && i == 200) {
+                pos = 7 + 70;
+            }
+            cells.pos_set(i, pos);
+            cells.seq_add(i, 0);
+            order.push_back({ pos, i });
+        }
+        std::sort(order.begin(), order.end());
+        std::vector<int32_t> rows(400), expected(400, -1);
+        std::transform(order.begin(), order.end(), expected.begin(), [](const auto & o) { return o.second; });
+        cells.get_seq_cells({ { { 0 }, 0 } }, rows.data(), rows.size());
+        GGML_ASSERT(rows == expected);
+    }
+
     llama_backend_init();
 
     {
@@ -268,6 +294,86 @@ int main() {
             GGML_ASSERT(kv.seq_pos_max(0) == pos && kv.seq_pos_max(1) == pos);
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
             GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
+        }
+    }
+
+    // the keys of the pools of 4 tokens that the cache has (init_kpool): a graph of one token reads them instead of computing all
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 64, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        kv.init_kpool(4, 8);
+
+        enum result { DONE, FAILED, NO_KEYS };
+        // the tokens p0.. of one ubatch: whether its graph reads the keys. NO_KEYS: a graph without pools
+        auto decode = [&](llama_pos p0, uint32_t n, result res = DONE) {
+            llama_seq_id seq_id = 0;
+            std::vector<llama_token>    token(n, 1);
+            std::vector<llama_pos>      pos(n);
+            std::vector<int32_t>        n_seq_id(n, 1);
+            std::vector<llama_seq_id *> seq_ids(n, &seq_id);
+            std::iota(pos.begin(), pos.end(), p0);
+
+            llama_ubatch ubatch = {};
+            ubatch.n_tokens     = n;
+            ubatch.n_seq_tokens = n;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = token.data();
+            ubatch.pos          = pos.data();
+            ubatch.n_seq_id     = n_seq_id.data();
+            ubatch.seq_id       = seq_ids.data();
+            ubatch.seq_id_unq   = &seq_id;
+
+            const auto sinfo = kv.find_slot(ubatch, false);
+            GGML_ASSERT(!sinfo.empty() && sinfo.head() == (uint32_t) p0);
+            kv.sparse_track(sinfo, ubatch);
+            kv.apply_ubatch(sinfo, ubatch);
+            const bool cached = n == 1 && kv.can_kpool_keys(ubatch);
+            if (res != NO_KEYS) {
+                kv.set_kpool_keys(ubatch, cached);
+            }
+            if (res == FAILED) {
+                kv.seq_rm(0, p0, -1);
+            }
+            return cached;
+        };
+
+        if (kv.has_kpool_keys()) {
+            // the first graph with keys fails: there are none
+            decode(0, 16, NO_KEYS);
+            decode(16, 16, FAILED);
+            GGML_ASSERT(!decode(16, 1));
+            for (llama_pos p = 17; p < 26; ++p) {
+                GGML_ASSERT(decode(p, 1));
+            }
+            // one that adds a key fails
+            GGML_ASSERT(decode(26, 1, FAILED));
+            GGML_ASSERT(decode(26, 1, FAILED));
+            GGML_ASSERT(decode(26, 1));
+
+            // tokens removed inside a pool, and other ones in their place
+            GGML_ASSERT(kv.seq_rm(0, 14, -1));
+            GGML_ASSERT(decode(14, 1));
+            decode(15, 9);
+            GGML_ASSERT(decode(24, 1));
+
+            // the sequence operations drop the keys, a graph of one token computes all of them again
+            kv.seq_keep(0);
+            GGML_ASSERT(!decode(25, 1, FAILED));
+            GGML_ASSERT(!decode(25, 1));
+            GGML_ASSERT(decode(26, 1));
+
+            // positions unlike the cells
+            kv.seq_add(0, 0, -1, 3);
+            GGML_ASSERT(kv.seq_rm(0, -1, -1));
+            decode(0, 9);
+            GGML_ASSERT(decode(9, 1));
+            kv.clear(false);
+            GGML_ASSERT(!decode(0, 1));
         }
     }
 
