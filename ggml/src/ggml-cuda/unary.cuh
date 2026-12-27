@@ -110,6 +110,9 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
 
+// x[i] *= sigmoid(g[i]) of n values, with the q8_1 copy of the result if q8 is given (n a multiple of MATRIX_ROW_PADDING)
+void ggml_cuda_op_sigmoid_gate(ggml_backend_cuda_context & ctx, const float * g, float * x, int64_t n, block_q8_1 * q8);
+
 // CONT of a strided view, unary, mul: the gated kernel reads the view (the attention output gate of qwen35)
 bool ggml_cuda_should_fuse_cont_unary_mul(const ggml_tensor * cont, const ggml_tensor * unary, const ggml_tensor * mul);
 void ggml_cuda_op_cont_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * cont, ggml_tensor * unary, ggml_tensor * mul);

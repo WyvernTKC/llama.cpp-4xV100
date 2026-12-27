@@ -548,12 +548,17 @@ static void top_k_radix_small_cuda(const float * src, int * dst, int ncols, int 
 //   the instructions it issues, so the warp sums go through shuffles and the atomics and stores have no branches. The
 //   indices and their order are the same as those of top_k_radix_cuda: the keys above the k-th first, then the first
 //   rank keys equal to it, each in column order.
-template<int BLOCK_SIZE, int NPER>
+// LISTS (one row): a pick is stored as its n_list values of list, and n_tail values of tail follow the last one.
+template<int BLOCK_SIZE, int NPER, bool LISTS = false>
 static __global__ void __launch_bounds__(BLOCK_SIZE, 1) top_k_radix_wide(
         const float * __restrict__ src,
         int * __restrict__ dst,
         int ncols,
-        int k) {
+        int k,
+        const int * __restrict__ list,
+        int n_list,
+        const int * __restrict__ tail,
+        int n_tail) {
     constexpr int RADIX_BITS      = 11;
     constexpr int NBINS           = 1 << RADIX_BITS;
     constexpr int BINS_PER_THREAD = NBINS / BLOCK_SIZE;
@@ -713,19 +718,33 @@ static __global__ void __launch_bounds__(BLOCK_SIZE, 1) top_k_radix_wide(
             const bool g = i < n && key[i] >  prefix;
             const bool e = i < n && key[i] == prefix;
             if (g || (e && n_equal < rank)) {
-                row_dst[g ? n_greater : k - rank + n_equal] = col0 + i;
+                const int place = g ? n_greater : k - rank + n_equal;
+                if constexpr (LISTS) {
+                    for (int j = 0; j < n_list; ++j) {
+                        row_dst[place*n_list + j] = list[(col0 + i)*n_list + j];
+                    }
+                } else {
+                    row_dst[place] = col0 + i;
+                }
             }
             n_greater += g;
             n_equal   += e;
         }
     }
+    if constexpr (LISTS) {
+        for (int j = tid; j < n_tail; j += BLOCK_SIZE) {
+            row_dst[k*n_list + j] = tail[j];
+        }
+    }
 }
 
 // false: not taken
-static bool top_k_radix_wide_cuda(const float * src, int * dst, int ncols, int nrows, int k, cudaStream_t stream) {
+template <bool LISTS = false>
+static bool top_k_radix_wide_cuda(const float * src, int * dst, int ncols, int nrows, int k, cudaStream_t stream,
+        const int * list = nullptr, int n_list = 0, const int * tail = nullptr, int n_tail = 0) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     // not measured there
-    GGML_UNUSED_VARS(src, dst, ncols, nrows, k, stream);
+    GGML_UNUSED_VARS(src, dst, ncols, nrows, k, stream, list, n_list, tail, n_tail);
     return false;
 #else
     constexpr int BLOCK_SIZE = 1024;
@@ -741,20 +760,20 @@ static bool top_k_radix_wide_cuda(const float * src, int * dst, int ncols, int n
     }
     const int nper = (ncols + BLOCK_SIZE - 1) / BLOCK_SIZE;
     auto launch = [&](auto kernel) {
-        kernel<<<nrows, BLOCK_SIZE, 0, stream>>>(src, dst, ncols, k);
+        kernel<<<nrows, BLOCK_SIZE, 0, stream>>>(src, dst, ncols, k, list, n_list, tail, n_tail);
     };
     if (nper <= 4) {
-        launch(top_k_radix_wide<BLOCK_SIZE, 4>);
+        launch(top_k_radix_wide<BLOCK_SIZE, 4, LISTS>);
     } else if (nper <= 8) {
-        launch(top_k_radix_wide<BLOCK_SIZE, 8>);
+        launch(top_k_radix_wide<BLOCK_SIZE, 8, LISTS>);
     } else if (nper <= 12) {
-        launch(top_k_radix_wide<BLOCK_SIZE, 12>);
+        launch(top_k_radix_wide<BLOCK_SIZE, 12, LISTS>);
     } else if (nper <= 16) {
-        launch(top_k_radix_wide<BLOCK_SIZE, 16>);
+        launch(top_k_radix_wide<BLOCK_SIZE, 16, LISTS>);
     } else if (nper <= 24) {
-        launch(top_k_radix_wide<BLOCK_SIZE, 24>);
+        launch(top_k_radix_wide<BLOCK_SIZE, 24, LISTS>);
     } else {
-        launch(top_k_radix_wide<BLOCK_SIZE, 32>);
+        launch(top_k_radix_wide<BLOCK_SIZE, 32, LISTS>);
     }
     return true;
 #endif
@@ -967,6 +986,21 @@ static void top_k_argsort_cuda(
         src += (size_t) ncols * iter_nrows;
         dst += (size_t) k     * iter_nrows;
     }
+}
+
+bool ggml_cuda_op_top_k_list(ggml_backend_cuda_context & ctx, const ggml_tensor * top_k, const ggml_tensor * list, const ggml_tensor * tail, ggml_tensor * dst) {
+#if defined(GGML_CUDA_USE_CUB) && !defined(CUB_TOP_K_AVAILABLE)
+    const ggml_tensor * src = top_k->src[0];
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && ggml_is_contiguous(src) && ggml_nrows(src) == 1);
+    GGML_ASSERT(ggml_nelements(dst) == top_k->ne[0]*list->ne[0] + ggml_nelements(tail));
+    const bool ok = top_k_radix_wide_cuda<true>((const float *) src->data, (int *) dst->data, src->ne[0], 1, top_k->ne[0], ctx.stream(),
+        (const int *) list->data, list->ne[0], (const int *) tail->data, ggml_nelements(tail));
+    CUDA_CHECK(cudaGetLastError());
+    return ok;
+#else
+    GGML_UNUSED_VARS(ctx, top_k, list, tail, dst);
+    return false;
+#endif
 }
 
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

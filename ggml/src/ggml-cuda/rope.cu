@@ -8,43 +8,7 @@
 #include "ggml-cuda/common-math.cuh"
 #include "ggml.h"
 #include "rope.cuh"
-
-struct rope_corr_dims {
-    float v[2];
-};
-
-
-struct mrope_sections {
-    int v[4];
-};
-
-static __device__ float rope_yarn_ramp(const float low, const float high, const int i0) {
-    const float y = (i0 / 2 - low) / max(0.001f, high - low);
-    return 1.0f - min(1.0f, max(0.0f, y));
-}
-
-// YaRN algorithm based on LlamaYaRNScaledRotaryEmbedding.py from https://github.com/jquesnelle/yarn
-// MIT licensed. Copyright (c) 2023 Jeffrey Quesnelle and Bowen Peng.
-template<bool forward>
-static __device__ void rope_yarn(
-        const float theta_extrap, const float freq_scale, const rope_corr_dims corr_dims, const int64_t i0, const float ext_factor,
-        float mscale, float & cos_theta, float & sin_theta) {
-    // Get n-d rotational scaling corrected for extrapolation
-    float theta_interp = freq_scale * theta_extrap;
-    float theta = theta_interp;
-    if (ext_factor != 0.0f) {
-        float ramp_mix = rope_yarn_ramp(corr_dims.v[0], corr_dims.v[1], i0) * ext_factor;
-        theta = theta_interp * (1 - ramp_mix) + theta_extrap * ramp_mix;
-
-        // Get n-d magnitude scaling corrected for interpolation
-        mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
-    }
-    cos_theta = cosf(theta) * mscale;
-    sin_theta = sinf(theta) * mscale;
-    if (!forward) {
-        sin_theta *= -1.0f;
-    }
-}
+#include "rope-mla.cuh"
 
 template <bool forward, bool has_ff, typename T, typename D>
 static __global__ void rope_norm(const T *            x,
@@ -203,39 +167,6 @@ static __global__ void rope_neox(const T *            x,
 
     dst[idst + n_offs/2 + 0]          = ggml_cuda_cast<D>(x0 * cos_theta - x1 * sin_theta);
     dst[idst + n_offs/2 + n_dims / 2] = ggml_cuda_cast<D>(x0 * sin_theta + x1 * cos_theta);
-}
-
-// the angle of rotated channel pair iw/2 of token i2, from the position of the section the pair belongs to
-static __device__ __forceinline__ float rope_multi_theta_base(
-        const int32_t * pos, const int i2, const int ne02, const int iw, const float theta_scale,
-        const mrope_sections sections, const bool is_imrope) {
-    const int sect_dims = sections.v[0] + sections.v[1] + sections.v[2] + sections.v[3];
-    const int sec_w = sections.v[1] + sections.v[0];
-    const int sector = (iw / 2) % sect_dims;
-
-    float theta_base = 0.0;
-    if (is_imrope) {
-        if (sector % 3 == 1 && sector < 3 * sections.v[1]) {         // h
-            theta_base = pos[i2 + ne02 * 1] * powf(theta_scale, iw / 2.0f);
-        } else if (sector % 3 == 2 && sector < 3 * sections.v[2]) {  // w
-            theta_base = pos[i2 + ne02 * 2] * powf(theta_scale, iw / 2.0f);
-        } else if (sector % 3 == 0 && sector < 3 * sections.v[0]) {  // t
-            theta_base = pos[i2] * powf(theta_scale, iw / 2.0f);
-        } else {
-            theta_base = pos[i2 + ne02 * 3] * powf(theta_scale, iw / 2.0f);
-        }
-    } else {
-        if (sector < sections.v[0]) {
-            theta_base = pos[i2] * powf(theta_scale, iw / 2.0f);
-        } else if (sector >= sections.v[0] && sector < sec_w) {
-            theta_base = pos[i2 + ne02 * 1] * powf(theta_scale, iw / 2.0f);
-        } else if (sector >= sec_w && sector < sec_w + sections.v[2]) {
-            theta_base = pos[i2 + ne02 * 2] * powf(theta_scale, iw / 2.0f);
-        } else if (sector >= sec_w + sections.v[2]) {
-            theta_base = pos[i2 + ne02 * 3] * powf(theta_scale, iw / 2.0f);
-        }
-    }
-    return theta_base;
 }
 
 template <bool forward, bool has_ff, typename T, typename D>
@@ -1544,36 +1475,341 @@ void ggml_cuda_op_get_rows_mean_norm_rope_fused(ggml_backend_cuda_context & ctx,
         freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections, mode == GGML_ROPE_TYPE_IMROPE);
 }
 
-// MLA (deepseek2-style latent attention, build_attn with v_mla): the rope parameters of a ROPE node, as the rope kernels
-//   take them
-struct mla_rope_params {
-    const int32_t * pos;
-    const float *   freq_factors;
-    float           freq_scale, ext_factor, attn_factor, theta_scale;
-    rope_corr_dims  corr_dims;
-    bool            is_neox;
-    int             n_dims;
-};
+static constexpr int KPOOL_KEYS_MEMBERS = 4;
 
-static mla_rope_params mla_rope_params_of(const ggml_tensor * rope) {
-    mla_rope_params p = {};
-    const int   n_dims     = ((const int32_t *) rope->op_params)[1];
-    const int   mode       = ((const int32_t *) rope->op_params)[2];
-    const int   n_ctx_orig = ((const int32_t *) rope->op_params)[4];
-    float freq_base = 0.0f, beta_fast = 0.0f, beta_slow = 0.0f;
-    memcpy(&freq_base,     (const int32_t *) rope->op_params +  5, sizeof(float));
-    memcpy(&p.freq_scale,  (const int32_t *) rope->op_params +  6, sizeof(float));
-    memcpy(&p.ext_factor,  (const int32_t *) rope->op_params +  7, sizeof(float));
-    memcpy(&p.attn_factor, (const int32_t *) rope->op_params +  8, sizeof(float));
-    memcpy(&beta_fast,     (const int32_t *) rope->op_params +  9, sizeof(float));
-    memcpy(&beta_slow,     (const int32_t *) rope->op_params + 10, sizeof(float));
-    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(rope), p.corr_dims.v);
-    p.pos          = (const int32_t *) rope->src[1]->data;
-    p.freq_factors = rope->src[2] != nullptr ? (const float *) rope->src[2]->data : nullptr;
-    p.theta_scale  = powf(freq_base, -2.0f/n_dims);
-    p.is_neox      = (mode & GGML_ROPE_TYPE_NEOX) != 0;
-    p.n_dims       = n_dims;
-    return p;
+// the column of the key where column col of the pooled row goes: the interleaved pairs of the last n_dims are stored as two halves
+static __device__ __forceinline__ int kpool_key_col(const int col, const int n_nope, const int n_dims) {
+    return col < n_nope ? col : n_nope + (col - n_nope)/2 + (col % 2)*(n_dims/2);
+}
+
+// The key of pool p with one warp, lane l owns the columns l + 32*s before kpool_key_col. The steps repeat the arithmetic of the
+//   kernels of the ops in their order: a sum over 4 members is that of a warp whose other lanes add zeros, the norm the two-level
+//   sum of rms_norm_f32<256>, and the products are kept out of the sums they would be contracted into.
+template <typename T, int nk>
+static __device__ __forceinline__ void kpool_key(
+        const char * cache, const int32_t * members, const float * ape, const float * weight, const size_t row_bytes, const int p,
+        const int ncols, const float eps, const mla_rope_params & r, float * x) {
+    constexpr int n_embd = nk*WARP_SIZE;
+    constexpr int kpool  = KPOOL_KEYS_MEMBERS;
+
+    const int lane = threadIdx.x % WARP_SIZE;
+
+    float key[kpool][nk];
+    float logit[kpool][nk];
+#pragma unroll
+    for (int k = 0; k < kpool; ++k) {
+        const T * row = (const T *) (cache + (size_t) members[p*kpool + k]*row_bytes);
+#pragma unroll
+        for (int s = 0; s < nk; ++s) {
+            const int col = lane + s*WARP_SIZE;
+            key[k][s]   = ggml_cuda_cast<float>(row[col]);
+            logit[k][s] = ggml_cuda_cast<float>(row[n_embd + col]) + ape[k*n_embd + col];
+        }
+    }
+
+#pragma unroll
+    for (int s = 0; s < nk; ++s) {
+        const float max_val = fmaxf(fmaxf(logit[0][s], logit[2][s]), fmaxf(logit[1][s], logit[3][s]));
+        float e[kpool];
+#pragma unroll
+        for (int k = 0; k < kpool; ++k) {
+            e[k] = expf(logit[k][s] - max_val);
+        }
+        const float inv_sum = 1.0f / __fadd_rn(__fadd_rn(e[0], e[2]), __fadd_rn(e[1], e[3]));
+#pragma unroll
+        for (int k = 0; k < kpool; ++k) {
+            e[k] = __fmul_rn(__fmul_rn(e[k], inv_sum), key[k][s]);
+        }
+        x[s] = __fadd_rn(__fadd_rn(e[0], e[2]), __fadd_rn(e[1], e[3]));
+    }
+
+    if (weight != nullptr) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int s = 0; s < nk; ++s) {
+            const float part = warp_reduce_sum(__fmul_rn(x[s], x[s]));
+            sum = lane == s ? part : sum;
+        }
+        sum = warp_reduce_sum(sum);
+
+        const float mean  = sum / ncols;
+        const float scale = rsqrtf(mean + eps);
+#pragma unroll
+        for (int s = 0; s < nk; ++s) {
+            x[s] = scale * x[s] * weight[lane + s*WARP_SIZE];
+        }
+    }
+
+    const int n_nope = r.pos != nullptr ? n_embd - r.n_dims : n_embd;
+#pragma unroll
+    for (int s = 0; s < nk; ++s) {
+        const int   col = lane + s*WARP_SIZE;
+        const float x_o = ggml_cuda_shfl_xor(x[s], 1); // the other channel of the pair
+        if (col < n_nope) {
+            continue;
+        }
+        const int iw = (col - n_nope) & ~1;
+
+        const float theta_base = r.is_mrope ? rope_multi_theta_base(r.pos, p, r.n_tokens, iw, r.theta_scale, r.sections, r.is_imrope)
+                                            : r.pos[p]*powf(r.theta_scale, iw/2.0f);
+        float cos_theta;
+        float sin_theta;
+        rope_yarn<true>(theta_base, r.freq_scale, r.corr_dims, iw, r.ext_factor, r.attn_factor, cos_theta, sin_theta);
+
+        if (col % 2 == 0) {
+            x[s] = __fmaf_rn(cos_theta, x[s], -__fmul_rn(sin_theta, x_o));
+        } else {
+            x[s] = __fmaf_rn(sin_theta, x_o,   __fmul_rn(cos_theta, x[s]));
+        }
+    }
+}
+
+// one warp per pool
+template <typename T, int nk>
+static __global__ void kpool_keys_f32(
+        const char * cache, const int32_t * members, const float * ape, const float * weight, float * dst,
+        const size_t row_bytes, const int n_pool, const int ncols, const float eps, const mla_rope_params r) {
+    constexpr int n_embd = nk*WARP_SIZE;
+
+    const int p = blockIdx.x*(blockDim.x/WARP_SIZE) + threadIdx.x/WARP_SIZE;
+    if (p >= n_pool) {
+        return;
+    }
+    float x[nk];
+    kpool_key<T, nk>(cache, members, ape, weight, row_bytes, p, ncols, eps, r, x);
+
+    dst += (int64_t) p*n_embd;
+    const int n_nope = r.pos != nullptr ? n_embd - r.n_dims : n_embd;
+#pragma unroll
+    for (int s = 0; s < nk; ++s) {
+        dst[kpool_key_col(threadIdx.x % WARP_SIZE + s*WARP_SIZE, n_nope, r.n_dims)] = x[s];
+    }
+}
+
+// The scores of the pools: sum over the heads h of relu(dot(q_h, key))*w_h, plus the mask. The blocks stay for all pools, a warp takes
+//   one of every gridDim.x*(warps per block), and the query is in shared memory in the order in which the lanes hold a key.
+template <typename T, int nk, int n_head>
+static __global__ void kpool_scores_f32(
+        const char * cache, const int32_t * members, const float * ape, const float * weight, const float * query, const float * head_w,
+        const half * mask, float * dst, const size_t row_bytes, const int n_pool, const int query_stride, const float eps,
+        const mla_rope_params r) {
+    static_assert((n_head & (n_head - 1)) == 0 && n_head <= WARP_SIZE, "the sums of the heads are halved between the lanes");
+    constexpr int n_embd = nk*WARP_SIZE;
+    __shared__ float s_q[n_head*n_embd];
+
+    const int tid     = threadIdx.x;
+    const int lane    = tid % WARP_SIZE;
+    const int n_warps = blockDim.x/WARP_SIZE;
+    const int n_nope  = r.pos != nullptr ? n_embd - r.n_dims : n_embd;
+
+    for (int i = tid; i < n_head*n_embd; i += blockDim.x) {
+        s_q[i] = query[(i/n_embd)*query_stride + kpool_key_col(i % n_embd, n_nope, r.n_dims)];
+    }
+    constexpr int lanes_per_head = WARP_SIZE/n_head;
+    const float w = head_w[lane/lanes_per_head];
+    __syncthreads();
+
+    for (int p = blockIdx.x*n_warps + tid/WARP_SIZE; p < n_pool; p += gridDim.x*n_warps) {
+        float x[nk];
+        kpool_key<T, nk>(cache, members, ape, weight, row_bytes, p, n_embd, eps, r, x);
+
+        float dot[n_head];
+#pragma unroll
+        for (int h = 0; h < n_head; ++h) {
+            dot[h] = 0.0f;
+#pragma unroll
+            for (int s = 0; s < nk; ++s) {
+                dot[h] += s_q[h*n_embd + s*WARP_SIZE + lane]*x[s];
+            }
+        }
+        // each step adds the lanes in pairs, one lane goes on with the first half of the heads and the other with the second:
+        //   in the end the lanes lanes_per_head*h.. have parts of head h
+        int bit = WARP_SIZE/2;
+#pragma unroll
+        for (int n = n_head/2; n > 0; n /= 2) {
+            const bool upper = (lane & bit) != 0;
+#pragma unroll
+            for (int h = 0; h < n; ++h) {
+                const float give = upper ? dot[h] : dot[h + n];
+                const float keep = upper ? dot[h + n] : dot[h];
+                dot[h] = keep + ggml_cuda_shfl_xor(give, bit);
+            }
+            bit /= 2;
+        }
+        float sum = dot[0];
+#pragma unroll
+        for (int b = lanes_per_head/2; b > 0; b /= 2) {
+            sum += ggml_cuda_shfl_xor(sum, b);
+        }
+        sum = fmaxf(sum, 0.0f)*w;
+#pragma unroll
+        for (int b = WARP_SIZE/2; b >= lanes_per_head; b /= 2) {
+            sum += ggml_cuda_shfl_xor(sum, b);
+        }
+        if (lane == 0) {
+            dst[p] = sum + __half2float(mask[p]);
+        }
+    }
+}
+
+// The same with the keys of the pools in keys, all but that of pool *new_pool, the only one of members: the warp that scores it
+//   computes and stores it. A lane per pool, so that no sums cross the lanes: these took most of the time once the keys were there.
+template <typename T, int nk, int n_head>
+static __global__ void kpool_scores_keys_f32(
+        float * keys, const int32_t * new_pool,
+        const char * cache, const int32_t * members, const float * ape, const float * weight, const float * query, const float * head_w,
+        const half * mask, float * dst, const size_t row_bytes, const int n_pool, const int query_stride, const float eps,
+        const mla_rope_params r) {
+    constexpr int n_embd = nk*WARP_SIZE;
+    constexpr int n_col4 = n_embd/4;
+    __shared__ float4 s_q[n_col4][n_head];
+    __shared__ float  s_w[n_head];
+    __shared__ float4 s_new[n_col4];
+
+    const int tid = threadIdx.x;
+    for (int i = tid; i < n_head*n_col4; i += blockDim.x) {
+        const float * q = query + (i/n_col4)*query_stride + 4*(i % n_col4);
+        s_q[i % n_col4][i/n_col4] = make_float4(q[0], q[1], q[2], q[3]);
+    }
+    if (tid < n_head) {
+        s_w[tid] = head_w[tid];
+    }
+    const int  p     = blockIdx.x*blockDim.x + tid;
+    const int  p_new = *new_pool;
+    const bool own   = p_new >= 0 && p_new/WARP_SIZE == p/WARP_SIZE; // one warp of all
+    if (own) {
+        float x[nk];
+        kpool_key<T, nk>(cache, members, ape, weight, row_bytes, 0, n_embd, eps, r, x);
+        const int n_nope = r.pos != nullptr ? n_embd - r.n_dims : n_embd;
+#pragma unroll
+        for (int s = 0; s < nk; ++s) {
+            const int col = kpool_key_col(tid % WARP_SIZE + s*WARP_SIZE, n_nope, r.n_dims);
+            ((float *) s_new)[col]             = x[s];
+            keys[(int64_t) p_new*n_embd + col] = x[s];
+        }
+    }
+    __syncthreads();
+    if (p >= n_pool) {
+        return;
+    }
+
+    float dot[n_head];
+#pragma unroll
+    for (int h = 0; h < n_head; ++h) {
+        dot[h] = 0.0f;
+    }
+    const float4 * key = (const float4 *) (keys + (int64_t) p*n_embd);
+#pragma unroll 4
+    for (int c = 0; c < n_col4; ++c) {
+        const float4 x = own && p == p_new ? s_new[c] : key[c];
+#pragma unroll
+        for (int h = 0; h < n_head; ++h) {
+            const float4 q = s_q[c][h];
+            dot[h] += q.x*x.x + q.y*x.y + q.z*x.z + q.w*x.w;
+        }
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (int h = 0; h < n_head; ++h) {
+        sum += fmaxf(dot[h], 0.0f)*s_w[h];
+    }
+    dst[p] = sum + __half2float(mask[p]);
+}
+
+bool ggml_cuda_kpool_keys_supported(const int64_t n_embd, const int64_t kpool) {
+    return kpool == KPOOL_KEYS_MEMBERS && (n_embd == 64 || n_embd == 96 || n_embd == 128);
+}
+
+void ggml_cuda_op_kpool_keys(ggml_backend_cuda_context & ctx, const ggml_tensor * cache, const ggml_tensor * members,
+        const ggml_tensor * ape, const ggml_tensor * rms_norm, const ggml_tensor * weight, const ggml_tensor * rope, ggml_tensor * dst) {
+    const int n_embd = (int) ape->ne[0];
+    const int n_pool = (int) (ggml_nelements(members)/KPOOL_KEYS_MEMBERS);
+    GGML_ASSERT(ggml_cuda_kpool_keys_supported(n_embd, ape->ne[1]) && ggml_nelements(dst) == (int64_t) n_embd*n_pool);
+
+    float eps = 0.0f;
+    if (rms_norm != nullptr) {
+        memcpy(&eps, rms_norm->op_params, sizeof(float));
+    }
+
+    const mla_rope_params r = rope != nullptr ? mla_rope_params_of(rope) : mla_rope_params();
+
+    constexpr int pools_per_block = 256/WARP_SIZE;
+    const dim3 block_nums((n_pool + pools_per_block - 1)/pools_per_block, 1, 1);
+    const dim3 block_dims(pools_per_block*WARP_SIZE, 1, 1);
+    const auto launch = [&](auto kernel) {
+        kernel<<<block_nums, block_dims, 0, ctx.stream()>>>((const char *) cache->data, (const int32_t *) members->data,
+            (const float *) ape->data, weight != nullptr ? (const float *) weight->data : nullptr, (float *) dst->data,
+            cache->nb[1], n_pool, n_embd, eps, r);
+    };
+    const auto launch_type = [&](auto type) {
+        using T = decltype(type);
+        switch (n_embd) {
+            case  64: launch(kpool_keys_f32<T,  64/WARP_SIZE>); break;
+            case  96: launch(kpool_keys_f32<T,  96/WARP_SIZE>); break;
+            case 128: launch(kpool_keys_f32<T, 128/WARP_SIZE>); break;
+            default:  GGML_ABORT("fatal error");
+        }
+    };
+    if (cache->type == GGML_TYPE_F16) {
+        launch_type(half());
+    } else {
+        GGML_ASSERT(cache->type == GGML_TYPE_F32);
+        launch_type(float());
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static constexpr int KPOOL_SCORES_HEADS = 16;
+
+bool ggml_cuda_kpool_scores_supported(const ggml_tensor * score, const int64_t n_embd, const int64_t n_pool) {
+    const ggml_tensor * q = score->src[0];
+    const ggml_tensor * k = score->src[1];
+    const ggml_tensor * w = score->src[2];
+    const ggml_tensor * m = score->src[3];
+    return score->op == GGML_OP_LIGHTNING_INDEXER && n_embd == 128 && k->ne[0] == n_embd && k->ne[1] == 1 && k->ne[2] == n_pool && k->ne[3] == 1 &&
+        q->type == GGML_TYPE_F32 && q->nb[0] == sizeof(float) && q->nb[1] % sizeof(float) == 0 && q->ne[0] == n_embd &&
+        q->ne[1] == KPOOL_SCORES_HEADS && q->ne[2] == 1 && q->ne[3] == 1 &&
+        w->type == GGML_TYPE_F32 && w->nb[0] == sizeof(float) && ggml_nelements(w) == KPOOL_SCORES_HEADS && w->ne[0] == KPOOL_SCORES_HEADS &&
+        m->type == GGML_TYPE_F16 && m->nb[0] == sizeof(ggml_fp16_t) && m->ne[0] == n_pool && ggml_nrows(m) == 1 &&
+        score->type == GGML_TYPE_F32 && score->nb[0] == sizeof(float) && ggml_nelements(score) == n_pool;
+}
+
+void ggml_cuda_op_kpool_scores(ggml_backend_cuda_context & ctx, const ggml_tensor * key_rows, const ggml_tensor * cache, const ggml_tensor * members,
+        const ggml_tensor * ape, const ggml_tensor * rms_norm, const ggml_tensor * weight, const ggml_tensor * rope, ggml_tensor * score) {
+    constexpr int n_embd = 128;
+    const int n_pool = (int) ggml_nelements(score);
+    GGML_ASSERT((key_rows != nullptr ? 1 : n_pool) == ggml_nelements(members)/KPOOL_KEYS_MEMBERS);
+    GGML_ASSERT(ggml_cuda_kpool_keys_supported(n_embd, ape->ne[1]) && ggml_cuda_kpool_scores_supported(score, n_embd, n_pool));
+
+    const ggml_tensor * q = score->src[0];
+    const mla_rope_params r = mla_rope_params_of(rope);
+
+    constexpr int pools_per_block = 256/WARP_SIZE;
+    constexpr int blocks_per_sm   = 4;
+    const int  n_blocks = std::min((n_pool + pools_per_block - 1)/pools_per_block, blocks_per_sm*ggml_cuda_info().devices[ctx.device].nsm);
+    const auto launch = [&](auto kernel) {
+        kernel<<<n_blocks, pools_per_block*WARP_SIZE, 0, ctx.stream()>>>((const char *) cache->data, (const int32_t *) members->data,
+            (const float *) ape->data, (const float *) weight->data, (const float *) q->data, (const float *) score->src[2]->data,
+            (const half *) score->src[3]->data, (float *) score->data, cache->nb[1], n_pool, (int) (q->nb[1]/sizeof(float)),
+            ggml_get_op_params_f32(rms_norm, 0), r);
+    };
+    constexpr int nk = n_embd/WARP_SIZE;
+    GGML_ASSERT(cache->type == GGML_TYPE_F16 || cache->type == GGML_TYPE_F32);
+    if (key_rows != nullptr) {
+        const auto launch_keys = [&](auto kernel) {
+            constexpr int block_size = 3*WARP_SIZE; // about a block per SM for the pools of 28k tokens
+            kernel<<<(n_pool + block_size - 1)/block_size, block_size, 0, ctx.stream()>>>(
+                (float *) key_rows->data, (const int32_t *) key_rows->src[1]->data, (const char *) cache->data, (const int32_t *) members->data,
+                (const float *) ape->data, (const float *) weight->data, (const float *) q->data, (const float *) score->src[2]->data,
+                (const half *) score->src[3]->data, (float *) score->data, cache->nb[1], n_pool, (int) (q->nb[1]/sizeof(float)),
+                ggml_get_op_params_f32(rms_norm, 0), r);
+        };
+        cache->type == GGML_TYPE_F16 ? launch_keys(kpool_scores_keys_f32<half, nk, KPOOL_SCORES_HEADS>) :
+                                       launch_keys(kpool_scores_keys_f32<float, nk, KPOOL_SCORES_HEADS>);
+    } else {
+        cache->type == GGML_TYPE_F16 ? launch(kpool_scores_f32<half, nk, KPOOL_SCORES_HEADS>) : launch(kpool_scores_f32<float, nk, KPOOL_SCORES_HEADS>);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 bool ggml_cuda_mla_rope_supported(const ggml_tensor * rope) {
@@ -1584,34 +1820,37 @@ bool ggml_cuda_mla_rope_supported(const ggml_tensor * rope) {
     const int n_dims = ((const int32_t *) rope->op_params)[1];
     const int mode   = ((const int32_t *) rope->op_params)[2];
     const int n_offs = ((const int32_t *) rope->op_params)[15];
-    // the whole row rotated, plain or neox pairs, one position per token
-    return (mode == GGML_ROPE_TYPE_NORMAL || mode == GGML_ROPE_TYPE_NEOX) && n_dims == rope->ne[0] && n_dims % 2 == 0 &&
-        n_offs == 0 && rope->src[1]->ne[0] == rope->ne[2];
+    // the whole row rotated, plain or neox pairs with one position per token or multi-section ones with four
+    const bool mrope = mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE;
+    return (mode == GGML_ROPE_TYPE_NORMAL || mode == GGML_ROPE_TYPE_NEOX || (mrope && rope->src[2] == nullptr)) &&
+        n_dims == rope->ne[0] && n_dims % 2 == 0 && n_offs == 0 && rope->src[1]->ne[0] == rope->ne[2]*(mrope ? 4 : 1);
 }
 
-// the pair (i0, i0 + 1) of a plain rope, (i0/2, i0/2 + n_dims/2) of neox, of row x (position p), rotated as rope_norm
-//   and rope_neox round it
-static __device__ __forceinline__ void mla_rope_pair(
-        const float * x, const int i0, const int p, const mla_rope_params & r, int & ix0, int & ix1, float & y0, float & y1) {
-    if (r.is_neox) {
-        ix0 = i0/2;
-        ix1 = i0/2 + r.n_dims/2;
-    } else {
-        ix0 = i0;
-        ix1 = i0 + 1;
+const ggml_tensor * ggml_cuda_rope_pairs_src(const ggml_tensor * rope) {
+    const int mode = ((const int32_t *) rope->op_params)[2];
+    if (mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) {
+        return nullptr;
     }
-    const float x0 = x[ix0];
-    const float x1 = x[ix1];
-
-    const float theta_base  = p*powf(r.theta_scale, i0/2.0f);
-    const float freq_factor = r.freq_factors != nullptr ? r.freq_factors[i0/2] : 1.0f;
-
-    float cos_theta;
-    float sin_theta;
-    rope_yarn<true>(theta_base/freq_factor, r.freq_scale, r.corr_dims, i0, r.ext_factor, r.attn_factor, cos_theta, sin_theta);
-
-    y0 = __fmaf_rn(cos_theta, x0, -__fmul_rn(sin_theta, x1));
-    y1 = __fmaf_rn(sin_theta, x0,  __fmul_rn(cos_theta, x1));
+    // RESHAPE(CONT(PERMUTE(RESHAPE(CONT(x))))), the inner reshape to pairs and the outer one back to rows
+    const enum ggml_op chain[5] = { GGML_OP_RESHAPE, GGML_OP_CONT, GGML_OP_PERMUTE, GGML_OP_RESHAPE, GGML_OP_CONT };
+    const ggml_tensor * t     = rope->src[0];
+    const ggml_tensor * perm  = nullptr;
+    const ggml_tensor * pairs = nullptr;
+    for (int k = 0; k < 5; ++k) {
+        if (t == nullptr || t->op != chain[k] || t->type != GGML_TYPE_F32) {
+            return nullptr;
+        }
+        perm  = k == 2 ? t : perm;
+        pairs = k == 3 ? t : pairs;
+        t     = t->src[0];
+    }
+    const int32_t * axes = (const int32_t *) perm->op_params;
+    if (axes[0] != 1 || axes[1] != 0 || axes[2] != 2 || axes[3] != 3 || pairs->ne[0] != 2 || 2*pairs->ne[1] != rope->ne[0] ||
+            pairs->ne[2] != rope->ne[1] || pairs->ne[3] != rope->ne[2] || t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) ||
+            !ggml_are_same_shape(t, rope)) {
+        return nullptr;
+    }
+    return t;
 }
 
 // The latent cache row of a token: RMS_NORM of the latent a, MUL by the norm weight and an optional SCALE, the ROPE of
@@ -1619,17 +1858,35 @@ static __device__ __forceinline__ void mla_rope_pair(
 //   reduced as rms_norm_f32<256> reduces it and every product in the order of the separate kernels. A q8_0 cache: the
 //   row goes to shared memory first, then a warp per block quantizes it as set_rows does (quantize_f32_q8_0_group).
 template <typename D>
-static __global__ void __launch_bounds__(256) mla_kv_row_f32(
-        const float * a, const int64_t sa, const float * b, const int64_t sb, const float * w,
-        const int na, const int nb, const float eps, const float s, const bool has_scale,
-        const mla_rope_params r, D * dst, const int64_t * idx, const int64_t s_dst) {
-    const int t   = blockIdx.x;
+struct mla_kv_row_args {
+    const float * a;
+    int64_t       sa;
+    const float * b;
+    int64_t       sb;
+    const float * w;
+    int           na;
+    int           nb;
+    float         eps;
+    float         s;
+    bool          has_scale;
+    mla_rope_params r;
+    D *             dst;
+    const int64_t * idx;
+    int64_t         s_dst;
+};
+
+template <typename D, bool mrope>
+static __device__ __forceinline__ void mla_kv_row_block(const mla_kv_row_args<D> & p, const int t, float * s_sum) {
     const int tid = threadIdx.x;
 
-    a += t*sa;
-    b += t*sb;
-
-    extern __shared__ float s_sum[];
+    const float * a = p.a + t*p.sa;
+    const float * b = p.b + t*p.sb;
+    const float * w = p.w;
+    const int     na = p.na;
+    const int     nb = p.nb;
+    const float   s  = p.s;
+    const bool    has_scale = p.has_scale;
+    const mla_rope_params & r = p.r;
 
     float tmp = 0.0f;
     for (int c = tid; c < na; c += 256) {
@@ -1639,9 +1896,9 @@ static __global__ void __launch_bounds__(256) mla_kv_row_f32(
     tmp = block_reduce<block_reduce_method::SUM, 256>(tmp, s_sum);
 
     const float mean  = tmp / na;
-    const float scale = rsqrtf(mean + eps);
+    const float scale = rsqrtf(mean + p.eps);
 
-    D * y = dst + idx[t]*s_dst;
+    D * y = p.dst + p.idx[t]*p.s_dst;
     if constexpr (std::is_same_v<D, block_q8_0>) {
         float * row = s_sum + 32;
         for (int c = tid; c < na; c += 256) {
@@ -1654,7 +1911,7 @@ static __global__ void __launch_bounds__(256) mla_kv_row_f32(
         for (int i0 = 2*tid; i0 < nb; i0 += 2*256) {
             int   ix0, ix1;
             float y0, y1;
-            mla_rope_pair(b, i0, r.pos[t], r, ix0, ix1, y0, y1);
+            mla_rope_pair<mrope>(b, i0, t, r, ix0, ix1, y0, y1);
             row[na + ix0] = y0;
             row[na + ix1] = y1;
         }
@@ -1682,22 +1939,34 @@ static __global__ void __launch_bounds__(256) mla_kv_row_f32(
         for (int i0 = 2*tid; i0 < nb; i0 += 2*256) {
             int   ix0, ix1;
             float y0, y1;
-            mla_rope_pair(b, i0, r.pos[t], r, ix0, ix1, y0, y1);
+            mla_rope_pair<mrope>(b, i0, t, r, ix0, ix1, y0, y1);
             y[na + ix0] = ggml_cuda_cast<D>(y0);
             y[na + ix1] = ggml_cuda_cast<D>(y1);
         }
     }
 }
 
-void ggml_cuda_op_mla_kv_row(ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm, const ggml_tensor * mul,
-        const ggml_tensor * scale, const ggml_tensor * rope, ggml_tensor * set_rows) {
+template <typename D, bool mrope>
+static __global__ void __launch_bounds__(256) mla_kv_row_f32(const mla_kv_row_args<D> p) {
+    extern __shared__ float s_sum[];
+    mla_kv_row_block<D, mrope>(p, blockIdx.x, s_sum);
+}
+
+// f(the arguments, the shared memory of a block)
+template <typename F>
+static void mla_kv_row_call(const ggml_cuda_mla_kv_row & kv, F && f) {
+    const ggml_tensor * rms_norm = kv.norm;
+    const ggml_tensor * mul      = kv.mul;
+    const ggml_tensor * scale    = kv.scale;
+    const ggml_tensor * rope     = kv.rope;
+    const ggml_tensor * rope_src = kv.rope_src;
+    ggml_tensor *       set_rows = kv.set_rows;
     const ggml_tensor * a = rms_norm->src[0];
-    const ggml_tensor * b = rope->src[0];
+    const ggml_tensor * b = rope_src;
     const ggml_tensor * w = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
 
     const int na = (int) a->ne[0];
     const int nb = (int) b->ne[0];
-    const int nt = (int) ggml_nrows(a);
 
     float eps = 0.0f;
     memcpy(&eps, rms_norm->op_params, sizeof(float));
@@ -1706,41 +1975,69 @@ void ggml_cuda_op_mla_kv_row(ggml_backend_cuda_context & ctx, const ggml_tensor 
         memcpy(&s, scale->op_params, sizeof(float));
     }
 
-    const mla_rope_params r = mla_rope_params_of(rope);
+    mla_rope_params r = mla_rope_params_of(rope);
+    r.pairs_src = rope_src != rope->src[0];
+    GGML_ASSERT(!r.pairs_src || r.is_mrope);
 
     const int64_t s_dst = set_rows->nb[1] / ggml_type_size(set_rows->type);
-    const dim3 blocks(nt, 1, 1);
-    const ggml_cuda_kernel_launch_params launch_params(blocks, dim3(256, 1, 1), 32*sizeof(float), ctx.stream());
-    if (set_rows->type == GGML_TYPE_F16) {
-        ggml_cuda_kernel_launch(mla_kv_row_f32<half>, launch_params, (const float *) a->data, (int64_t) (a->nb[1]/sizeof(float)),
+    const auto launch = [&](auto type, const size_t smem) {
+        using D = decltype(type);
+        const mla_kv_row_args<D> args = { (const float *) a->data, (int64_t) (a->nb[1]/sizeof(float)),
             (const float *) b->data, (int64_t) (b->nb[2]/sizeof(float)), (const float *) w->data, na, nb, eps, s, scale != nullptr,
-            r, (half *) set_rows->data, (const int64_t *) set_rows->src[1]->data, s_dst);
+            r, (D *) set_rows->data, (const int64_t *) set_rows->src[1]->data, s_dst };
+        f(args, smem);
+    };
+    if (set_rows->type == GGML_TYPE_F16) {
+        launch(half(), 32*sizeof(float));
     } else if (set_rows->type == GGML_TYPE_Q8_0) {
         GGML_ASSERT((na + nb) % QK8_0 == 0);
-        const ggml_cuda_kernel_launch_params launch_params_q(blocks, dim3(256, 1, 1), (32 + na + nb)*sizeof(float), ctx.stream());
-        ggml_cuda_kernel_launch(mla_kv_row_f32<block_q8_0>, launch_params_q, (const float *) a->data, (int64_t) (a->nb[1]/sizeof(float)),
-            (const float *) b->data, (int64_t) (b->nb[2]/sizeof(float)), (const float *) w->data, na, nb, eps, s, scale != nullptr,
-            r, (block_q8_0 *) set_rows->data, (const int64_t *) set_rows->src[1]->data, s_dst);
+        launch(block_q8_0(), (32 + na + nb)*sizeof(float));
     } else {
-        ggml_cuda_kernel_launch(mla_kv_row_f32<float>, launch_params, (const float *) a->data, (int64_t) (a->nb[1]/sizeof(float)),
-            (const float *) b->data, (int64_t) (b->nb[2]/sizeof(float)), (const float *) w->data, na, nb, eps, s, scale != nullptr,
-            r, (float *) set_rows->data, (const int64_t *) set_rows->src[1]->data, s_dst);
+        launch(float(), 32*sizeof(float));
     }
+}
+
+void ggml_cuda_op_mla_kv_row(ggml_backend_cuda_context & ctx, const ggml_cuda_mla_kv_row & kv) {
+    const int nt = (int) ggml_nrows(kv.norm->src[0]);
+    mla_kv_row_call(kv, [&](const auto & args, const size_t smem) {
+        using D = std::remove_reference_t<decltype(*args.dst)>;
+        const ggml_cuda_kernel_launch_params launch_params(dim3(nt, 1, 1), dim3(256, 1, 1), smem, ctx.stream());
+        args.r.is_mrope ? ggml_cuda_kernel_launch(mla_kv_row_f32<D, true>, launch_params, args) :
+                          ggml_cuda_kernel_launch(mla_kv_row_f32<D, false>, launch_params, args);
+    });
 }
 
 // The query of MLA: CONCAT of the absorbed nope part a and the ROPE of the rope part b, and an optional SCALE, in one
 //   launch: one block per head and token, as the separate kernels round it.
-static __global__ void __launch_bounds__(256) mla_q_f32(
-        const float * a, const int64_t sa1, const int64_t sa2, const float * b, const int64_t sb1, const int64_t sb2,
-        const int na, const int nb, const float s, const bool has_scale, const mla_rope_params r,
-        float * dst, const int64_t sd1, const int64_t sd2) {
-    const int h   = blockIdx.x;
-    const int t   = blockIdx.y;
+struct mla_q_args {
+    const float * a;
+    int64_t       sa1;
+    int64_t       sa2;
+    const float * b;
+    int64_t       sb1;
+    int64_t       sb2;
+    int           na;
+    int           nb;
+    float         s;
+    bool          has_scale;
+    mla_rope_params r;
+    float * dst;
+    int64_t sd1;
+    int64_t sd2;
+};
+
+template <bool mrope>
+static __device__ __forceinline__ void mla_q_block(const mla_q_args & p, const int h, const int t) {
     const int tid = threadIdx.x;
 
-    a   += t*sa2 + h*sa1;
-    b   += t*sb2 + h*sb1;
-    dst += t*sd2 + h*sd1;
+    const float * a = p.a + t*p.sa2 + h*p.sa1;
+    const float * b = p.b + t*p.sb2 + h*p.sb1;
+    float *     dst = p.dst + t*p.sd2 + h*p.sd1;
+    const int    na = p.na;
+    const int    nb = p.nb;
+    const float   s = p.s;
+    const bool has_scale = p.has_scale;
+    const mla_rope_params & r = p.r;
 
     for (int c = tid; c < na; c += 256) {
         const float v = a[c];
@@ -1749,16 +2046,32 @@ static __global__ void __launch_bounds__(256) mla_q_f32(
     for (int i0 = 2*tid; i0 < nb; i0 += 2*256) {
         int   ix0, ix1;
         float y0, y1;
-        mla_rope_pair(b, i0, r.pos[t], r, ix0, ix1, y0, y1);
+        mla_rope_pair<mrope>(b, i0, t, r, ix0, ix1, y0, y1);
         dst[na + ix0] = has_scale ? s * y0 : y0;
         dst[na + ix1] = has_scale ? s * y1 : y1;
     }
 }
 
-void ggml_cuda_op_mla_q(ggml_backend_cuda_context & ctx, const ggml_tensor * rope, const ggml_tensor * concat,
-        const ggml_tensor * scale) {
-    const ggml_tensor * a   = concat->src[0];
-    const ggml_tensor * b   = rope->src[0];
+template <bool mrope>
+static __global__ void __launch_bounds__(256) mla_q_f32(const mla_q_args p) {
+    mla_q_block<mrope>(p, blockIdx.x, blockIdx.y);
+}
+
+// one token: the cache row in the first block, then the query, a block per head
+template <typename D, bool mrope>
+static __global__ void __launch_bounds__(256) mla_q_kv_row_f32(const mla_q_args q, const mla_kv_row_args<D> kv) {
+    extern __shared__ float s_sum[];
+    if (blockIdx.x == 0) {
+        mla_kv_row_block<D, mrope>(kv, 0, s_sum);
+    } else {
+        mla_q_block<mrope>(q, blockIdx.x - 1, 0);
+    }
+}
+
+void ggml_cuda_op_mla_q(ggml_backend_cuda_context & ctx, const ggml_tensor * nope, const ggml_tensor * rope,
+        const ggml_tensor * rope_src, const ggml_tensor * concat, const ggml_tensor * scale, const ggml_cuda_mla_kv_row * kv) {
+    const ggml_tensor * a   = nope;
+    const ggml_tensor * b   = rope_src;
     ggml_tensor *       dst = scale != nullptr ? (ggml_tensor *) scale : (ggml_tensor *) concat;
 
     float s = 1.0f;
@@ -1766,13 +2079,29 @@ void ggml_cuda_op_mla_q(ggml_backend_cuda_context & ctx, const ggml_tensor * rop
         memcpy(&s, scale->op_params, sizeof(float));
     }
 
-    const mla_rope_params r = mla_rope_params_of(rope);
+    mla_rope_params r = mla_rope_params_of(rope);
+    r.pairs_src = rope_src != rope->src[0];
+    GGML_ASSERT(!r.pairs_src || r.is_mrope);
 
-    const dim3 blocks((unsigned) concat->ne[1], (unsigned) concat->ne[2], 1);
-    const ggml_cuda_kernel_launch_params launch_params(blocks, dim3(256, 1, 1), 0, ctx.stream());
-    ggml_cuda_kernel_launch(mla_q_f32, launch_params,
+    const mla_q_args args = {
         (const float *) a->data, (int64_t) (a->nb[1]/sizeof(float)), (int64_t) (a->nb[2]/sizeof(float)),
         (const float *) b->data, (int64_t) (b->nb[1]/sizeof(float)), (int64_t) (b->nb[2]/sizeof(float)),
         (int) a->ne[0], (int) b->ne[0], s, scale != nullptr, r,
-        (float *) dst->data, (int64_t) (dst->nb[1]/sizeof(float)), (int64_t) (dst->nb[2]/sizeof(float)));
+        (float *) dst->data, (int64_t) (dst->nb[1]/sizeof(float)), (int64_t) (dst->nb[2]/sizeof(float)) };
+
+    if (kv != nullptr) {
+        GGML_ASSERT(concat->ne[2] == 1 && ggml_nrows(kv->norm->src[0]) == 1);
+        mla_kv_row_call(*kv, [&](const auto & kv_args, const size_t smem) {
+            using D = std::remove_reference_t<decltype(*kv_args.dst)>;
+            GGML_ASSERT(kv_args.r.is_mrope == r.is_mrope);
+            const ggml_cuda_kernel_launch_params launch_params(dim3((unsigned) concat->ne[1] + 1), dim3(256, 1, 1), smem, ctx.stream());
+            r.is_mrope ? ggml_cuda_kernel_launch(mla_q_kv_row_f32<D, true>, launch_params, args, kv_args) :
+                         ggml_cuda_kernel_launch(mla_q_kv_row_f32<D, false>, launch_params, args, kv_args);
+        });
+        return;
+    }
+
+    const dim3 blocks((unsigned) concat->ne[1], (unsigned) concat->ne[2], 1);
+    const ggml_cuda_kernel_launch_params launch_params(blocks, dim3(256, 1, 1), 0, ctx.stream());
+    r.is_mrope ? ggml_cuda_kernel_launch(mla_q_f32<true>, launch_params, args) : ggml_cuda_kernel_launch(mla_q_f32<false>, launch_params, args);
 }

@@ -2276,6 +2276,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1}) {
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, false, 72, 1, 128));
     }
+    // and a matrix per channel, the nope queries of MLA per head
+    for (ggml_type type : {GGML_TYPE_Q4_1, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0}) {
+        for (int n_head : {8, 16}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 512, 1, 128, {n_head, 1}, {1, 1}));
+        }
+    }
     for (int k : {64, 128}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 16, 4, false, 72, 1, k));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 72, 1, k, {1, 1}, {1, 1}));

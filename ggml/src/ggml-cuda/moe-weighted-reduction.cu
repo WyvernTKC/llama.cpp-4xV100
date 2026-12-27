@@ -1,4 +1,5 @@
 #include "common-context.cuh"
+#include "common-reduce.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "unary.cuh"
 
@@ -9,7 +10,8 @@
 //   the experts of its columns before it writes them, so dst may sit on the token's own expert rows. The products and
 //   the sum are rounded like the MULs and the chain of ADDs apart. add_x (one token): dst = sum + sigmoid(*add_g)*add_x,
 //   rounded like the MUL and the ADD after the sum, or sum + add_x without add_g. scale_ids: expert_scale is a table
-//   read at the token's expert ids.
+//   read at the token's expert ids. q8_copy (one token, a column per thread): also the q8_1 copy of dst, zeros up to n_padded.
+template <bool q8_copy>
 static __global__ void moe_weighted_reduction_f32(const float *   experts,
                                                   const float *   expert_scale,
                                                   const float *   weights,
@@ -19,7 +21,9 @@ static __global__ void moe_weighted_reduction_f32(const float *   experts,
                                                   const float *   add_x,
                                                   const float *   add_g,
                                                   const int32_t * scale_ids,
-                                                  const int64_t   ids_stride) {
+                                                  const int64_t   ids_stride,
+                                                  block_q8_1 *    q8,
+                                                  const int64_t   n_padded) {
     const int64_t  token     = blockIdx.x;
     const uint64_t first_row = (uint64_t) token * n_expert_used;
 
@@ -51,6 +55,15 @@ static __global__ void moe_weighted_reduction_f32(const float *   experts,
             sum = __fadd_rn(sum, add_g != nullptr ? __fmul_rn(add_x[col], add_sig) : add_x[col]);
         }
         dst[token * n_embd + col] = sum;
+        if constexpr (q8_copy) {
+            quantize_q8_1_lane(sum, q8 + col/QK8_1, col % QK8_1);
+        }
+    }
+    if constexpr (q8_copy) {
+        const int64_t col = (int64_t) blockIdx.y*blockDim.x + threadIdx.x;
+        if (col >= n_embd && col < n_padded) {
+            quantize_q8_1_lane(0.0f, q8 + col/QK8_1, col % QK8_1);
+        }
     }
 }
 
@@ -105,11 +118,17 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
         (scale_ids != nullptr && ggml_cuda_tensors_overlap(dst, scale_ids)));
     GGML_ASSERT(!one_block || n_tokens == 1);
     const int  threads = one_block ? 1024 : 256;
-    const dim3 blocks(n_tokens, one_block ? 1 : (n_embd + threads - 1) / threads, 1);
-    moe_weighted_reduction_f32<<<blocks, threads, 0, stream>>>(
+    // whole warps quantize 32 columns each
+    int64_t n_padded = n_embd;
+    block_q8_1 * q8 = one_block || n_tokens != 1 || n_embd % QK8_1 != 0 ? nullptr : (block_q8_1 *) ctx.q8_1_emit_alloc(dst, n_padded);
+    if (q8 == nullptr) {
+        n_padded = n_embd;
+    }
+    const dim3 blocks(n_tokens, one_block ? 1 : (n_padded + threads - 1) / threads, 1);
+    (q8 != nullptr ? moe_weighted_reduction_f32<true> : moe_weighted_reduction_f32<false>)<<<blocks, threads, 0, stream>>>(
         (const float *) experts->data, scale_d, weights_d, (float *) dst->data, n_embd, (int) n_expert_used,
         add_x, add_x != nullptr && add_g != nullptr ? (const float *) add_g->data : nullptr,
         scale_ids != nullptr ? (const int32_t *) scale_ids->data : nullptr,
-        scale_ids != nullptr ? (int64_t) (scale_ids->nb[1] / sizeof(int32_t)) : 0);
+        scale_ids != nullptr ? (int64_t) (scale_ids->nb[1] / sizeof(int32_t)) : 0, q8, n_padded);
     CUDA_CHECK(cudaGetLastError());
 }

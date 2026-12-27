@@ -748,10 +748,14 @@ static __global__ void lightning_indexer_kernel_tile(
 // while cuBLAS does the same multiply-accumulate at ~20 TFLOPS there. Compute K^T Q with cuBLAS one
 // chunk of query rows at a time (C is n_kv x n_head*nb, column-major, so one head is one contiguous
 // stream and neighbouring lanes of the reduce kernel read neighbouring kv rows), then do relu, the
-// per-head weighting, the sum and the mask add in one fused kernel. The scratch buffer is bounded and
-// does not grow with the context length.
+// per-head weighting, the sum and the mask add in one fused kernel. The scratch buffer is bounded: the
+// pool keeps every buffer it has outgrown, so one that grew with the context would leave one behind per
+// step of it (hy_v4_flash at 28k tokens: 0.5 GiB). A chunk of LID_GEMM_MIN_COLS columns may take more,
+// up to LID_GEMM_MAX_SCRATCH.
 
+#define LID_GEMM_SCRATCH     ( 24ll << 20)
 #define LID_GEMM_MAX_SCRATCH (128ll << 20)
+#define LID_GEMM_MIN_COLS    256
 
 // query rows from which the GEMM beats the wmma kernel, see the gate in ggml_cuda_lightning_indexer()
 #define LID_GEMM_MIN_BATCH 8
@@ -832,8 +836,9 @@ static bool ggml_cuda_lightning_indexer_gemm(ggml_backend_cuda_context & ctx, gg
 
     const bool k_convert = k->type != GGML_TYPE_F32;
 
-    const int64_t nb_chunk = std::max<int64_t>(1, std::min<int64_t>(
-        n_batch, LID_GEMM_MAX_SCRATCH / ((int64_t) n_head*n_kv*(int64_t) sizeof(float))));
+    const int64_t col_bytes = n_kv*(int64_t) sizeof(float);
+    const int64_t scratch   = std::min<int64_t>(LID_GEMM_MAX_SCRATCH, std::max<int64_t>(LID_GEMM_SCRATCH, LID_GEMM_MIN_COLS*col_bytes));
+    const int64_t nb_chunk  = std::max<int64_t>(1, std::min<int64_t>(n_batch, scratch / (n_head*col_bytes)));
 
     // the scores pick the top-k, so a caller may ask for the full f32 product instead of the tensor-core one
     const bool prec_f32 = ggml_get_op_params_i32(dst, 0) == GGML_PREC_F32;

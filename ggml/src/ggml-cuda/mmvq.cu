@@ -5,6 +5,10 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "mmvq.cuh"
+#include "mmvq-chain.cuh"
+#include "mmvq-mla.cuh"
+#include "mmvq-group.cuh"
+#include "mmvq-q8.cuh"
 #include "mmvq-ring.cuh"
 #include "allreduce-p2p.cuh"
 #include "quantize.cuh"
@@ -1039,44 +1043,6 @@ static constexpr __host__ __device__ int mmvq_paired_min_blocks(const ggml_type 
 #endif
 }
 
-// The slots of the q8_1 copy are read and written by blocks of one launch, so at GPU scope: with volatile (system scope)
-//   loads and stores LongCat-Next's dense GLU took 0.7 us more
-static __device__ __forceinline__ void mmvq_q8_1_slot_store(unsigned long long * p, const unsigned long long v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
-#else
-    *(volatile unsigned long long *) p = v;
-#endif
-}
-
-static __device__ __forceinline__ unsigned long long mmvq_q8_1_slot_load(const unsigned long long * p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    unsigned long long v;
-    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
-    return v;
-#else
-    return *(const volatile unsigned long long *) p;
-#endif
-}
-
-// a row in its slot: the tag in the high half, 0 = empty
-#define MMVQ_Q8_1_SLOT_TAG (1ull << 32)
-
-// A waiting block of the q8_1 copy (one warp, ggml_cuda_mmvq_q8_args): once the 32 slots of group g hold a row, it
-//   quantizes them and empties the slots
-static __device__ __forceinline__ void mul_mat_vec_q_q8_1_wait(const ggml_cuda_mmvq_q8_args & q8, const uint32_t g, const int lane) {
-    unsigned long long * slot = q8.slots + g*QK8_1 + lane;
-    unsigned long long v = 0;
-    if (!ggml_cuda_spin_until([&]() {
-            v = mmvq_q8_1_slot_load(slot);
-            return __all_sync(0xFFFFFFFF, v >= MMVQ_Q8_1_SLOT_TAG);
-        })) {
-        ggml_cuda_spin_trap(GGML_CUDA_SPIN_SITE_MMVQ_Q8, -1, GGML_CUDA_SPIN_PEER_BLOCKS);
-    }
-    quantize_q8_1_lane(__uint_as_float((unsigned int) v), q8.dst + g, lane);
-    mmvq_q8_1_slot_store(slot, 0);
-}
-
 // paired: a fused gate on twice the warps, the first half summing x and the second half the gate over the same rows and
 //   K slices as the plain kernel, so a thread keeps the sums of one matrix as there and each sum is the plain one
 // conv: the convolution of build_conv_state in the epilogue of the rows of x (conv_args), one row per block
@@ -1308,6 +1274,13 @@ static __global__ void mul_mat_vec_q(
         }
     }
 
+    [[maybe_unused]] float row_gate = 0.0f;
+    if constexpr (q8) {
+        if (conv_args.gate != nullptr && threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block) {
+            row_gate = conv_args.gate[channel_dst*stride_channel_dst + row0 + threadIdx.x];
+        }
+    }
+
     // the state columns and weights of the channel of this block's row, loaded while the dot product runs
     static_assert(!conv || (has_fusion && ncols_dst == 1 && rows_per_cuda_block == 1 && !paired), "conv needs one row per block");
     [[maybe_unused]] const bool conv_row = conv && !sib_rows && !sib2_rows && !gdn_rows;
@@ -1526,6 +1499,11 @@ static __global__ void mul_mat_vec_q(
                                 result = result * gate_value;
                                 break;
                         }
+                    }
+                }
+                if constexpr (q8) {
+                    if (conv_args.gate != nullptr) {
+                        result = __fmul_rn(ggml_cuda_op_sigmoid_single(row_gate), result);
                     }
                 }
                 result = skip ? 0.0f : result;
@@ -3476,6 +3454,53 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+// the q8_1 copy of src1 that the matvecs read, at the padded row length: made here unless a matmul before or the kernel that wrote
+//   src1 left it
+static const char * mmvq_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, cudaStream_t stream) {
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne11 = src1->ne[1];
+    const int64_t ne12 = src1->ne[2];
+    const int64_t ne13 = src1->ne[3];
+    const int64_t ts   = ggml_type_size(src1->type);
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const size_t  nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+
+    // quantize_row_q8_1_cuda does not take src0, so the result only depends on src1 and the padded
+    // width: reuse it when a later matmul reads the same input, e.g. the q/k/v projections. A view of
+    // the same rows of the same tensor reads the same bytes, e.g. the MUL_MAT_ID reshape of a norm
+    // that the shared expert reads as it is.
+    //   Several tokens: [ne0, 1, T] (MUL_MAT_ID) and [ne0, T] are the same rows in the same order, as is the copy.
+    const ggml_tensor * src1_owner = src1->view_src ? src1->view_src : src1;
+    auto & cached = ctx.q8_1_inputs[src1->data];
+    const auto rows_in_order = [](const auto * ne, const auto * nb) {
+        return int64_t(nb[2]) == int64_t(ne[1])*int64_t(nb[1]) && int64_t(nb[3]) == int64_t(ne[2])*int64_t(nb[2]);
+    };
+    const bool same_rows = cached.ne[0] == src1->ne[0] && int64_t(cached.nb[0]) == int64_t(src1->nb[0]) &&
+        int64_t(cached.nb[1]) == int64_t(src1->nb[1]) &&
+        cached.ne[1]*cached.ne[2]*cached.ne[3] == src1->ne[1]*src1->ne[2]*src1->ne[3] &&
+        rows_in_order(cached.ne, cached.nb) && rows_in_order(src1->ne, src1->nb);
+    const bool reuse = cached.buf && cached.src1 == src1_owner && cached.ne_padded == ne10_padded &&
+        cached.stream_no == ctx.curr_stream_no &&
+        ((std::equal(std::begin(cached.ne), std::end(cached.ne), src1->ne) &&
+          std::equal(std::begin(cached.nb), std::end(cached.nb), src1->nb)) || same_rows);
+
+    if (!reuse) {
+        cached.buf = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), nbytes_src1_q8_1);
+        cached.src1      = src1_owner;
+        cached.ne_padded = ne10_padded;
+        cached.stream_no = ctx.curr_stream_no;
+        std::copy_n(src1->ne, GGML_MAX_DIMS, cached.ne);
+        std::copy_n(src1->nb, GGML_MAX_DIMS, cached.nb);
+
+        const int64_t s11 = src1->nb[1] / ts;
+        const int64_t s12 = src1->nb[2] / ts;
+        const int64_t s13 = src1->nb[3] / ts;
+        quantize_row_q8_1_cuda(src1->data, src1->type, cached.buf->get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+    }
+
+    return cached.buf->get();
+}
+
 static void ggml_cuda_mul_mat_vec_q_impl(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion, const int src1_rot) {
@@ -3784,6 +3809,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
             GGML_ASSERT(ggml_nelements(dst) % ne_padded == 0);
             unsigned int * flags = ctx.block_flags_get();
             fusion_local.q8.slots   = (unsigned long long *) (flags + GGML_CUDA_Q8_1_SLOTS);
+            fusion_local.q8.gate    = fusion && fusion->row_gate ? (const float *) fusion->row_gate->data : nullptr;
             fusion_local.q8_written = &q8_written;
         }
     }
@@ -3816,40 +3842,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
             src1_rot, stream);
         src1_q8_1 = src1_q8_1_rot.get();
     } else {
-        // quantize_row_q8_1_cuda does not take src0, so the result only depends on src1 and the padded
-        // width: reuse it when a later matmul reads the same input, e.g. the q/k/v projections. A view of
-        // the same rows of the same tensor reads the same bytes, e.g. the MUL_MAT_ID reshape of a norm
-        // that the shared expert reads as it is.
-        //   Several tokens: [ne0, 1, T] (MUL_MAT_ID) and [ne0, T] are the same rows in the same order, as is the copy.
-        const ggml_tensor * src1_owner = src1->view_src ? src1->view_src : src1;
-        auto & cached = ctx.q8_1_inputs[src1->data];
-        const auto rows_in_order = [](const auto * ne, const auto * nb) {
-            return int64_t(nb[2]) == int64_t(ne[1])*int64_t(nb[1]) && int64_t(nb[3]) == int64_t(ne[2])*int64_t(nb[2]);
-        };
-        const bool same_rows = cached.ne[0] == src1->ne[0] && int64_t(cached.nb[0]) == int64_t(src1->nb[0]) &&
-            int64_t(cached.nb[1]) == int64_t(src1->nb[1]) &&
-            cached.ne[1]*cached.ne[2]*cached.ne[3] == src1->ne[1]*src1->ne[2]*src1->ne[3] &&
-            rows_in_order(cached.ne, cached.nb) && rows_in_order(src1->ne, src1->nb);
-        const bool reuse = cached.buf && cached.src1 == src1_owner && cached.ne_padded == ne10_padded &&
-            cached.stream_no == ctx.curr_stream_no &&
-            ((std::equal(std::begin(cached.ne), std::end(cached.ne), src1->ne) &&
-              std::equal(std::begin(cached.nb), std::end(cached.nb), src1->nb)) || same_rows);
-
-        if (!reuse) {
-            cached.buf = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), nbytes_src1_q8_1);
-            cached.src1      = src1_owner;
-            cached.ne_padded = ne10_padded;
-            cached.stream_no = ctx.curr_stream_no;
-            std::copy_n(src1->ne, GGML_MAX_DIMS, cached.ne);
-            std::copy_n(src1->nb, GGML_MAX_DIMS, cached.nb);
-
-            const int64_t s11 = src1->nb[1] / ts_src1;
-            const int64_t s12 = src1->nb[2] / ts_src1;
-            const int64_t s13 = src1->nb[3] / ts_src1;
-            quantize_row_q8_1_cuda(src1->data, src1->type, cached.buf->get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
-        }
-
-        src1_q8_1 = cached.buf->get();
+        src1_q8_1 = mmvq_src1_q8_1(ctx, src1, stream);
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -3914,7 +3907,12 @@ static void ggml_cuda_mul_mat_vec_q_impl(
             ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
     }
 
-    if (fusion_local.q8.dst != nullptr && !q8_written) {
+    if (fusion_local.q8.gate != nullptr) {
+        if (!q8_written) {
+            ggml_cuda_op_sigmoid_gate(ctx, fusion_local.q8.gate, dst_d, ggml_nelements(dst), fusion_local.q8.dst);
+        }
+        *fusion->row_gated = true;
+    } else if (fusion_local.q8.dst != nullptr && !q8_written) {
         const int64_t n = ggml_nelements(dst);
         quantize_row_q8_1_cuda(dst_d, GGML_TYPE_F32, fusion_local.q8.dst, n, n, n, n, n, 1, 1, 1, stream);
     }
@@ -4015,4 +4013,176 @@ void ggml_cuda_op_mul_mat_vec_q(
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, stream);
 
     GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
+}
+
+bool ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n,
+        const ggml_cuda_mmvq_group_wait * waits, const int n_waits, const ggml_cuda_mmvq_group_topk * topk, const bool dry) {
+    const ggml_tensor * src1 = dsts[0]->src[1];
+    if (n > GGML_CUDA_MMVQ_GROUP_MAX || src1->type != GGML_TYPE_F32 || ggml_nrows(src1) != 1 || !ggml_is_contiguous(src1) ||
+            (uintptr_t) src1->data % 16 != 0) {
+        return false;
+    }
+    ggml_cuda_mmvq_group_mat mats[GGML_CUDA_MMVQ_GROUP_MAX];
+    for (int i = 0; i < n; ++i) {
+        const ggml_tensor * w = dsts[i]->src[0];
+        // the padding of a weight in a compute buffer is not clear, see ggml_cuda_mul_mat_vec_q
+        if (ggml_nrows(w) != w->ne[1] || ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            return false;
+        }
+        mats[i] = { w->data, (float *) dsts[i]->data, w->ne[1], w->nb[1], w->type };
+    }
+    if (!ggml_cuda_mmvq_group_ok(mats, n, src1->ne[0])) {
+        return false;
+    }
+    if (dry) {
+        return true;
+    }
+    const char * y = mmvq_src1_q8_1(ctx, src1, ctx.stream());
+    ggml_cuda_mmvq_group(mats, n, (const block_q8_1 *) y, (const float *) src1->data, src1->ne[0], waits, n_waits, topk, ctx.block_flags_get(),
+        ctx.stream());
+    return true;
+}
+
+bool ggml_cuda_mul_mat_vec_q_sum2(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * add) {
+    const ggml_tensor * mm[2] = { a, b };
+    ggml_cuda_mmvq_sum_part parts[2];
+    for (int p = 0; p < 2; ++p) {
+        const ggml_tensor * w = mm[p]->src[0];
+        const ggml_tensor * y = mm[p]->src[1];
+        // the padding of a weight in a compute buffer is not clear, see ggml_cuda_mul_mat_vec_q
+        if (y->type != GGML_TYPE_F32 || ggml_nrows(y) != 1 || !ggml_is_contiguous(y) || ggml_nrows(w) != w->ne[1] ||
+                ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE || ggml_get_src_scale(mm[p], 0) != nullptr) {
+            return false;
+        }
+        parts[p] = { w->data, w->ne[0], w->nb[1], w->type };
+    }
+    const int64_t nrows = ggml_nelements(add);
+    const bool    fold  = ctx.ar_fold.next == add && !ctx.ar_fold.hc;
+    if (!ggml_cuda_mmvq_sum2_ok(parts, nrows, fold)) {
+        return false;
+    }
+    const block_q8_1 * y[2];
+    for (int p = 0; p < 2; ++p) {
+        y[p] = (const block_q8_1 *) mmvq_src1_q8_1(ctx, mm[p]->src[1], ctx.stream());
+    }
+    ggml_cuda_mmvq_sum2(parts, y, nrows, (float *) add->data, fold ? &ctx.ar_fold.next_call.args : nullptr, ctx.stream());
+    if (fold) {
+        ctx.ar_fold.pushed = true;
+    }
+    return true;
+}
+
+bool ggml_cuda_mul_mat_vec_q_moe_chain(ggml_backend_cuda_context & ctx, const ggml_cuda_mm_moe_chain & m, const ggml_cuda_mmvq_group_topk & topk) {
+    const ggml_tensor * src1 = m.router->src[1];
+    if (src1->type != GGML_TYPE_F32 || ggml_nrows(src1) != 1 || !ggml_is_contiguous(src1) || (uintptr_t) src1->data % 16 != 0) {
+        return false;
+    }
+    // the padding of a weight in a compute buffer is not clear, see ggml_cuda_mul_mat_vec_q
+    for (const ggml_tensor * t : { m.router, m.latent, m.shexp_gate, m.shexp_up, m.gate, m.up, m.down, m.out_moe, m.out_shexp }) {
+        const ggml_tensor * w = t->src[0];
+        if (ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE || (t->op == GGML_OP_MUL_MAT && ggml_nrows(w) != w->ne[1])) {
+            return false;
+        }
+    }
+    const ggml_tensor * front[4] = { m.latent, m.shexp_gate, m.shexp_up, m.router };
+    ggml_cuda_mmvq_group_mat mats[4];
+    for (int i = 0; i < 4; ++i) {
+        const ggml_tensor * w = front[i]->src[0];
+        mats[i] = { w->data, nullptr, w->ne[1], w->nb[1], w->type };
+    }
+    ggml_cuda_mmvq_chain_experts ex;
+    ex.gate            = m.gate->src[0]->data;
+    ex.up              = m.up->src[0]->data;
+    ex.down            = m.down->src[0]->data;
+    ex.type_gu         = m.gate->src[0]->type;
+    ex.type_down       = m.down->src[0]->type;
+    ex.stride_row_g    = m.gate->src[0]->nb[1];
+    ex.stride_row_u    = m.up->src[0]->nb[1];
+    ex.stride_row_d    = m.down->src[0]->nb[1];
+    ex.stride_expert_g = m.gate->src[0]->nb[2];
+    ex.stride_expert_u = m.up->src[0]->nb[2];
+    ex.stride_expert_d = m.down->src[0]->nb[2];
+    ex.n_in            = m.gate->src[0]->ne[0];
+    ex.n_ff            = m.gate->src[0]->ne[1];
+    ex.n_out           = m.down->src[0]->ne[1];
+    ex.n_used          = topk.n_used;
+    ex.clamp           = ggml_get_glu_op(m.glu) == GGML_GLU_OP_SWIGLU_CLAMP;
+    ex.limit           = ex.clamp ? ggml_get_op_params_f32(m.glu, 3) : 0.0f;
+    const bool fold = ctx.ar_fold.next == m.add && !ctx.ar_fold.hc;
+    ggml_cuda_mmvq_chain_out out;
+    for (int p = 0; p < 2; ++p) {
+        const ggml_tensor * w = (p == 0 ? m.out_moe : m.out_shexp)->src[0];
+        out.parts[p] = { w->data, w->ne[0], w->nb[1], w->type };
+    }
+    out.nrows = ggml_nelements(m.add);
+    out.dst   = (float *) m.add->data;
+    out.fold  = fold ? &ctx.ar_fold.next_call.args : nullptr;
+    if (!ggml_cuda_mmvq_chain_ok(mats, src1->ne[0], ex, out)) {
+        return false;
+    }
+    const block_q8_1 * y = (const block_q8_1 *) mmvq_src1_q8_1(ctx, src1, ctx.stream());
+    ggml_cuda_pool_alloc<char> work(ctx.pool(), ggml_cuda_mmvq_chain_work(mats, ex));
+    ggml_cuda_mmvq_chain(mats, y, (const float *) src1->data, src1->ne[0], topk, ex, out, work.get(), ctx.block_flags_get(), ctx.stream());
+    if (fold) {
+        ctx.ar_fold.pushed = true;
+    }
+    return true;
+}
+
+bool ggml_cuda_mul_mat_vec_q_value_out(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * gate, ggml_tensor * out) {
+    const ggml_tensor * w  = mm->src[0];
+    const ggml_tensor * y  = mm->src[1];
+    const ggml_tensor * wo = out->src[0];
+    // the padding of a weight in a compute buffer is not clear, see ggml_cuda_mul_mat_vec_q
+    if (y->type != GGML_TYPE_F32 || y->ne[1] != 1 || y->ne[3] != 1 || w->ne[3] != 1 || w->ne[2] != y->ne[2] || ggml_nrows(wo) != wo->ne[1] ||
+            ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            ggml_backend_buffer_get_usage(wo->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            (gate != nullptr && (gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate) || ggml_nelements(gate) != wo->ne[0]))) {
+        return false;
+    }
+    ggml_cuda_mmvq_values v;
+    v.x           = w->data;
+    v.type        = w->type;
+    v.ncols       = w->ne[0];
+    v.nrows       = w->ne[1];
+    v.n_head      = w->ne[2];
+    v.stride_row  = w->nb[1];
+    v.stride_head = w->nb[2];
+    const ggml_cuda_mmvq_sum_part o = { wo->data, wo->ne[0], wo->nb[1], wo->type };
+    const int64_t nrows = ggml_nelements(out);
+    if (!ggml_cuda_mmvq_value_out_ok(v, o, nrows)) {
+        return false;
+    }
+    const bool fold = ctx.ar_fold.next == out && !ctx.ar_fold.hc;
+    const block_q8_1 * yq = (const block_q8_1 *) mmvq_src1_q8_1(ctx, y, ctx.stream());
+    ggml_cuda_pool_alloc<char> work(ctx.pool(), ggml_cuda_mmvq_value_out_work(v));
+    ggml_cuda_mmvq_value_out(v, yq, GGML_PAD(y->ne[0], MATRIX_ROW_PADDING)/QK8_1, gate != nullptr ? (const float *) gate->data : nullptr, o, nrows,
+        (float *) out->data, fold ? &ctx.ar_fold.next_call.args : nullptr, work.get(), ctx.block_flags_get(), ctx.stream());
+    if (fold) {
+        ctx.ar_fold.pushed = true;
+    }
+    return true;
+}
+
+bool ggml_cuda_mul_mat_vec_q_mla_front(ggml_backend_cuda_context & ctx, const ggml_cuda_mmvq_mla_front_args & f, const ggml_tensor * y, const ggml_tensor * query_norm) {
+    if (!ggml_cuda_mmvq_mla_front_ok(f)) {
+        return false;
+    }
+    int64_t n_padded = 0;
+    block_q8_1 * q8 = query_norm != nullptr ? (block_q8_1 *) ctx.q8_1_emit_alloc(query_norm, n_padded) : nullptr;
+    GGML_ASSERT(q8 == nullptr || n_padded == f.n_q);
+    const block_q8_1 * yq = (const block_q8_1 *) mmvq_src1_q8_1(ctx, y, ctx.stream());
+    ggml_cuda_pool_alloc<char> work(ctx.pool(), ggml_cuda_mmvq_mla_front_work(f));
+    ggml_cuda_mmvq_mla_front(f, yq, q8, work.get(), ctx.block_flags_get(), ctx.stream());
+    return true;
+}
+
+bool ggml_cuda_mul_mat_vec_q_index_rows(ggml_backend_cuda_context & ctx, const ggml_cuda_mmvq_index_args & f, const ggml_tensor * y, const ggml_tensor * query_norm) {
+    if (!ggml_cuda_mmvq_index_ok(f)) {
+        return false;
+    }
+    const block_q8_1 * yq = (const block_q8_1 *) mmvq_src1_q8_1(ctx, y,          ctx.stream());
+    const block_q8_1 * qq = query_norm != nullptr ? (const block_q8_1 *) mmvq_src1_q8_1(ctx, query_norm, ctx.stream()) : nullptr;
+    ggml_cuda_mmvq_index_rows(f, yq, (const float *) y->data, qq, ctx.block_flags_get(), ctx.stream());
+    return true;
 }

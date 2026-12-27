@@ -273,6 +273,9 @@ struct ggml_backend_cuda_context {
 
     explicit ggml_backend_cuda_context(int device);
 
+    // the contexts on this device: more than one may run launches at once, so that none can count on the whole GPU
+    static int n_on_device(int device);
+
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
     std::unique_ptr<ggml_cuda_internal_async> internal_async;
 
@@ -304,7 +307,8 @@ struct ggml_backend_cuda_context {
         bool                pushed = false;
         ar_fold_call_t      recv_call;
         bool                recv   = false;
-        bool                hc     = false; // the session has hyper-connection posts, see ggml_backend_cuda_session_begin
+        bool                hc_session = false; // the session has hyper-connection posts, see ggml_backend_cuda_session_begin
+        bool                hc     = false; // and the launch after next does not poll its lines: a matvec does not push
         bool                l2pf   = false; // the folded norms prefetch the router after them, see ggml_backend_cuda_session_begin
         ar_fold_call_t      carry_call;
         bool                carry       = false;   // lines a session left to the next one
@@ -703,6 +707,10 @@ struct ggml_cuda_mm_fusion_args_host {
     ggml_tensor * sib3_dst = nullptr;
     // one value per token gating the product before the bias: dst = x_bias + sigmoid(x_sigmoid)*(x*y), one token
     const ggml_tensor * x_sigmoid = nullptr;
+    // mmvq, one token without ids: a gate per row of dst, dst = sigmoid(row_gate)*(x*y), not over dst. Sets *row_gated
+    //   if it was applied, else the caller has to
+    const ggml_tensor * row_gate  = nullptr;
+    bool *              row_gated = nullptr;
     // mmvq with ids, a gate and nothing else: the gate's own ids, of the same layout (pools of cached experts that each
     //   hold the used experts in their own slots)
     const ggml_tensor * gate_ids = nullptr;
@@ -775,6 +783,7 @@ struct ggml_cuda_mmvq_q8_args {
     block_q8_1 *         dst    = nullptr;
     unsigned long long * slots  = nullptr; // block_flags + GGML_CUDA_Q8_1_SLOTS
     uint32_t             block0 = 0;
+    const float *        gate   = nullptr; // per row, dst = sigmoid(gate)*(x*y); see row_gate of ggml_cuda_mm_fusion_args_host
 };
 struct ggml_cuda_mmvf_topk_args {
     const float *  logits          = nullptr; // see ggml_cuda_mm_fusion_args_host

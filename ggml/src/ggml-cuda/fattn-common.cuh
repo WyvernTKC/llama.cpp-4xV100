@@ -1488,6 +1488,22 @@ void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, 
 template <int ncols1>
 void launch_fattn_mask_pos_to_KV_max(const ggml_cuda_kernel_launch_params & params, const int32_t * pack, int * KV_max, int iter_k, uint3 ne33, int64_t s33);
 
+// Whether K and V are large enough for the vec and tile kernels to gain from the scan of the mask for the cells to skip
+//     (see launch_fattn)
+static inline bool ggml_cuda_fattn_range_scan_pays(const ggml_tensor * K, const ggml_tensor * V, const bool V_is_K_view) {
+    static const int64_t range_min_kv = [] {
+        const char * env = getenv("GGML_CUDA_FATTN_RANGE_MIN_KV");
+        return env != nullptr ? (int64_t) atoll(env) : (int64_t) 4096;
+    }();
+    static const int64_t range_min_bytes = [] {
+        const char * env = getenv("GGML_CUDA_FATTN_RANGE_MIN_MIB");
+        return (env != nullptr ? (int64_t) atoll(env) : (int64_t) 8) << 20;
+    }();
+    const int64_t kv_bytes = K->ne[1]*K->ne[2]*K->ne[3]*
+        (int64_t) (ggml_row_size(K->type, K->ne[0]) + (V_is_K_view ? 0 : ggml_row_size(V->type, V->ne[0])));
+    return range_min_kv > 0 && K->ne[1] >= range_min_kv && kv_bytes >= range_min_bytes;
+}
+
 template <int DV, int ncols1, int ncols2>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
@@ -1694,17 +1710,7 @@ void launch_fattn(
     //     sized for a large ubatch. GGML_CUDA_FATTN_RANGE_MIN_KV sets the threshold, 0 turns the scan off. The scan
     //     (~4 us) also needs enough K and V bytes to skip: muse-glimmer's 512 B of KV per cell lost 1.2% at 5k cells,
     //     gemma-4-31B's 4 KiB gained 3.6%; GGML_CUDA_FATTN_RANGE_MIN_MIB sets that threshold.
-    static const int64_t range_min_kv = [] {
-        const char * env = getenv("GGML_CUDA_FATTN_RANGE_MIN_KV");
-        return env != nullptr ? (int64_t) atoll(env) : (int64_t) 4096;
-    }();
-    static const int64_t range_min_bytes = [] {
-        const char * env = getenv("GGML_CUDA_FATTN_RANGE_MIN_MIB");
-        return (env != nullptr ? (int64_t) atoll(env) : (int64_t) 8) << 20;
-    }();
-    const int64_t kv_bytes = K->ne[1]*K->ne[2]*K->ne[3]*
-        (int64_t) (ggml_row_size(K->type, K->ne[0]) + (V_is_K_view ? 0 : ggml_row_size(V->type, V->ne[0])));
-    const bool scan_range = !stream_k && range_min_kv > 0 && K->ne[1] >= range_min_kv && kv_bytes >= range_min_bytes;
+    const bool scan_range = !stream_k && ggml_cuda_fattn_range_scan_pays(K, V, V_is_K_view);
     int * KV_range = nullptr; // the scan of the vec and tile kernels, KV_max or a cached copy
 
     // The KV ranges of the mask rows when the graph gives them (ggml_flash_attn_ext_set_kv_ranges): then no scan runs,
@@ -1721,7 +1727,7 @@ void launch_fattn(
     // the KV_max scan of stream-k reads ncols1 mask rows of every tile, the range scan clamps the rows of the last tile
     const bool scan_mask = !use_ranges && !use_sparse && !paged && mask && mask->ne[2] == 1 &&
         (!stream_k || mask->ne[1]/ncols1 >= ntiles_x) &&
-        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || scan_range || kv_rows);
+        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || scan_range || (kv_rows && stream_k));
     if (scan_mask && !stream_k) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);

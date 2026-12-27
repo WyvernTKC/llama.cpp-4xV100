@@ -42,7 +42,7 @@ enum ggml_cuda_spin_site : unsigned int {
     GGML_CUDA_SPIN_SITE_FOLD_NORM_SPLIT,// rms_norm_pre_add_ar_split_f32, the lines
     GGML_CUDA_SPIN_SITE_AR_2,           // ggml_cuda_ar_kernel (allreduce.cu)
     GGML_CUDA_SPIN_SITE_ROUTER,         // mul_mat_vec_f_router, the waiting block
-    GGML_CUDA_SPIN_SITE_HC_POST,        // hc_post_blocks_sync
+    GGML_CUDA_SPIN_SITE_HC_POST,        // ggml_cuda_block_sync
     GGML_CUDA_SPIN_SITE_ROW_SPLIT,      // row_split_reduce
     GGML_CUDA_SPIN_SITE_NORM_Q8,        // rms_norm_pre_add_f32, its q8_1 blocks
     GGML_CUDA_SPIN_SITE_NORM_PAIR_Q8,   // rms_norm_add_rms_norm_f32, its q8_1 blocks
@@ -50,6 +50,8 @@ enum ggml_cuda_spin_site : unsigned int {
     GGML_CUDA_SPIN_SITE_FOLD_NORM_PAIR, // rms_norm_add_rms_norm_ar_split_f32, the lines
     GGML_CUDA_SPIN_SITE_MMVQ_Q8,        // mul_mat_vec_q, a waiting block of its q8_1 copy
     GGML_CUDA_SPIN_SITE_MMVQ_RING,      // mul_mat_vec_q8_0_ring, the lines of the other K ranges
+    GGML_CUDA_SPIN_SITE_HC_POST_AR,     // rms_norm_mul_mat_f32, the lines of an all-reduce
+    GGML_CUDA_SPIN_SITE_MMVQ_CHAIN,     // the launches of mmvq-chain.cu and mmvq-mla.cu, the stages before
     GGML_CUDA_SPIN_SITE_COUNT,
 };
 
@@ -142,8 +144,13 @@ void ggml_cuda_spin_set_allreduce_p2p(const ggml_cuda_spin_config & cfg);
 void ggml_cuda_spin_set_mmvf         (const ggml_cuda_spin_config & cfg);
 void ggml_cuda_spin_set_norm         (const ggml_cuda_spin_config & cfg);
 void ggml_cuda_spin_set_expert_cpu   (const ggml_cuda_spin_config & cfg);
+void ggml_cuda_spin_set_fattn_tile   (const ggml_cuda_spin_config & cfg);
+void ggml_cuda_spin_set_hc_sums      (const ggml_cuda_spin_config & cfg);
 void ggml_cuda_spin_set_mmvq         (const ggml_cuda_spin_config & cfg);
 void ggml_cuda_spin_set_mmvq_ring    (const ggml_cuda_spin_config & cfg);
+void ggml_cuda_spin_set_mmvq_group   (const ggml_cuda_spin_config & cfg);
+void ggml_cuda_spin_set_mmvq_chain   (const ggml_cuda_spin_config & cfg);
+void ggml_cuda_spin_set_mmvq_mla     (const ggml_cuda_spin_config & cfg);
 
 // defines the setter above of the file it is in
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

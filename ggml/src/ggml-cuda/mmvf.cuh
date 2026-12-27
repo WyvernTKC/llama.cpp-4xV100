@@ -14,6 +14,9 @@ void ggml_cuda_op_mul_mat_vec_f(
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream);
 
+// the threads of the block that sums a row of an f32 matrix of ncols columns with one token
+int64_t ggml_cuda_mmvf_f32_block_size(int64_t ncols);
+
 bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, int cc, int warp_size, int64_t ne11, bool mul_mat_id);
 
 // whether ggml_cuda_mul_mat_vec_f can fuse a gate over src1->ne[1] tokens of an f32 src1: at one token always, at

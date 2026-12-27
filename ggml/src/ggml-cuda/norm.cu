@@ -5,6 +5,8 @@
 #include "common-math.cuh"
 #include "norm.cuh"
 #include "allreduce-p2p.cuh"
+#include "block-sync.cuh"
+#include "hc-sums.cuh"
 #include "spin.cuh"
 #include "unary.cuh"
 #include "dsv4-hc.cuh"
@@ -396,38 +398,12 @@ static __global__ void __launch_bounds__(block_size) rms_norm_mul_q8_f32(const f
     }
 }
 
-// In block_flags: the arrival count and the generation of the blocks of dsv4_hc_post_rms_norm_mul_f32 that wait for each
-//   other (past the slots of row_split_reduce)
-#define HC_POST_SYNC_COUNT 392
-#define HC_POST_SYNC_GEN   393
-
-// every block of the launch has got here; the last one to arrive resets the count and moves the generation on. Every
-//   block must be resident at once.
-static __device__ __forceinline__ void hc_post_blocks_sync(unsigned int * flags) {
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        const unsigned int nb  = gridDim.x*gridDim.y;
-        const unsigned int gen = *(volatile unsigned int *) (flags + HC_POST_SYNC_GEN);
-        __threadfence();
-        if (atomicAdd(flags + HC_POST_SYNC_COUNT, 1u) == nb - 1) {
-            atomicExch(flags + HC_POST_SYNC_COUNT, 0u);
-            __threadfence();
-            atomicAdd(flags + HC_POST_SYNC_GEN, 1u);
-        } else {
-            if (!ggml_cuda_spin_until([&]() { return *(volatile unsigned int *) (flags + HC_POST_SYNC_GEN) != gen; })) {
-                ggml_cuda_spin_trap(GGML_CUDA_SPIN_SITE_HC_POST, -1, GGML_CUDA_SPIN_PEER_BLOCKS);
-            }
-        }
-    }
-    __syncthreads();
-}
-
 // An identity-comb hyper-connection combine and the grouped norm the next block takes of it (qwen4exp: DSV4_HC_POST,
 //   gated, then RMS_NORM -> MUL of each stream): y = x * p + r of one stream row is written for the next combine, then
 //   reduced and scaled like rms_norm_mul_q8_f32, optionally with the q8_1 copy. Block (stream, token); y, dst and the
 //   weights are contiguous rows. Every value is that of the ops apart.
 // sync: the outputs may sit on any input but the weights (ggml-alloc gives a dead input's memory to the norm), so every
-//   block reads its inputs before any block stores (flags, see hc_post_blocks_sync)
+//   block reads its inputs before any block stores (flags, see ggml_cuda_block_sync)
 template <int block_size, int cols_per_thread, bool gated, bool q8, bool sync>
 static __global__ void __launch_bounds__(block_size) dsv4_hc_post_rms_norm_mul_f32(
         const float * x, const float * residual, const float * post, float * y, float * dst, const float * w,
@@ -470,7 +446,7 @@ static __global__ void __launch_bounds__(block_size) dsv4_hc_post_rms_norm_mul_f
                 tmp += yv[i] * yv[i];
             }
         }
-        hc_post_blocks_sync(flags);
+        ggml_cuda_block_sync(flags, gridDim.x*gridDim.y);
 #pragma unroll
         for (int i = 0; i < cols_per_thread; ++i) {
             const int col = tid + i*block_size;
@@ -3391,6 +3367,8 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
 // With fold, the post weights and the comb of the combine are not read but computed in every block from the mixes of the
 //   block's own DSV4_HC_PRE, as the MUL -> ADD -> SIGMOID -> SCALE (mul_add_sigmoid_scale_f32) and the DSV4_HC_COMB
 //   before the combine would (dsv4_hc_comb_one, one thread while the weight loads are in flight), and those launches go.
+// A combine without comb (hy_v4, hy_v4_flash) has only the post weights to fold, with a second SCALE, and then also the
+//   RMS_NORM -> MUL that makes its x, which every block reduces in the order of rms_norm_f32<1024>.
 // With hc_pre as well, the launch goes on to the input of the next block: the stream weights of its DSV4_HC_PRE from
 //   their slice of the mixes (dsv4_hc_pre_coef_f32), the mix of the streams the blocks wrote and its RMS_NORM -> MUL with
 //   the q8_1 copy for the matmul after it, rounded as rms_norm_mul_q8_f32<1024> rounds them. Not in one block (an SM
@@ -3402,56 +3380,15 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
 #define RMS_NORM_MM_MAX_BLOCKS 128 // 16 slices for each of the 8 threads of a sum in the last block
 #define RMS_NORM_MM_TICKET   3 // in block_flags, after the topk_moe ticket; zero between launches
 
-struct rms_norm_mm_hc_post {
-    const float * x;        // [n_embd]      the output of the block
-    const float * residual; // [n_embd, hc]  the streams before it
-    const float * post;     // [hc]
-    const float * comb;     // [hc, hc]
-    float       * dst;      // [n_embd, hc]
-    int64_t sx0, sr0, sr1, sp0, sc0, sc1, sd0, sd1;
-    int     n_embd;
-    int     hc;
-
-    // fold (hc == DSV4_HC): post and comb from the mixes instead
-    bool          fold;
-    const float * f_x;      // the slice of the mixes the post weights come from [hc]
-    const float * f_m;      // its MUL weight, f_ne_m values
-    const float * f_a;      // its ADD weight, f_ne_a values
-    int           f_ne_m;
-    int           f_ne_a;
-    float         f_ps;     // the SCALE
-    float         f_pb;
-    const float * f_mixes;  // the mixes of the DSV4_HC_COMB, at stride f_sm0
-    int64_t       f_sm0;
-    const float * f_cscale; // its scale, the comb's at 2*f_ss0
-    int64_t       f_ss0;
-    const float * f_cbase;  // its base, at stride f_sb0
-    int64_t       f_sb0;
-    float         f_eps;
-    int           f_iter;
-};
-
-// DSV4_HC_PRE (its weights MUL -> ADD -> SIGMOID -> SCALE of a slice of the mixes) -> RMS_NORM -> MUL of one token
-struct rms_norm_mm_hc_pre {
-    const float * m;         // the MUL weight of the mixes, ne_m values
-    const float * a;         // the ADD weight, ne_a values
-    int           ne_m;
-    int           ne_a;
-    int           off;       // the mixes row of the first stream weight
-    float         ws;        // the SCALE
-    float         wb;
-    float         scale;     // of the DSV4_HC_PRE
-    float       * pre;       // its dst, or nullptr when only the norm reads it
-    float         eps;       // of the RMS_NORM
-    const float * nw;        // the MUL weight [n_embd]
-    float       * dst;       // the MUL dst [n_embd]
-    block_q8_1  * q8;        // its q8_1 copy, or nullptr
-    int           ne_padded; // the q8_1 row length
-    int           nc;        // columns per thread of rms_norm_mul_q8_f32<1024>, the template's pre_nc
+enum rms_norm_mm_post {
+    RMS_NORM_MM_POST_NONE,     // the norm reads x
+    RMS_NORM_MM_POST_COMB,     // the DSV4_HC_POST with comb before it
+    RMS_NORM_MM_POST_IDENTITY, // the one without
 };
 
 #define RMS_NORM_MM_PRE_BLOCK 1024 // the block of rms_norm_mul_q8_f32 the tail rounds as
 #define RMS_NORM_MM_PRE_VIRT  (RMS_NORM_MM_PRE_BLOCK/RMS_NORM_MM_CHUNK)
+#define RMS_NORM_MM_PRE_MAX_NC 6
 
 // 8 threads per sum of the slices (the rows, then the squares at RMS_NORM_MM_MAX_ROWS), each over every 8th slice with all
 //   its loads in flight at once, then a fixed tree; a warp per sum with its loads in turn took 5 us more
@@ -3503,7 +3440,7 @@ static __device__ __forceinline__ float rms_norm_mm_pre_mix(const rms_norm_mm_hc
 
 // The hc_pre part of rms_norm_mul_mat_f32 in every block, see there. The partials of the launch follow the slices' in
 //   the scratch: the sum of squares of each of the RMS_NORM_MM_PRE_BLOCK threads of rms_norm_mul_q8_f32's layout.
-template <int pre_nc>
+template <int pre_nc, bool ar>
 static __device__ __forceinline__ void rms_norm_mm_pre_grid(const float * __restrict__ partial, float * __restrict__ dst,
         const int ncols, const int nrows, const float eps, unsigned int * __restrict__ flags,
         const rms_norm_mm_hc_post & hp, const rms_norm_mm_hc_pre & hq) {
@@ -3513,7 +3450,16 @@ static __device__ __forceinline__ void rms_norm_mm_pre_grid(const float * __rest
     float * vsum_g = (float *) partial + (size_t) gridDim.x*(RMS_NORM_MM_MAX_ROWS + 1);
 
     __threadfence();
-    hc_post_blocks_sync(flags);
+    ggml_cuda_block_sync(flags, gridDim.x*gridDim.y);
+    if constexpr (ar) {
+        // every block has polled its lines and read the epoch
+        if (blockIdx.x == 0) {
+            if (threadIdx.x == 0) {
+                *(volatile unsigned int *) (flags + ROW_SPLIT_EPOCH) = *(volatile unsigned int *) (flags + ROW_SPLIT_EPOCH) + 1;
+            }
+            ggml_cuda_ar_fold_done(hp.ar, hp.n_embd, threadIdx.x);
+        }
+    }
 
     __shared__ float sum_s[RMS_NORM_MM_MAX_ROWS + 1];
     __shared__ float wpre_s[DSV4_HC];
@@ -3578,7 +3524,7 @@ static __device__ __forceinline__ void rms_norm_mm_pre_grid(const float * __rest
     static_assert(RMS_NORM_MM_CHUNK/2 >= 64, "room for the output columns and the layout's columns");
 
     __threadfence();
-    hc_post_blocks_sync(flags);
+    ggml_cuda_block_sync(flags, gridDim.x*gridDim.y);
 
     // block_reduce<SUM, RMS_NORM_MM_PRE_BLOCK> of those sums: each warp of that block (v*nwarps + warp here) sums its
     //   lanes, then one warp sums the warps in order
@@ -3590,9 +3536,8 @@ static __device__ __forceinline__ void rms_norm_mm_pre_grid(const float * __rest
         }
     }
     __syncthreads();
-    const float ss   = warp_reduce_sum(red_s[lane]);
-    const float mean = ss / n_embd;
-    const float nrm  = rsqrtf(mean + hq.eps);
+    const float ss  = warp_reduce_sum(red_s[lane]);
+    const float nrm = rsqrtf(__fmaf_rn(ss, 1.0f/n_embd, hq.eps)); // written out: only some instances got the FMA of rms_norm_mul_q8_f32
 
     // the outputs, a warp per q8_1 block; zero blocks past the row up to the padded length
     if (threadIdx.x < opb && blockIdx.x*opb + warp*WARP_SIZE < n_out) {
@@ -3608,13 +3553,17 @@ static __device__ __forceinline__ void rms_norm_mm_pre_grid(const float * __rest
     }
 }
 
-template <ggml_type wtype, bool hc_post, int pre_nc>
+// ar: the input row of the combine comes from the lines of an all-reduce. A block polls those of its own slice; for the
+//   sum of squares before the post norm warp k of block b stands in for warp b + k*gridDim.x of rms_norm_f32<1024>, and
+//   the blocks exchange the sums of those warps as row_split_reduce does.
+template <ggml_type wtype, rms_norm_mm_post hc_post, int pre_nc, bool ar>
 static __global__ void __launch_bounds__(RMS_NORM_MM_CHUNK) rms_norm_mul_mat_f32(const float * __restrict__ x,
         const char * __restrict__ w, const int64_t stride_w, float * __restrict__ partial, float * __restrict__ dst,
         const int ncols, const int nrows, const float eps, unsigned int * __restrict__ flags,
         const rms_norm_mm_hc_post hp, const rms_norm_mm_hc_pre hq) {
     static_assert(wtype == GGML_TYPE_F32 || wtype == GGML_TYPE_Q8_0, "f32 or q8_0 rows");
-    static_assert(hc_post || pre_nc == 0, "the mix reads the streams of the combine");
+    static_assert(hc_post != RMS_NORM_MM_POST_NONE || pre_nc == 0, "the mix reads the streams of the combine");
+    static_assert(!ar || pre_nc > 0, "the lines are done after the barrier of the mix");
     constexpr bool hc_pre = pre_nc > 0;
     constexpr int nwarps        = RMS_NORM_MM_CHUNK/WARP_SIZE;
     constexpr int rows_per_warp = (RMS_NORM_MM_MAX_ROWS + nwarps - 1)/nwarps;
@@ -3669,10 +3618,103 @@ static __global__ void __launch_bounds__(RMS_NORM_MM_CHUNK) rms_norm_mul_mat_f32
     [[maybe_unused]] float rin[DSV4_HC];
     __shared__ float post_s[DSV4_HC];
     __shared__ float comb_s[DSV4_HC*DSV4_HC];
-    if constexpr (hc_post) {
+    if constexpr (hc_post == RMS_NORM_MM_POST_IDENTITY) {
+        idst   = col0 / hp.n_embd;
+        i0     = col - idst*hp.n_embd;
+        xin    = ar ? 0.0f : hp.x[i0*hp.sx0];
+        rin[0] = hp.residual[i0*hp.sr0 + idst*hp.sr1];
+
+        __shared__ float xsum_s[RMS_NORM_MM_PRE_BLOCK/WARP_SIZE];
+        constexpr int xnc = pre_nc > 0 ? pre_nc : RMS_NORM_MM_PRE_MAX_NC;
+        float xw = 1.0f;
+        if constexpr (ar) {
+            constexpr int row_warps = RMS_NORM_MM_PRE_BLOCK/WARP_SIZE;
+            const bool norm = hp.xw != nullptr;
+            xw = norm ? hp.xw[i0] : 1.0f;
+            uint4 * slots = (uint4 *) (flags + ROW_SPLIT_SLOTS);
+            const unsigned int tag = *(volatile unsigned int *) (flags + ROW_SPLIT_EPOCH) + 1;
+            const int row_warp = blockIdx.x + warp*gridDim.x;
+            int64_t cols[1 + xnc];
+            bool    valid[1 + xnc];
+            float   sums[1 + xnc];
+            cols[0]  = i0;
+            valid[0] = true;
+#pragma unroll
+            for (int j = 0; j < xnc; ++j) {
+                cols[1 + j]  = row_warp*WARP_SIZE + lane + j*RMS_NORM_MM_PRE_BLOCK;
+                valid[1 + j] = norm && row_warp < row_warps && cols[1 + j] < hp.n_embd;
+            }
+            ggml_cuda_ar_fold_sum<1 + xnc>(hp.ar, cols, valid, sums, GGML_CUDA_SPIN_SITE_HC_POST_AR);
+            xin = sums[0];
+            if (hp.ar_t != nullptr && idst == 0) {
+                hp.ar_t[i0] = xin;
+            }
+            if (norm) {
+                float t = 0.0f;
+#pragma unroll
+                for (int j = 0; j < xnc; ++j) {
+                    t += sums[1 + j] * sums[1 + j];
+                }
+                t = warp_reduce_sum(t);
+                if (lane == 0 && row_warp < row_warps) {
+                    row_split_put(slots + row_warp, make_float2(t, 0.0f), tag);
+                }
+                if (threadIdx.x < row_warps) {
+                    xsum_s[threadIdx.x] = row_split_get(slots + threadIdx.x, tag).x;
+                }
+            }
+        } else if (hp.xw != nullptr) {
+            // thread t of rms_norm_f32<1024> is thread t % RMS_NORM_MM_CHUNK here, all the loads in flight at once
+            xw = hp.xw[i0];
+            float xs[RMS_NORM_MM_PRE_VIRT][xnc];
+#pragma unroll
+            for (int v = 0; v < RMS_NORM_MM_PRE_VIRT; ++v) {
+#pragma unroll
+                for (int j = 0; j < xnc; ++j) {
+                    const int c = threadIdx.x + v*RMS_NORM_MM_CHUNK + j*RMS_NORM_MM_PRE_BLOCK;
+                    xs[v][j] = c < hp.n_embd ? hp.x[c*hp.sx0] : 0.0f;
+                }
+            }
+#pragma unroll
+            for (int v = 0; v < RMS_NORM_MM_PRE_VIRT; ++v) {
+                float t = 0.0f;
+#pragma unroll
+                for (int j = 0; j < xnc; ++j) {
+                    t += xs[v][j] * xs[v][j];
+                }
+                t = warp_reduce_sum(t);
+                if (lane == 0) {
+                    xsum_s[v*nwarps + warp] = t;
+                }
+            }
+        }
+        if (hp.fold && threadIdx.x < hp.hc) {
+            // mul_add_sigmoid_scale_f32, then scale_f32
+            const int   ih = threadIdx.x;
+            const float v  = ggml_cuda_op_sigmoid_single(__fadd_rn(__fmul_rn(hp.f_x[ih], hp.f_m[ih % hp.f_ne_m]), hp.f_a[ih % hp.f_ne_a]));
+            const float p  = hp.f_ps * v + hp.f_pb;
+            post_s[ih] = hp.f_ps2 * p + hp.f_pb2;
+        }
+        __syncthreads();
+        if (hp.xw != nullptr) {
+            const float mean  = warp_reduce_sum(xsum_s[lane]) / hp.n_embd;
+            const float scale = rsqrtf(mean + hp.x_eps);
+            xin = scale * xin * xw;
+        }
+    }
+    if constexpr (hc_post == RMS_NORM_MM_POST_COMB) {
         idst = col0 / hp.n_embd;
         i0   = col - idst*hp.n_embd;
-        xin  = hp.x[i0*hp.sx0];
+        if constexpr (ar) {
+            const int64_t c     = i0;
+            const bool    valid = true;
+            ggml_cuda_ar_fold_sum<1>(hp.ar, &c, &valid, &xin, GGML_CUDA_SPIN_SITE_HC_POST_AR);
+            if (hp.ar_t != nullptr && idst == 0) {
+                hp.ar_t[i0] = xin;
+            }
+        } else {
+            xin = hp.x[i0*hp.sx0];
+        }
         if (hp.fold) {
 #pragma unroll
             for (int isrc = 0; isrc < DSV4_HC; ++isrc) {
@@ -3706,7 +3748,10 @@ static __global__ void __launch_bounds__(RMS_NORM_MM_CHUNK) rms_norm_mul_mat_f32
     }
 
     float xv;
-    if constexpr (hc_post) {
+    if constexpr (hc_post == RMS_NORM_MM_POST_IDENTITY) {
+        xv = dsv4_hc_post_identity(xin, hp.fold ? post_s[idst] : hp.post[idst*hp.sp0], rin[0]);
+        hp.dst[i0*hp.sd0 + idst*hp.sd1] = xv;
+    } else if constexpr (hc_post == RMS_NORM_MM_POST_COMB) {
         // dsv4_hc_post_f32<true, false>: x*p, then the residual streams times their comb weights in order, an FMUL and an
         //   FFMA chain as that kernel compiles (written out: unrolled, the compiler may contract x*p instead)
         float sum;
@@ -3771,7 +3816,7 @@ static __global__ void __launch_bounds__(RMS_NORM_MM_CHUNK) rms_norm_mul_mat_f32
     }
 
     if constexpr (hc_pre) {
-        rms_norm_mm_pre_grid<pre_nc>(partial, dst, ncols, nrows, eps, flags, hp, hq);
+        rms_norm_mm_pre_grid<pre_nc, ar>(partial, dst, ncols, nrows, eps, flags, hp, hq);
         return;
     }
 
@@ -3828,7 +3873,7 @@ bool ggml_cuda_should_fuse_rms_norm_mul_mat(const ggml_tensor * rms_norm, const 
 }
 
 bool ggml_cuda_should_fuse_dsv4_hc_post_rms_norm_mul_mat(const ggml_tensor * post, const ggml_tensor * rms_norm,
-        const ggml_tensor * mul_mat) {
+        const ggml_tensor * mul_mat, const ggml_tensor * streams) {
     static const bool off = getenv("GGML_CUDA_NO_HC_POST_NORM_MUL_MAT") != nullptr;
     if (off || post->op != GGML_OP_DSV4_HC_POST || !ggml_cuda_should_fuse_rms_norm_mul_mat(rms_norm, mul_mat)) {
         return false;
@@ -3838,15 +3883,15 @@ bool ggml_cuda_should_fuse_dsv4_hc_post_rms_norm_mul_mat(const ggml_tensor * pos
     const ggml_tensor * p        = post->src[2];
     const ggml_tensor * comb     = post->src[3];
     const ggml_tensor * flat     = rms_norm->src[0];
-    // the norm reads the dst of the combine as one row, through a view of it or the dst itself
-    const bool reads_post = flat == post || (flat->view_src == post && flat->view_offs == 0);
-    return reads_post && comb != nullptr && comb->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 &&
+    // the norm reads the streams as one row, through a view of them or the dst itself
+    const bool reads_post = flat == streams || (flat->view_src == streams && flat->view_offs == 0);
+    return reads_post && (comb != nullptr ? comb->type == GGML_TYPE_F32 : residual->ne[1] <= DSV4_HC) && x->type == GGML_TYPE_F32 &&
         residual->type == GGML_TYPE_F32 && p->type == GGML_TYPE_F32 && post->type == GGML_TYPE_F32 &&
-        x->ne[1] == 1 && ggml_is_contiguous(post) && ggml_nelements(flat) == ggml_nelements(post) &&
+        x->ne[1] == 1 && ggml_is_contiguous(streams) && ggml_are_same_shape(streams, post) && ggml_nelements(flat) == ggml_nelements(post) &&
         x->ne[0] % RMS_NORM_MM_CHUNK == 0 && residual->ne[1] <= 8 &&
-        !ggml_cuda_tensors_overlap(post, x) && !ggml_cuda_tensors_overlap(post, residual) &&
-        !ggml_cuda_tensors_overlap(post, p) && !ggml_cuda_tensors_overlap(post, comb) &&
-        !ggml_cuda_tensors_overlap(mul_mat, post);
+        !ggml_cuda_tensors_overlap(streams, x) && !ggml_cuda_tensors_overlap(streams, residual) &&
+        !ggml_cuda_tensors_overlap(streams, p) && (comb == nullptr || !ggml_cuda_tensors_overlap(streams, comb)) &&
+        !ggml_cuda_tensors_overlap(mul_mat, streams);
 }
 
 bool ggml_cuda_should_fuse_dsv4_hc_post_pre(const ggml_tensor * post, const ggml_tensor * mul_mat, const ggml_tensor * mul_w,
@@ -3869,31 +3914,69 @@ bool ggml_cuda_should_fuse_dsv4_hc_post_pre(const ggml_tensor * post, const ggml
         norm->op == GGML_OP_RMS_NORM && norm->src[0] == pre && norm->type == GGML_TYPE_F32 &&
         mul->op == GGML_OP_MUL && mul->src[0] == norm && mul->type == GGML_TYPE_F32 && ggml_is_contiguous(mul) &&
         nw->type == GGML_TYPE_F32 && ggml_is_contiguous(nw) && ggml_nelements(nw) == n_embd &&
-        ggml_nelements(mul) == n_embd && n_embd >= RMS_NORM_MM_PRE_BLOCK && n_embd <= 6*RMS_NORM_MM_PRE_BLOCK && hc <= 4 &&
+        ggml_nelements(mul) == n_embd && n_embd >= RMS_NORM_MM_PRE_BLOCK && n_embd <= RMS_NORM_MM_PRE_MAX_NC*RMS_NORM_MM_PRE_BLOCK && hc <= 4 &&
         n_embd % QK8_1 == 0 && !ggml_cuda_tensors_overlap(mul, post) &&
         // the norm and its weight run in place on the DSV4_HC_PRE dst when only the norm reads it, which is then not written
         (!pre_out || !ggml_cuda_tensors_overlap(mul, pre)) &&
         !ggml_cuda_tensors_overlap(pre, post) && !ggml_cuda_tensors_overlap(mul, mul_mat);
 }
 
-bool ggml_cuda_should_fold_dsv4_hc_post(const ggml_tensor * post, const ggml_tensor * mul_p, const ggml_tensor * add_p,
-        const ggml_tensor * scale_p, const ggml_tensor * comb) {
+bool ggml_cuda_should_fold_dsv4_hc_post(const ggml_tensor * post, const ggml_cuda_hc_post_fold & fold) {
     static const bool off = getenv("GGML_CUDA_NO_HC_POST_FOLD") != nullptr;
     if (off) {
         return false;
     }
-    const ggml_tensor * x     = mul_p->src[0];
+    const ggml_tensor * x    = fold.mul->src[0];
+    const ggml_tensor * comb = fold.comb;
+    // the blocks read the mixes while others write the dst
+    if (post->src[2] != (fold.scale2 != nullptr ? fold.scale2 : fold.scale) || post->src[3] != comb || post->ne[2] != 1 ||
+            x->ne[1] != 1 || fold.add->src[0] != fold.mul || fold.scale->src[0]->src[0] != fold.add ||
+            ggml_cuda_tensors_overlap(post, x)) {
+        return false;
+    }
+    if (comb == nullptr) {
+        if (x->ne[0] != post->src[1]->ne[1] || x->ne[0] > DSV4_HC) {
+            return false;
+        }
+        if (fold.norm != nullptr) {
+            const ggml_tensor * x0 = fold.norm->src[0];
+            const ggml_tensor * w  = fold.norm_mul->src[1];
+            const int64_t n_embd = post->ne[0];
+            return post->src[0] == fold.norm_mul && fold.norm_mul->src[0] == fold.norm && x0->type == GGML_TYPE_F32 &&
+                x0->nb[0] == sizeof(float) && ggml_nelements(x0) == n_embd && x0->ne[0] == n_embd && w->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(w) && ggml_nelements(w) == n_embd && fold.norm_mul->type == GGML_TYPE_F32 &&
+                n_embd >= RMS_NORM_MM_PRE_BLOCK && n_embd <= RMS_NORM_MM_PRE_MAX_NC*RMS_NORM_MM_PRE_BLOCK &&
+                !ggml_cuda_tensors_overlap(post, x0);
+        }
+        return true;
+    }
     const ggml_tensor * mixes = comb->src[0];
-    return post->src[2] == scale_p && post->src[3] == comb && comb->op == GGML_OP_DSV4_HC_COMB &&
-        post->src[1]->ne[1] == DSV4_HC && post->ne[2] == 1 && x->ne[0] == DSV4_HC && x->ne[1] == 1 &&
+    return fold.scale2 == nullptr && fold.norm == nullptr && comb->op == GGML_OP_DSV4_HC_COMB &&
+        post->src[1]->ne[1] == DSV4_HC && x->ne[0] == DSV4_HC &&
         mixes->type == GGML_TYPE_F32 && mixes->ne[0] == (2 + DSV4_HC)*DSV4_HC && mixes->ne[1] == 1 &&
         comb->src[1]->type == GGML_TYPE_F32 && comb->src[1]->ne[0] >= 3 && comb->src[2]->type == GGML_TYPE_F32 &&
-        comb->src[2]->ne[0] == mixes->ne[0] && add_p->src[0] == mul_p && scale_p->src[0]->src[0] == add_p;
+        comb->src[2]->ne[0] == mixes->ne[0] && !ggml_cuda_tensors_overlap(post, mixes);
 }
 
-static void ggml_cuda_rms_norm_mul_mat_launch(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul_mat,
+const ggml_tensor * ggml_cuda_dsv4_hc_post_ar_input(const ggml_tensor * post, const ggml_cuda_hc_post_fold * fold) {
+    const ggml_tensor * x = fold != nullptr && fold->norm != nullptr ? fold->norm->src[0] : post->src[0];
+    const int64_t n_embd = post->ne[0];
+    return x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ggml_nelements(x) == n_embd && n_embd % 4 == 0 ? x : nullptr;
+}
+
+static engram_params engram_params_of(const ggml_cuda_engram_args & a, ggml_tensor * dst) {
+    return {
+        (const float *) a.kv->data, (const float *) a.kv_b->data, (const float *) a.x->data, (const float *) a.gate_w->data,
+        (const float *) a.gamma->data, (const float *) a.hc_scale->data, (const float *) a.valid->data, (float *) dst->data, (int) a.valid->ne[0],
+        a.eps_x, a.eps_key, a.eps_value, a.dot_scale, a.dot_bias, a.clamp_min, a.clamp_max, a.sign_scale, a.sign_bias,
+    };
+}
+
+// engram: only a launch that takes it, false if there is none; dry: nothing runs
+static bool ggml_cuda_rms_norm_mul_mat_launch(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul_mat,
         const ggml_tensor * post, const ggml_tensor * mul_w, const ggml_tensor * add_w, const ggml_tensor * scale_w,
-        ggml_tensor * pre, const bool pre_out, ggml_tensor * norm2, ggml_tensor * mul2, const ggml_tensor * const * fold) {
+        ggml_tensor * pre, const bool pre_out, ggml_tensor * norm2, ggml_tensor * mul2, const ggml_cuda_hc_post_fold * fold,
+        const ggml_cuda_ar_fold_args * ar_args = nullptr, const engram_params * engram = nullptr, const bool dry = false) {
     const ggml_tensor * x = rms_norm->src[0];
     const ggml_tensor * w = mul_mat->src[0];
     float eps;
@@ -3908,24 +3991,23 @@ static void ggml_cuda_rms_norm_mul_mat_launch(ggml_backend_cuda_context & ctx, g
         hp.x        = (const float *) px->data;
         hp.residual = (const float *) residual->data;
         hp.post     = (const float *) p->data;
-        hp.comb     = (const float *) comb->data;
+        hp.comb     = comb != nullptr ? (const float *) comb->data : nullptr;
         hp.dst      = (float *) post->data;
         hp.sx0      = px->nb[0]/sizeof(float);
         hp.sr0      = residual->nb[0]/sizeof(float);
         hp.sr1      = residual->nb[1]/sizeof(float);
         hp.sp0      = p->nb[0]/sizeof(float);
-        hp.sc0      = comb->nb[0]/sizeof(float);
-        hp.sc1      = comb->nb[1]/sizeof(float);
+        hp.sc0      = comb != nullptr ? comb->nb[0]/sizeof(float) : 0;
+        hp.sc1      = comb != nullptr ? comb->nb[1]/sizeof(float) : 0;
         hp.sd0      = post->nb[0]/sizeof(float);
         hp.sd1      = post->nb[1]/sizeof(float);
         hp.n_embd   = (int) px->ne[0];
         hp.hc       = (int) residual->ne[1];
         if (fold) {
-            // fold = { MUL, ADD, SCALE, DSV4_HC_COMB } before the combine, see ggml_cuda_should_fold_dsv4_hc_post
-            const ggml_tensor * mul_p   = fold[0];
-            const ggml_tensor * add_p   = fold[1];
-            const ggml_tensor * scale_p = fold[2];
-            const ggml_tensor * cb      = fold[3];
+            const ggml_tensor * mul_p   = fold->mul;
+            const ggml_tensor * add_p   = fold->add;
+            const ggml_tensor * scale_p = fold->scale;
+            const ggml_tensor * cb      = fold->comb;
             hp.fold     = true;
             hp.f_x      = (const float *) mul_p->src[0]->data;
             hp.f_m      = (const float *) mul_p->src[1]->data;
@@ -3934,14 +4016,23 @@ static void ggml_cuda_rms_norm_mul_mat_launch(ggml_backend_cuda_context & ctx, g
             hp.f_ne_a   = (int) add_p->src[1]->ne[0];
             memcpy(&hp.f_ps, (const float *) scale_p->op_params + 0, sizeof(float));
             memcpy(&hp.f_pb, (const float *) scale_p->op_params + 1, sizeof(float));
-            hp.f_mixes  = (const float *) cb->src[0]->data;
-            hp.f_sm0    = cb->src[0]->nb[0]/sizeof(float);
-            hp.f_cscale = (const float *) cb->src[1]->data;
-            hp.f_ss0    = cb->src[1]->nb[0]/sizeof(float);
-            hp.f_cbase  = (const float *) cb->src[2]->data;
-            hp.f_sb0    = cb->src[2]->nb[0]/sizeof(float);
-            hp.f_eps    = ggml_get_op_params_f32(cb, 0);
-            hp.f_iter   = ggml_get_op_params_i32(cb, 1);
+            if (cb != nullptr) {
+                hp.f_mixes  = (const float *) cb->src[0]->data;
+                hp.f_sm0    = cb->src[0]->nb[0]/sizeof(float);
+                hp.f_cscale = (const float *) cb->src[1]->data;
+                hp.f_ss0    = cb->src[1]->nb[0]/sizeof(float);
+                hp.f_cbase  = (const float *) cb->src[2]->data;
+                hp.f_sb0    = cb->src[2]->nb[0]/sizeof(float);
+                hp.f_eps    = ggml_get_op_params_f32(cb, 0);
+                hp.f_iter   = ggml_get_op_params_i32(cb, 1);
+            }
+            hp.f_ps2    = fold->scale2 != nullptr ? ggml_get_op_params_f32(fold->scale2, 0) : 1.0f;
+            hp.f_pb2    = fold->scale2 != nullptr ? ggml_get_op_params_f32(fold->scale2, 1) : 0.0f;
+            if (fold->norm != nullptr) {
+                hp.x     = (const float *) fold->norm->src[0]->data;
+                hp.xw    = (const float *) fold->norm_mul->src[1]->data;
+                hp.x_eps = ggml_get_op_params_f32(fold->norm, 0);
+            }
         }
     }
 
@@ -3962,10 +4053,40 @@ static void ggml_cuda_rms_norm_mul_mat_launch(ggml_backend_cuda_context & ctx, g
         hq.nw    = (const float *) mul2->src[1]->data;
         hq.dst   = (float *) mul2->data;
         int64_t ne_padded = 0;
-        hq.q8        = (block_q8_1 *) ctx.q8_1_emit_alloc(mul2, ne_padded);
+        hq.q8        = dry ? nullptr : (block_q8_1 *) ctx.q8_1_emit_alloc(mul2, ne_padded);
         hq.ne_padded = (int) ne_padded;
         hq.nc        = (int) ((pre->ne[0] + RMS_NORM_MM_PRE_BLOCK - 1)/RMS_NORM_MM_PRE_BLOCK);
     }
+
+    if (engram != nullptr) {
+        hp.dst = engram->dst;
+        if (dry) {
+            return ggml_cuda_hc_post_pre_sums(ctx, w, (float *) mul_mat->data, eps, hp, hq, false, engram, true);
+        }
+    }
+
+    bool ar = ar_args != nullptr;
+    if (pre) {
+        const ggml_tensor * t = ggml_cuda_dsv4_hc_post_ar_input(post, fold);
+        if (ar) {
+            GGML_ASSERT(t != nullptr);
+            hp.ar = *ar_args;
+        } else if (t != nullptr && ggml_cuda_ar_fold_test_mode() != 0) {
+            hp.ar = ggml_cuda_ar_fold_test_push(ctx, t);
+            ar    = true;
+        }
+        if (ar) {
+            // an output on it: it is dead after the launch
+            const bool over = ggml_cuda_tensors_overlap(t, x) || ggml_cuda_tensors_overlap(t, post) || ggml_cuda_tensors_overlap(t, mul_mat) ||
+                ggml_cuda_tensors_overlap(t, mul2) || (pre_out && ggml_cuda_tensors_overlap(t, pre));
+            hp.ar_t = over ? nullptr : (float *) t->data;
+        }
+    }
+    GGML_ASSERT(!ar || pre != nullptr);
+    if (pre && ggml_cuda_hc_post_pre_sums(ctx, w, (float *) mul_mat->data, eps, hp, hq, ar, engram)) {
+        return true;
+    }
+    GGML_ASSERT(engram == nullptr);
 
     const int ncols   = (int) x->ne[0];
     const int nblocks = (ncols + RMS_NORM_MM_CHUNK - 1)/RMS_NORM_MM_CHUNK;
@@ -3974,28 +4095,50 @@ static void ggml_cuda_rms_norm_mul_mat_launch(ggml_backend_cuda_context & ctx, g
         kernel<<<nblocks, RMS_NORM_MM_CHUNK, 0, ctx.stream()>>>((const float *) x->data, (const char *) w->data,
             w->nb[1], partial.get(), (float *) mul_mat->data, ncols, (int) w->ne[1], eps, ctx.block_flags_get(), hp, hq);
     };
-    const auto launch_type = [&](auto wtype) {
-        constexpr ggml_type t = decltype(wtype)::value;
-        if (!pre) {
-            post ? launch(rms_norm_mul_mat_f32<t, true, 0>) : launch(rms_norm_mul_mat_f32<t, false, 0>);
-            return;
-        }
-        switch (hq.nc) {
-            case 1: launch(rms_norm_mul_mat_f32<t, true, 1>); break;
-            case 2: launch(rms_norm_mul_mat_f32<t, true, 2>); break;
-            case 3: launch(rms_norm_mul_mat_f32<t, true, 3>); break;
-            case 4: launch(rms_norm_mul_mat_f32<t, true, 4>); break;
-            case 5: launch(rms_norm_mul_mat_f32<t, true, 5>); break;
-            case 6: launch(rms_norm_mul_mat_f32<t, true, 6>); break;
-            default: GGML_ABORT("fatal error");
+    const auto launch_nc = [&](auto wtype, auto post_type, auto nc) {
+        constexpr ggml_type        t = decltype(wtype)::value;
+        constexpr rms_norm_mm_post p = decltype(post_type)::value;
+        constexpr int              n = decltype(nc)::value;
+        if (ar) {
+            launch(rms_norm_mul_mat_f32<t, p, n, true>);
+        } else {
+            launch(rms_norm_mul_mat_f32<t, p, n, false>);
         }
     };
-    if (w->type == GGML_TYPE_Q8_0) {
-        launch_type(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>());
+    const auto launch_type = [&](auto wtype, auto post_type) {
+        constexpr ggml_type        t = decltype(wtype)::value;
+        constexpr rms_norm_mm_post p = decltype(post_type)::value;
+        if constexpr (p == RMS_NORM_MM_POST_NONE) {
+            launch(rms_norm_mul_mat_f32<t, p, 0, false>);
+        } else {
+            switch (hq.nc) {
+                case 0: launch(rms_norm_mul_mat_f32<t, p, 0, false>); break;
+                case 1: launch_nc(wtype, post_type, std::integral_constant<int, 1>()); break;
+                case 2: launch_nc(wtype, post_type, std::integral_constant<int, 2>()); break;
+                case 3: launch_nc(wtype, post_type, std::integral_constant<int, 3>()); break;
+                case 4: launch_nc(wtype, post_type, std::integral_constant<int, 4>()); break;
+                case 5: launch_nc(wtype, post_type, std::integral_constant<int, 5>()); break;
+                case 6: launch_nc(wtype, post_type, std::integral_constant<int, 6>()); break;
+                default: GGML_ABORT("fatal error");
+            }
+        }
+    };
+    const auto launch_post = [&](auto post_type) {
+        if (w->type == GGML_TYPE_Q8_0) {
+            launch_type(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>(), post_type);
+        } else {
+            launch_type(std::integral_constant<ggml_type, GGML_TYPE_F32>(), post_type);
+        }
+    };
+    if (post == nullptr) {
+        launch_post(std::integral_constant<rms_norm_mm_post, RMS_NORM_MM_POST_NONE>());
+    } else if (post->src[3] != nullptr) {
+        launch_post(std::integral_constant<rms_norm_mm_post, RMS_NORM_MM_POST_COMB>());
     } else {
-        launch_type(std::integral_constant<ggml_type, GGML_TYPE_F32>());
+        launch_post(std::integral_constant<rms_norm_mm_post, RMS_NORM_MM_POST_IDENTITY>());
     }
     CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 void ggml_cuda_op_rms_norm_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul_mat) {
@@ -4003,14 +4146,23 @@ void ggml_cuda_op_rms_norm_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor 
 }
 
 void ggml_cuda_op_dsv4_hc_post_rms_norm_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml_tensor * rms_norm,
-        ggml_tensor * mul_mat, const ggml_tensor * const * fold) {
+        ggml_tensor * mul_mat, const ggml_cuda_hc_post_fold * fold) {
     ggml_cuda_rms_norm_mul_mat_launch(ctx, rms_norm, mul_mat, post, nullptr, nullptr, nullptr, nullptr, false, nullptr, nullptr, fold);
 }
 
 void ggml_cuda_op_dsv4_hc_post_pre(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml_tensor * rms_norm,
         ggml_tensor * mul_mat, const ggml_tensor * mul_w, const ggml_tensor * add_w, const ggml_tensor * scale_w,
-        ggml_tensor * pre, const bool pre_out, ggml_tensor * norm2, ggml_tensor * mul2, const ggml_tensor * const * fold) {
-    ggml_cuda_rms_norm_mul_mat_launch(ctx, rms_norm, mul_mat, post, mul_w, add_w, scale_w, pre, pre_out, norm2, mul2, fold);
+        ggml_tensor * pre, const bool pre_out, ggml_tensor * norm2, ggml_tensor * mul2, const ggml_cuda_hc_post_fold * fold,
+        const ggml_cuda_ar_fold_args * ar) {
+    ggml_cuda_rms_norm_mul_mat_launch(ctx, rms_norm, mul_mat, post, mul_w, add_w, scale_w, pre, pre_out, norm2, mul2, fold, ar);
+}
+
+bool ggml_cuda_op_dsv4_hc_post_engram_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * post, const ggml_cuda_engram_args & a,
+        ggml_tensor * streams, ggml_tensor * rms_norm, ggml_tensor * mul_mat, const ggml_tensor * mul_w, const ggml_tensor * add_w,
+        const ggml_tensor * scale_w, ggml_tensor * pre, const bool pre_out, ggml_tensor * norm2, ggml_tensor * mul2,
+        const ggml_cuda_hc_post_fold * fold, const ggml_cuda_ar_fold_args * ar, const bool dry) {
+    const engram_params p = engram_params_of(a, streams);
+    return ggml_cuda_rms_norm_mul_mat_launch(ctx, rms_norm, mul_mat, post, mul_w, add_w, scale_w, pre, pre_out, norm2, mul2, fold, ar, &p, dry);
 }
 
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -4327,5 +4479,129 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
     depth_mix_f32<DEPTH_MIX_MAX_X><<<grid, nth, 0, ctx.stream()>>>(
         (const float *) x->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data, nc4, x->ne[1],
         x->nb[1]/ts, x->nb[2]/ts, cur->nb[2]/ts, query->nb[1]/ts, dst->nb[1]/ts, dst->nb[2]/ts, eps, scale);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static constexpr int ENGRAM_BLOCK = 1024;
+
+// One block per stream and token, NC columns a thread. The steps round as the ops apart: the sums of the norms are those of
+//   rms_norm_f32<1024>, the sum of the gate that of reduce_rows_f32 with 512 threads.
+template <int NC>
+static __global__ void __launch_bounds__(ENGRAM_BLOCK) engram_f32(const engram_params a) {
+    constexpr int n      = NC*ENGRAM_BLOCK;
+    constexpr int n_half = ENGRAM_BLOCK/2;
+    constexpr int n_warp = ENGRAM_BLOCK/WARP_SIZE;
+    static_assert(2*NC <= 8, "reduce_row_f32 sums up to 8 columns a thread in one pass");
+    __shared__ float s_sum[3*n_warp];
+    __shared__ float s_col[NC*n_half];
+
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+    const int hc   = gridDim.x;
+    const int s    = blockIdx.x;
+    const int t    = blockIdx.y;
+
+    const float * kv  = a.kv  + (int64_t) t*(hc + 1)*n;
+    const float * x   = a.x   + ((int64_t) t*hc + s)*n;
+    float       * dst = a.dst + ((int64_t) t*hc + s)*n;
+
+    float xv[NC], key[NC], val[NC], w[NC], gamma[NC], off[NC];
+#pragma unroll
+    for (int i = 0; i < NC; ++i) {
+        const int col = tid + i*ENGRAM_BLOCK;
+        xv[i]    = x[col];
+        key[i]   = __fadd_rn(kv[s*n  + col], a.kv_b[s*n  + col]);
+        val[i]   = __fadd_rn(kv[hc*n + col], a.kv_b[hc*n + col]);
+        w[i]     = a.gate_w[s*n + col];
+        gamma[i] = a.gamma[col];
+        off[i]   = a.hc_scale[s*n + col];
+    }
+    const float ok = warp_reduce_sum(lane < a.n_valid ? a.valid[t*a.n_valid + lane] : 0.0f) > 0.0f ? 1.0f : 0.0f;
+
+    float sum[3] = { 0.0f, 0.0f, 0.0f };
+#pragma unroll
+    for (int i = 0; i < NC; ++i) {
+        sum[0] = __fmaf_rn(xv[i],  xv[i],  sum[0]);
+        sum[1] = __fmaf_rn(key[i], key[i], sum[1]);
+        sum[2] = __fmaf_rn(val[i], val[i], sum[2]);
+    }
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        sum[k] = warp_reduce_sum(sum[k]);
+        if (lane == 0) {
+            s_sum[k*n_warp + warp] = sum[k];
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        sum[k] = warp_reduce_sum(s_sum[k*n_warp + lane]); // a lane per warp
+    }
+    const float fx = rsqrtf(sum[0]/n + a.eps_x);
+    const float fk = rsqrtf(sum[1]/n + a.eps_key);
+    const float fv = rsqrtf(sum[2]/n + a.eps_value);
+
+    // the products of the gate, those of the upper half of the threads through shared memory
+    float p[NC];
+#pragma unroll
+    for (int i = 0; i < NC; ++i) {
+        p[i] = __fmul_rn(__fmul_rn(__fmul_rn(fk, key[i]), __fmul_rn(fx, xv[i])), w[i]);
+        if (tid >= n_half) {
+            s_col[i*n_half + tid - n_half] = p[i];
+        }
+    }
+    __syncthreads();
+    float dot = 0.0f;
+    if (tid < n_half) {
+#pragma unroll
+        for (int i = 0; i < NC; ++i) {
+            dot = __fadd_rn(dot, p[i]);
+            dot = __fadd_rn(dot, s_col[i*n_half + tid]);
+        }
+        dot = warp_reduce_sum(dot);
+        if (lane == 0) {
+            s_sum[warp] = dot;
+        }
+    }
+    __syncthreads();
+    dot = warp_reduce_sum(lane < n_warp/2 ? s_sum[lane] : 0.0f);
+    const float gate = engram_gate(a, dot);
+
+#pragma unroll
+    for (int i = 0; i < NC; ++i) {
+        const float signal = __fmul_rn(__fmul_rn(fv, val[i]), gamma[i]);
+        const float delta  = __fmul_rn(__fmul_rn(signal, __fadd_rn(gate, off[i])), ok);
+        dst[tid + i*ENGRAM_BLOCK] = __fadd_rn(xv[i], delta);
+    }
+}
+
+bool ggml_cuda_op_engram_supported(const ggml_cuda_engram_args & a, const ggml_tensor * dst) {
+    const int64_t n  = a.x->ne[0];
+    const int64_t hc = a.x->ne[1];
+    const int64_t nt = a.x->ne[2];
+    for (const ggml_tensor * t : { a.kv, a.kv_b, a.x, a.gate_w, a.gamma, a.hc_scale, a.valid, dst }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+    return n % ENGRAM_BLOCK == 0 && n/ENGRAM_BLOCK >= 1 && n/ENGRAM_BLOCK <= 4 && a.x->ne[3] == 1 && nt <= UINT16_MAX && ggml_are_same_shape(a.x, dst) &&
+        a.kv->ne[0] == n && a.kv->ne[1] == hc + 1 && a.kv->ne[2] == nt && a.kv->ne[3] == 1 &&
+        a.kv_b->ne[0] == n && ggml_nelements(a.kv_b) == n*(hc + 1) && a.gate_w->ne[0] == n && ggml_nelements(a.gate_w) == n*hc &&
+        a.gamma->ne[0] == n && ggml_nelements(a.gamma) == n && a.hc_scale->ne[0] == n && ggml_nelements(a.hc_scale) == n*hc &&
+        a.valid->ne[0] <= WARP_SIZE && ggml_nelements(a.valid) == a.valid->ne[0]*nt;
+}
+
+void ggml_cuda_op_engram(ggml_backend_cuda_context & ctx, const ggml_cuda_engram_args & a, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_cuda_op_engram_supported(a, dst));
+    const engram_params p = engram_params_of(a, dst);
+    const dim3 grid(a.x->ne[1], a.x->ne[2], 1);
+    switch (a.x->ne[0]/ENGRAM_BLOCK) {
+        case 1: engram_f32<1><<<grid, ENGRAM_BLOCK, 0, ctx.stream()>>>(p); break;
+        case 2: engram_f32<2><<<grid, ENGRAM_BLOCK, 0, ctx.stream()>>>(p); break;
+        case 3: engram_f32<3><<<grid, ENGRAM_BLOCK, 0, ctx.stream()>>>(p); break;
+        case 4: engram_f32<4><<<grid, ENGRAM_BLOCK, 0, ctx.stream()>>>(p); break;
+        default: GGML_ABORT("fatal error");
+    }
     CUDA_CHECK(cudaGetLastError());
 }

@@ -2,14 +2,18 @@
 
 #include "common.cuh"
 #include "fattn-common.cuh"
+#include "common-reduce.cuh"
+#include "block-sync.cuh"
+#include "fattn.cuh"
 
 // One token of MLA's absorbed attention on Volta tensor cores (mma.m8n8k4): K rows of 576 values (the 512-dim latent
-// and the 64-dim rope part) in F16 or q8_0, V the first 512 dims of the same rows, 8 Q heads on a K/V head. LongCat-Next under
-// -sm tensor has exactly this per device: 8 of its 32 heads on the one latent head. The tile kernel does the same work
+// and the 64-dim rope part) in F16 or q8_0, V the first 512 dims of the same rows, a multiple of 8 Q heads on a K/V head.
+// LongCat-Next and Hy4.1 under -sm tensor have this per device: 8 or 16 of their 32 or 64 heads on the one latent head. The tile kernel does the same work
 // on the FP16 FMA units at ~13% of their peak (compute/latency bound), well above the time to read the cache.
 //
 // A block of 8 warps takes the 8 heads and walks 32-cell tiles of its share of the cells; the shares of the parallel
-// blocks are merged by flash_attn_combine_results (launch_fattn). Per tile:
+// blocks are merged by the blocks themselves once all of them are stored, or by flash_attn_combine_results (launch_fattn).
+// Per tile:
 //   1. The tile (32 x 576 halves) is stored to shared memory; the loads of the next tile are issued right after and
 //      land in registers while this one is computed (Volta has no cp.async). A q8_0 cache is converted to F16 on the
 //      way to shared memory, each value q*d rounded once (bitwise the conversion of the cache to F16).
@@ -40,7 +44,36 @@ constexpr int PIECES  = DKQ/8;                 // 16-byte pieces of a K row
 constexpr int CHUNKS  = NC*PIECES/THREADS;     // pieces of a tile per thread
 constexpr int SPITCH  = NC + 2;                // floats per (head, warp) row of the partial scores: conflict-free stores
 constexpr int PPITCH  = NC + 8;                // halves per row of P
+constexpr int MAX_SPLIT = NC*PITCH*(int) sizeof(half)/(NW*(int) sizeof(float2)); // shares of a merge: their state in place of a tile
 static_assert(NC*PIECES % THREADS == 0, "tile pieces must split evenly");
+
+struct params {
+    const char * Q;
+    const char * K;
+    const char * mask;
+    const char * sinks;
+    const int  * KV_max;
+    const int  * KV_rows;
+    const int  * KV_ranges;
+    float      * parts;     // [stream][head][share][DV], or the output with one share
+    float2     * meta;      // [stream][head][share]
+    float      * out;       // merged: the output, with its q8_1 copy if q8 is not nullptr
+    block_q8_1 * q8;
+    unsigned int * flags;
+    float   scale;
+    int     n_head;
+    int     n_stream;
+    int     n_kv;
+    int     n_kv_head;
+    int     mask_ne1;
+    int     mask_ne3;
+    int64_t q_nb2;
+    int64_t q_nb3;
+    int64_t k_nb1;
+    int64_t k_nb2;
+    int64_t k_nb3;
+    int64_t mask_nb3;
+};
 
 #ifdef VOLTA_MMA_AVAILABLE
 static __device__ __forceinline__ void mma_row_col(float (&c)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
@@ -63,38 +96,10 @@ static __device__ __forceinline__ uint32_t pack_half2(const float lo, const floa
 }
 #endif // VOLTA_MMA_AVAILABLE
 
-template <ggml_type type_K>
-__launch_bounds__(THREADS, 2)
-static __global__ void flash_attn_volta_mla(
-        const char * __restrict__ Q,
-        const char * __restrict__ K,
-        const char * __restrict__ V,
-        const char * __restrict__ mask,
-        const char * __restrict__ sinks,
-        const int  * __restrict__ KV_max,
-        const int  * __restrict__ KV_rows,
-        const int  * __restrict__ KV_ranges,
-        float      * __restrict__ dst,
-        float2     * __restrict__ dst_meta,
-        const float scale,
-        const float max_bias,
-        const float m0,
-        const float m1,
-        const uint32_t n_head_log2,
-        const float logit_softcap,
-        const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
-                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
-        const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
-                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
-                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
-                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int64_t nb32, const int64_t nb33,
-        const fattn_rel_pos rel_pos) {
-    GGML_UNUSED(rel_pos);
+// merge: the output from the shares of all blocks, which are resident at once
+template <ggml_type type_K, bool merge>
+static __device__ __forceinline__ void block(const params & a) {
 #ifdef VOLTA_MMA_AVAILABLE
-    GGML_UNUSED_VARS(V, sinks, KV_rows, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, nb01, ne10, ne13,
-        nb21, nb22, nb23, ne32, nb31, nb32);
-
     __shared__ __align__(16) half  tile_k[NC*PITCH];
     __shared__ __align__(16) float s_part[NW*NH*SPITCH];
     __shared__ __align__(16) half  p_tile[NH*PPITCH];
@@ -108,53 +113,30 @@ static __global__ void flash_attn_volta_mla(
     const int hi   = lane / 16;
 
     // a block takes NH Q heads of one K/V head
-    const int gqa_ratio    = ne02 / ne12;
+    const int gqa_ratio    = a.n_head / a.n_kv_head;
     const int ntiles_z_gqa = gqa_ratio / NH;
-    const int sequence     = blockIdx.z / (ne12*ntiles_z_gqa);
-    const int z_KV         = blockIdx.z / ntiles_z_gqa - sequence*ne12;
+    const int sequence     = blockIdx.z / (a.n_kv_head*ntiles_z_gqa);
+    const int z_KV         = blockIdx.z / ntiles_z_gqa - sequence*a.n_kv_head;
     const int zt_gqa       = blockIdx.z % ntiles_z_gqa;
     const int head0        = z_KV*gqa_ratio + zt_gqa*NH;
 
-    const char * K_rows = K + nb13*sequence + nb12*z_KV;
-    const half * maskh  = (const half *) (mask + nb33*(sequence % ne33)); // one token: mask row 0, one mask head
+    const char * K_rows = a.K + a.k_nb3*sequence + a.k_nb2*z_KV;
+    const half * maskh  = (const half *) (a.mask + a.mask_nb3*(sequence % a.mask_ne3)); // one token: mask row 0, one mask head
 
     ggml_cuda_pdl_sync();
-
-    // the KV range of the token, as in the tile kernel: its end, then a fully masked hole [lo, hi) to skip
-    int k_end   = ne11;
-    int hole_lo = 0;
-    int hole_hi = 0;
-    if (KV_ranges) {
-        ggml_cuda_fattn_tile_range(KV_ranges, sequence % ne33, 0, 1, ne31, ne11, k_end, hole_lo, hole_hi);
-    } else if (KV_max) {
-        const int i_KV = sequence*gridDim.x + blockIdx.x;
-        const int n_KV = ne03*gridDim.x;
-        k_end   = KV_max[i_KV];
-        hole_lo = KV_max[1*n_KV + i_KV];
-        hole_hi = KV_max[2*n_KV + i_KV];
-    }
-
-    const int stride = gridDim.y*NC;
-    const auto skip_hole = [&](const int k) {
-        if (k < hole_lo || k >= hole_hi) {
-            return k;
-        }
-        return k + (hole_hi - k + stride - 1) / stride * stride;
-    };
 
     // Q as A fragments, scaled, F16: head t + 4*hi of the block, the 9 k-steps of this quad pair's half kh of the
     //     warp's dims (8 of the latent at 64*warp + 32*kh, 1 of the rope part at DV + 8*warp + 4*kh)
     const int kh   = qp & 1;
     const int d_lt = 64*warp + 32*kh;
     const int d_rp = DV + 8*warp + 4*kh;
-    uint32_t qa[9][2];
+    // the loads of Q and of the first tile go out before the wait for any of them and for the range
+    float4 qv[9];
     {
-        const float * Qh = (const float *) (Q + nb03*sequence + nb02*(head0 + t + 4*hi));
+        const float * Qh = (const float *) (a.Q + a.q_nb3*sequence + a.q_nb2*(head0 + t + 4*hi));
 #pragma unroll
         for (int j = 0; j < 9; ++j) {
-            const float4 x = *(const float4 *) (Qh + (j < 8 ? d_lt + 4*j : d_rp));
-            qa[j][0] = pack_half2(x.x*scale, x.y*scale);
-            qa[j][1] = pack_half2(x.z*scale, x.w*scale);
+            qv[j] = *(const float4 *) (Qh + (j < 8 ? d_lt + 4*j : d_rp));
         }
     }
 
@@ -176,7 +158,8 @@ static __global__ void flash_attn_volta_mla(
     const uint32_t sel_q = q_odd ? 0x7654 : 0x5432;        // the 8 quants out of the 3 words, 4 by 4
     const uint32_t sel_d = q_odd ? 0x3232 : 0x1010;        // d twice out of its word
     const auto load_tile = [&](const int k0) {
-        const char * row = K_rows + int64_t(k0 + ld_row)*nb11;
+        const int    k   = k0 + ld_row;
+        const char * row = K_rows + int64_t(a.KV_rows ? a.KV_rows[k] : k)*a.k_nb1;
         if constexpr (type_K == GGML_TYPE_F16) {
             const uint4 * src = (const uint4 *) (row + ld_col*sizeof(half));
 #pragma unroll
@@ -222,6 +205,40 @@ static __global__ void flash_attn_volta_mla(
         }
     };
 
+    const int k_first = blockIdx.y*NC;
+    if (k_first < a.n_kv) {
+        load_tile(k_first);
+    }
+
+    // the KV range of the token, as in the tile kernel: its end, then a fully masked hole [lo, hi) to skip
+    int k_end   = a.n_kv;
+    int hole_lo = 0;
+    int hole_hi = 0;
+    if (a.KV_ranges) {
+        ggml_cuda_fattn_tile_range(a.KV_ranges, sequence % a.mask_ne3, 0, 1, a.mask_ne1, a.n_kv, k_end, hole_lo, hole_hi);
+    } else if (a.KV_max) {
+        const int i_KV = sequence*gridDim.x + blockIdx.x;
+        const int n_KV = a.n_stream*gridDim.x;
+        k_end   = a.KV_max[i_KV];
+        hole_lo = a.KV_max[1*n_KV + i_KV];
+        hole_hi = a.KV_max[2*n_KV + i_KV];
+    }
+
+    const int stride = gridDim.y*NC;
+    const auto skip_hole = [&](const int k) {
+        if (k < hole_lo || k >= hole_hi) {
+            return k;
+        }
+        return k + (hole_hi - k + stride - 1) / stride * stride;
+    };
+
+    uint32_t qa[9][2];
+#pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        qa[j][0] = pack_half2(qv[j].x*a.scale, qv[j].y*a.scale);
+        qa[j][1] = pack_half2(qv[j].z*a.scale, qv[j].w*a.scale);
+    }
+
     float o[2][8];
 #pragma unroll
     for (int jj = 0; jj < 2; ++jj) {
@@ -233,6 +250,11 @@ static __global__ void flash_attn_volta_mla(
     // the softmax state of head `warp`, the same in every lane of the warp
     float m_run = -FLT_MAX/2.0f;
     float l_run = 0.0f;
+    if (a.sinks && blockIdx.y == 0) {
+        // the sink of a head is one more score, with a zero V row
+        m_run = ((const float *) a.sinks)[head0 + warp];
+        l_run = 1.0f;
+    }
 
     // B .col column n = t + 4*hi of round r of quad pair q is cell 4*(2*r + (q >> 1)) + t + 16*hi: the quad pairs
     //     of a 16-byte shared load read 4 rows 4 banks apart at dims 32 apart, of an 8-byte load rows 16 banks apart
@@ -240,11 +262,12 @@ static __global__ void flash_attn_volta_mla(
     // B .row: the 8 V dims of this thread, two output blocks of 4; the quad pairs of a 16-byte load are 32 dims apart
     const int    dims_o = 64*warp + 32*(qp & 1) + 8*(qp >> 1) + 16*hi;
 
-    int k0 = skip_hole(blockIdx.y*NC);
-    if (k0 < k_end) {
+    int k0 = skip_hole(k_first);
+    if (k0 != k_first && k0 < k_end) {
         load_tile(k0);
     }
     while (k0 < k_end) {
+        const half mask_v = maskh[k0 + lane]; // a lane a cell, in flight until the scores are there
         store_tile();
         __syncthreads(); // the tile is visible
 
@@ -295,7 +318,7 @@ static __global__ void flash_attn_volta_mla(
 
         // online softmax of head `warp` over the 32 cells of the tile, a lane a cell
         {
-            float x = __half2float(maskh[k0 + lane]);
+            float x = __half2float(mask_v);
 #pragma unroll
             for (int w = 0; w < NW; ++w) {
                 x += s_part[(warp*NW + w)*SPITCH + lane];
@@ -340,8 +363,8 @@ static __global__ void flash_attn_volta_mla(
     if (lane == 0) {
         alpha_s[warp] = gridDim.y == 1 ? fattn_rowsum_inv(l_run) : 1.0f;
         if (gridDim.y != 1) {
-            const int j_dst = ((sequence*int(ne01.z))*ne02 + head0 + warp)*gridDim.y + blockIdx.y;
-            dst_meta[j_dst] = make_float2(m_run, l_run);
+            const int j_dst = (sequence*a.n_head + head0 + warp)*gridDim.y + blockIdx.y;
+            a.meta[j_dst] = make_float2(m_run, l_run);
         }
     }
     __syncthreads();
@@ -353,31 +376,118 @@ static __global__ void flash_attn_volta_mla(
     for (int i = 0; i < 8; i += 2) {
         const int   h     = (t & 1) + (i & 2) + 4*hi;
         const float f     = alpha_s[h];
-        const int   j_dst = ((sequence*int(ne01.z))*ne02 + head0 + h)*gridDim.y + blockIdx.y;
-        float * dst_h = dst + int64_t(j_dst)*DV + dims_c + 16*((i >> 2) & 1);
+        const int   j_dst = (sequence*a.n_head + head0 + h)*gridDim.y + blockIdx.y;
+        float * dst_h = a.parts + int64_t(j_dst)*DV + dims_c + 16*((i >> 2) & 1);
 #pragma unroll
         for (int jj = 0; jj < 2; ++jj) {
             *(float2 *) (dst_h + 4*jj) = make_float2(o[jj][i]*f, o[jj][i + 1]*f);
         }
     }
+
+    if constexpr (merge) {
+        // flash_attn_combine_results, a warp per 32 values of the output: the sums are over the shares in order
+        __threadfence();
+        ggml_cuda_block_sync(a.flags, gridDim.y*gridDim.z);
+
+        const int n_split = gridDim.y;
+        float2 * state = (float2 *) tile_k + warp*MAX_SPLIT;
+        for (int c = blockIdx.y + warp*n_split; c < NH*DV/32; c += NW*n_split) {
+            const int64_t head = sequence*a.n_head + head0 + c/(DV/32);
+            const int     d    = (c % (DV/32))*32 + lane;
+            const float2 * meta = a.meta  + head*n_split;
+            const float  * part = a.parts + head*n_split*DV + d;
+
+            float kqmax = -INFINITY;
+            for (int l = lane; l < n_split; l += 32) {
+                state[l] = __ldcg(meta + l);
+                kqmax    = fmaxf(kqmax, state[l].x);
+            }
+            kqmax = warp_reduce_max(kqmax);
+            for (int l = lane; l < n_split; l += 32) {
+                state[l].x = expf(state[l].x - kqmax);
+            }
+            __syncwarp();
+
+            constexpr int nchunk = 16; // loads in flight
+            float num = 0.0f;
+            float den = 0.0f;
+#pragma unroll 1
+            for (int l = 0; l < n_split; l += nchunk) {
+                float v[nchunk];
+#pragma unroll
+                for (int i = 0; i < nchunk; ++i) {
+                    v[i] = l + i < n_split ? __ldcg(part + int64_t(l + i)*DV) : 0.0f;
+                }
+#pragma unroll
+                for (int i = 0; i < nchunk; ++i) {
+                    if (l + i < n_split) {
+                        const float2 st = state[l + i];
+                        num += st.x * v[i];
+                        den += st.x * st.y;
+                    }
+                }
+            }
+            const float val = fattn_normalize(num, den);
+            a.out[head*DV + d] = val;
+            if (a.q8 != nullptr) {
+                quantize_q8_1_lane(val, a.q8 + (head*DV + d)/QK8_1, lane);
+            }
+            __syncwarp(); // state is free
+        }
+    }
 #else
-    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, KV_ranges, dst, dst_meta, scale,
-        max_bias, m0, m1, n_head_log2, logit_softcap,
-        ne00, ne01, ne02, ne03,
-              nb01, nb02, nb03,
-        ne10, ne11, ne12, ne13,
-              nb11, nb12, nb13,
-              nb21, nb22, nb23,
-              ne31, ne32, ne33,
-              nb31, nb32, nb33);
+    GGML_UNUSED(a);
     NO_DEVICE_CODE;
 #endif // VOLTA_MMA_AVAILABLE
 }
 
+template <ggml_type type_K>
+__launch_bounds__(THREADS, 2)
+static __global__ void flash_attn_volta_mla_merged(const params a) {
+    block<type_K, true>(a);
+}
+
+template <ggml_type type_K>
+__launch_bounds__(THREADS, 2)
+static __global__ void flash_attn_volta_mla(
+        const char * __restrict__ Q,
+        const char * __restrict__ K,
+        const char * __restrict__ V,
+        const char * __restrict__ mask,
+        const char * __restrict__ sinks,
+        const int  * __restrict__ KV_max,
+        const int  * __restrict__ KV_rows,
+        const int  * __restrict__ KV_ranges,
+        float      * __restrict__ dst,
+        float2     * __restrict__ dst_meta,
+        const float scale,
+        const float max_bias,
+        const float m0,
+        const float m1,
+        const uint32_t n_head_log2,
+        const float logit_softcap,
+        const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
+                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
+        const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
+                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
+                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
+                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
+                            const int32_t nb31, const int64_t nb32, const int64_t nb33,
+        const fattn_rel_pos rel_pos) {
+    GGML_UNUSED(rel_pos);
+    GGML_UNUSED_VARS(V, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne01, nb01, ne10, ne13,
+        nb21, nb22, nb23, ne32, nb31, nb32);
+    const params a = {
+        Q, K, mask, sinks, KV_max, KV_rows, KV_ranges, dst, dst_meta, nullptr, nullptr, nullptr,
+        scale, ne02, ne03, ne11, ne12, ne31, ne33, nb02, nb03, nb11, nb12, nb13, nb33,
+    };
+    block<type_K, false>(a);
+}
+
 } // namespace fattn_volta_mla
 
-// The FLASH_ATTN_EXT cases the kernel above takes: Volta, one token, 576/512 with V a view of K, F16 or q8_0 cache, 8 Q
-//     heads on each K/V head, a mask without a head dimension, no sinks, softcap or ALiBi. GGML_CUDA_FATTN_VOLTA_MLA = the fewest
+// The FLASH_ATTN_EXT cases the kernel above takes: Volta, one token, 576/512 with V a view of K, F16 or q8_0 cache, 8 or 16 Q
+//     heads on each K/V head, a mask without a head dimension, no softcap or ALiBi. GGML_CUDA_FATTN_VOLTA_MLA = the fewest
 //     cells for it, 0 = off.
 static bool ggml_cuda_fattn_volta_mla_applies(const int cc, const ggml_tensor * dst) {
     static const int64_t min_kv = [] {
@@ -391,7 +501,11 @@ static bool ggml_cuda_fattn_volta_mla_applies(const int cc, const ggml_tensor * 
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
-    if (dst->src[4] || dst->src[5] || dst->src[7] || !mask || mask->ne[2] != 1 || mask->type != GGML_TYPE_F16) {
+    const ggml_tensor * rows = dst->src[5]; // see ggml_cuda_flash_attn_ext_mla_rows
+    if (rows && (rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) || rows->ne[0] != K->ne[1] || ggml_nrows(rows) != 1 || K->ne[3] != 1)) {
+        return false;
+    }
+    if ((dst->src[4] && dst->src[4]->type != GGML_TYPE_F32) || dst->src[7] || !mask || mask->ne[2] != 1 || mask->type != GGML_TYPE_F16) {
         return false;
     }
     float max_bias      = 0.0f;
@@ -407,7 +521,8 @@ static bool ggml_cuda_fattn_volta_mla_applies(const int cc, const ggml_tensor * 
     if (Q->ne[0] != fattn_volta_mla::DKQ || K->ne[0] != fattn_volta_mla::DKQ || V->ne[0] != fattn_volta_mla::DV) {
         return false;
     }
-    if (Q->ne[1] != 1 || Q->ne[2] != fattn_volta_mla::NH*K->ne[2] || K->ne[1] < min_kv || K->ne[1] % FATTN_KQ_STRIDE != 0) {
+    const int64_t n_gqa = Q->ne[2]/K->ne[2];
+    if (Q->ne[1] != 1 || Q->ne[2] != n_gqa*K->ne[2] || (n_gqa != fattn_volta_mla::NH && n_gqa != 2*fattn_volta_mla::NH) || K->ne[1] < min_kv || K->ne[1] % FATTN_KQ_STRIDE != 0) {
         return false;
     }
     // V is read from the K tile
@@ -429,6 +544,79 @@ static bool ggml_cuda_fattn_volta_mla_applies(const int cc, const ggml_tensor * 
     return K->ne[1]*K->nb[1] <= INT_MAX;
 }
 
+// The attention with the merge of the shares in the same launch: no scan of the mask runs before it and all blocks are resident
+//     at once, which takes up to the whole GPU: not beside the launches of another context or stream. The shares are those of
+//     launch_fattn, and so is every value. GGML_CUDA_NO_FATTN_MLA_MERGE=1 turns it off.
+template <ggml_type type_K>
+static bool ggml_cuda_flash_attn_ext_volta_mla_merged(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int max_blocks) {
+    using namespace fattn_volta_mla;
+    static const bool disabled = getenv("GGML_CUDA_NO_FATTN_MLA_MERGE") != nullptr;
+    const ggml_tensor * Q      = dst->src[0];
+    const ggml_tensor * K      = dst->src[1];
+    const ggml_tensor * mask   = dst->src[3];
+    const ggml_tensor * sinks  = dst->src[4];
+    const ggml_tensor * rows   = dst->src[5];
+    const ggml_tensor * ranges = rows == nullptr ? dst->src[6] : nullptr;
+    if (disabled || ggml_cuda_has_concurrent_events(ctx) || ggml_backend_cuda_context::n_on_device(ctx.device) > 1 ||
+            ggml_cuda_info().devices[ctx.device].physical_share_count > 1 || Q->ne[3] != 1 || K->ne[3] != 1 ||
+            ctx.fattn_gate.mul != nullptr || ggml_get_op_params_i32(dst, 7) != 0 ||
+            ggml_flash_attn_ext_has_rel_pos(dst) || !ggml_is_contiguous(dst) ||
+            (rows == nullptr && ranges == nullptr && ggml_cuda_fattn_range_scan_pays(K, dst->src[2], true)) ||
+            (ranges != nullptr && (ranges->ne[1] != mask->ne[1] || ranges->ne[3] != mask->ne[3]))) {
+        return false;
+    }
+    const int n_group   = Q->ne[2]/NH;
+    const int n_visible = ranges != nullptr ? ggml_get_op_params_i32(dst, 5) : 0;
+    int64_t   n_cells   = K->ne[1];
+    if (n_visible > 0) {
+        n_cells = std::min<int64_t>(n_cells, GGML_PAD(int64_t(n_visible) + 1, FATTN_KQ_STRIDE) + FATTN_KQ_STRIDE);
+    }
+    const int n_split = std::min<int64_t>((n_cells + NC - 1)/NC, max_blocks/n_group);
+    if (n_split < 2 || n_split > MAX_SPLIT) {
+        return false;
+    }
+
+    ggml_cuda_pool_alloc<float>  parts(ctx.pool(), (size_t) n_split*ggml_nelements(dst));
+    ggml_cuda_pool_alloc<float2> meta (ctx.pool(), (size_t) n_split*ggml_nrows(dst));
+
+    params p    = {};
+    p.Q         = (const char *) Q->data;
+    p.K         = (const char *) K->data;
+    p.mask      = (const char *) mask->data;
+    p.sinks     = sinks  != nullptr ? (const char *) sinks->data : nullptr;
+    p.KV_rows   = rows   != nullptr ? (const int *) rows->data   : nullptr;
+    p.KV_ranges = ranges != nullptr ? (const int *) ranges->data : nullptr;
+    p.parts     = parts.get();
+    p.meta      = meta.get();
+    p.out       = (float *) dst->data;
+    p.flags     = ctx.block_flags_get();
+    p.n_head    = Q->ne[2];
+    p.n_stream  = 1;
+    p.n_kv      = K->ne[1];
+    p.n_kv_head = K->ne[2];
+    p.mask_ne1  = mask->ne[1];
+    p.mask_ne3  = mask->ne[3];
+    p.q_nb2     = Q->nb[2];
+    p.q_nb3     = Q->nb[3];
+    p.k_nb1     = K->nb[1];
+    p.k_nb2     = K->nb[2];
+    p.k_nb3     = K->nb[3];
+    p.mask_nb3  = mask->nb[3];
+    memcpy(&p.scale, dst->op_params, sizeof(float));
+    // as launch_fattn gives the copy to its combine
+    if (ggml_nelements(dst) % MATRIX_ROW_PADDING == 0) {
+        int64_t ne_padded = 0;
+        p.q8 = (block_q8_1 *) ctx.q8_1_emit_alloc(dst, ne_padded, ggml_nelements(dst));
+        GGML_ASSERT(p.q8 == nullptr || ggml_nelements(dst) % ne_padded == 0);
+    }
+
+    const dim3 grid(1, n_split, n_group);
+    const dim3 dims(32, NW, 1);
+    flash_attn_volta_mla_merged<type_K><<<grid, dims, 0, ctx.stream()>>>(p);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 template <ggml_type type_K>
 static void ggml_cuda_flash_attn_ext_volta_mla(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     using namespace fattn_volta_mla;
@@ -437,10 +625,17 @@ static void ggml_cuda_flash_attn_ext_volta_mla(ggml_backend_cuda_context & ctx, 
 
     // two blocks of ~46 KiB per SM need the largest shared memory carveout
     static bool carveout_set[GGML_CUDA_MAX_DEVICES] = {false};
+    static int  max_blocks  [GGML_CUDA_MAX_DEVICES] = {0};
     const int id = ggml_cuda_get_device();
     if (!carveout_set[id]) {
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+        CUDA_CHECK(cudaFuncSetAttribute(flash_attn_volta_mla_merged<type_K>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks[id], flash_attn_volta_mla_merged<type_K>, THREADS, 0));
+        max_blocks[id] *= ggml_cuda_info().devices[id].nsm;
         carveout_set[id] = true;
+    }
+    if (ggml_cuda_flash_attn_ext_volta_mla_merged<type_K>(ctx, dst, max_blocks[id])) {
+        return;
     }
 
     launch_fattn<DV, 1, NH>(ctx, dst, kernel, NW, 0, NC, false, false, false, false, 32);

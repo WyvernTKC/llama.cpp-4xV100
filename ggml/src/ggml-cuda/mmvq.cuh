@@ -49,6 +49,49 @@ bool ggml_cuda_mul_mat_vec_q_ring(const ggml_tensor * w, const ggml_tensor * y);
 void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 
+// the products dsts of one row src1 with n matrices of different types in one launch (mmvq-group.cu), false if it does not take
+//   them; dry: only the answer
+struct ggml_cuda_mmvq_group_wait;
+struct ggml_cuda_mmvq_group_topk;
+bool ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n,
+    const ggml_cuda_mmvq_group_wait * waits, int n_waits, const ggml_cuda_mmvq_group_topk * topk, bool dry);
+
+// add = a + b of two products with a one-row input each in one launch (mmvq-group.cu), which also takes an all-reduce of the
+//   sum; false if it does not take them. It reads only the q8_1 copies of the inputs, so add may sit on them
+bool ggml_cuda_mul_mat_vec_q_sum2(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * add);
+
+// a latent MoE at one token (mmvq-chain.cu): four products of the same input (the router, the experts' input, the gate and up of the
+//   shared expert), the experts' products that read the second one, and the sum add of the two output products, that of the
+//   experts' weighted sum and that of the shared expert's GLU
+struct ggml_cuda_mm_moe_chain {
+    const ggml_tensor * router     = nullptr;
+    const ggml_tensor * latent     = nullptr;
+    const ggml_tensor * shexp_gate = nullptr;
+    const ggml_tensor * shexp_up   = nullptr;
+    const ggml_tensor * gate       = nullptr;
+    const ggml_tensor * up         = nullptr;
+    const ggml_tensor * glu        = nullptr;
+    const ggml_tensor * down       = nullptr;
+    const ggml_tensor * out_moe    = nullptr;
+    const ggml_tensor * out_shexp  = nullptr;
+    ggml_tensor       * add        = nullptr;
+};
+// in one launch, which writes only add, or the lines of its all-reduce; false if it does not take them
+bool ggml_cuda_mul_mat_vec_q_moe_chain(ggml_backend_cuda_context & ctx, const ggml_cuda_mm_moe_chain & m, const ggml_cuda_mmvq_group_topk & topk);
+
+// out = w*u of the values u of an attention at one token (mm: a matvec per head), times sigmoid(gate) if there is one, in one launch
+//   (mmvq-chain.cu) that writes only out, or the lines of its all-reduce; false if it does not take them
+bool ggml_cuda_mul_mat_vec_q_value_out(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * gate, ggml_tensor * out);
+
+// the start of an attention of MLA at one token (ggml_cuda_mmvq_mla_front) with the input y. query_norm: the normed query if other nodes
+//   read it, else nullptr. false: not launched
+struct ggml_cuda_mmvq_mla_front_args;
+struct ggml_cuda_mmvq_index_args;
+bool ggml_cuda_mul_mat_vec_q_mla_front(ggml_backend_cuda_context & ctx, const ggml_cuda_mmvq_mla_front_args & f, const ggml_tensor * y, const ggml_tensor * query_norm);
+
+// ggml_cuda_mmvq_index_rows with the q8_1 copies of the input y and of the normed query. false: it does not take these
+bool ggml_cuda_mul_mat_vec_q_index_rows(ggml_backend_cuda_context & ctx, const ggml_cuda_mmvq_index_args & f, const ggml_tensor * y, const ggml_tensor * query_norm);
+
 // ggml_cuda_mul_mat_vec_q of the Walsh-Hadamard transform of each src1_rot consecutive values of src1
 void ggml_cuda_mul_mat_vec_q_rot(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int src1_rot);

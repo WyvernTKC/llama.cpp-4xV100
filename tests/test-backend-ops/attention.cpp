@@ -809,8 +809,8 @@ struct test_flash_attn_ext_window : public test_flash_attn_ext {
 
     test_flash_attn_ext_window(int64_t hsk, int64_t hsv, int64_t nh, std::array<int64_t, 2> nr23, int64_t kv, int64_t nb,
                                int64_t window, int64_t offset, ggml_type type_KV = GGML_TYPE_F16,
-                               bool ranges = false, int32_t n_visible_max = 0, bool v_is_view_of_k = false)
-        : test_flash_attn_ext(hsk, hsv, nh, nr23, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3},
+                               bool ranges = false, int32_t n_visible_max = 0, bool v_is_view_of_k = false, bool sinks = false)
+        : test_flash_attn_ext(hsk, hsv, nh, nr23, kv, nb, true, sinks, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3},
                               true, v_is_view_of_k),
           window(window), offset(offset), ranges(ranges), n_visible_max(n_visible_max) {}
 
@@ -3171,6 +3171,33 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     for (bool ranges : { false, true }) {
         test_cases.emplace_back(new test_flash_attn_ext_window(576, 512, 1, {8, 1}, 32768, 1, 20000, 7001, GGML_TYPE_Q8_0, ranges, 0, true));
     }
+    // and with 16 Q heads and an attention sink per head (Hy4.1 per device under -sm tensor)
+    for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+        for (int gqa : { 8, 16 }) {
+            for (bool sinks : { false, true }) {
+                for (int64_t kv : { 256, 1024, 8192 }) {
+                    if (gqa == 8 && !sinks) continue; // above
+                    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {gqa, 1}, kv, 1, true, sinks, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, true));
+                }
+            }
+            test_cases.emplace_back(new test_flash_attn_ext(576, 512, 2, {gqa, 2}, 2048, 1, true, true, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, true));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_large_logits(576, 512, 1, {16, 1}, 1024, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+    for (int64_t offset : { 900, 301, 0 }) {
+        for (int32_t n_visible_max : { 0, 512 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_window(576, 512, 1, {16, 1}, 1024, 1, 512, offset, GGML_TYPE_F16, true, n_visible_max, true, true));
+        }
+    }
+    // with the ranges, which let the blocks merge their shares: a tile each, several tiles each, two K/V heads
+    for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+        for (int64_t kv : { 256, 2048, 16384 }) {
+            for (int gqa : { 8, 16 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_window(576, 512, 1, {gqa, 1}, kv, 1, kv, 0, type_KV, true, 0, true, true));
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_window(576, 512, 2, {8, 1}, 2048, 1, 1500, 700, type_KV, true, 0, true, true));
+    }
 
     // sliding window in a ring cache (gemma-4 SWA: D 256, gqa 2; muse-glimmer SWA: D 128, gqa 16): the vec and tile
     //     kernels skip the masked hole - window at the top, in the middle at an unaligned offset, wrapped, at 0
@@ -3802,6 +3829,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
+    // more tokens than one chunk of the GEMM path takes
+    test_cases.emplace_back(new test_lightning_indexer(128, 16, 7168, 128, 1, 1, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_lightning_indexer(128, 16, 7168, 70, 2, 2, GGML_TYPE_F16));
 
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
@@ -3969,6 +3999,14 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext_swa(8, 6, kv, nb, 512));
             test_cases.emplace_back(new test_flash_attn_ext_swa(8, 6, kv, nb,  kv));
         }
+    }
+
+    // Hy4.1 per device under -sm tensor: the picked cells of a full layer, a cache-wide mask, a sliding-window layer
+    for (int64_t kv : { 2048, 28672 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {8, 1}, kv, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+    }
+    for (int64_t kv : { 1024, 2560 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_window(576, 512, 1, {16, 1}, kv, 1, 512, 300, GGML_TYPE_F16, true, 0, true, true));
     }
 
     // Sparse flash attention (n_kv_max hint) decode across KV depths.

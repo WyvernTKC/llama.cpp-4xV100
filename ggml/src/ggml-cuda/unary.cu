@@ -1081,6 +1081,17 @@ void ggml_cuda_op_cont_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
 }
 
+void ggml_cuda_op_sigmoid_gate(ggml_backend_cuda_context & ctx, const float * g, float * x, const int64_t n, block_q8_1 * q8) {
+    const int64_t num_blocks = (n + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, ctx.stream());
+    if (q8 != nullptr) {
+        ggml_cuda_kernel_launch(unary_gated_op_kernel<op_sigmoid, float, false, true>, launch_params,
+            g, x, x, nullptr, n, n, unary_gated_n_fastdiv(n, n), n, n, q8, n);
+    } else {
+        unary_gated_cuda<op_sigmoid>(g, x, x, nullptr, n, n, n, n, ctx.stream());
+    }
+}
+
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:

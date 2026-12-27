@@ -3,6 +3,7 @@
 #include "ggml-cuda/common-reduce.cuh"
 #include "ggml.h"
 #include "topk-moe.cuh"
+#include "topk-moe-rank.cuh"
 
 #include <cmath>
 #include <initializer_list>
@@ -220,6 +221,19 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.n_groups          = args.n_groups;
     config.n_group_used      = args.n_group_used;
     config.norm_bias         = norm_bias;
+
+    if (n_rows == 1 && tail.w_sum == nullptr && ggml_cuda_topk_moe_rank_applies(args, n_experts, n_expert_used)) {
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dim3(1), dim3(n_experts), 0, ctx.stream());
+        const auto launch = [&](auto kernel) {
+            ggml_cuda_kernel_launch(kernel, launch_params, logits_d, weights_d, ids_d, bias_d, n_expert_used, clamp_val, scale_val, config);
+        };
+        switch (n_experts) {
+            case 256: bias ? launch(topk_moe_rank_cuda<256, true>) : launch(topk_moe_rank_cuda<256, false>); break;
+            case 384: bias ? launch(topk_moe_rank_cuda<384, true>) : launch(topk_moe_rank_cuda<384, false>); break;
+            default:  bias ? launch(topk_moe_rank_cuda<512, true>) : launch(topk_moe_rank_cuda<512, false>); break;
+        }
+        return;
+    }
 
     if (bias && args.n_groups > 1) {
         GGML_ASSERT(ggml_cuda_topk_moe_groups_supported(n_experts, args.n_groups, args.n_group_used));

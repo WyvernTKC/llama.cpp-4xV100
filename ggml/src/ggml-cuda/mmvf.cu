@@ -1235,6 +1235,10 @@ static int64_t mmvf_block_size(const int64_t ncols, const int64_t ncols_thread, 
     return block_size_best;
 }
 
+int64_t ggml_cuda_mmvf_f32_block_size(const int64_t ncols) {
+    return mmvf_block_size(ncols, 2, ggml_cuda_get_device());
+}
+
 // the sibling rows of a launch (see mul_mat_vec_f) read their own matrices
 static bool mmvf_siblings_aligned16(const ggml_cuda_mm_fusion_args_device & fusion) {
     return (uintptr_t) fusion.sib_x % 16 == 0 && (uintptr_t) fusion.sib2_x % 16 == 0 && (uintptr_t) fusion.gdn_x % 16 == 0 &&

@@ -109,24 +109,38 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
 bool ggml_cuda_should_fuse_rms_norm_mul_mat(const ggml_tensor * rms_norm, const ggml_tensor * mul_mat);
 void ggml_cuda_op_rms_norm_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul_mat);
 
-// the same with x the DSV4_HC_POST (with comb, one token) right before the norm, computed and written in that launch;
-//   fold: { MUL, ADD, SCALE, DSV4_HC_COMB } that make its post weights and comb, computed in the launch, or nullptr
+// the same with x the DSV4_HC_POST (one token) right before the norm, computed and written in that launch;
+//   fold: the ops that make its post weights and comb, computed in the launch, or nullptr
+struct ggml_cuda_hc_post_fold {
+    const ggml_tensor * mul      = nullptr; // MUL -> ADD -> SIGMOID -> SCALE
+    const ggml_tensor * add      = nullptr;
+    const ggml_tensor * scale    = nullptr;
+    const ggml_tensor * comb     = nullptr; // DSV4_HC_COMB, or none
+    // without comb: a second SCALE of the post weights, and the RMS_NORM -> MUL that makes the input of the combine
+    const ggml_tensor * scale2   = nullptr;
+    const ggml_tensor * norm     = nullptr;
+    const ggml_tensor * norm_mul = nullptr;
+};
+// streams: what the norm reads, the dst of post or of an engram after it
 bool ggml_cuda_should_fuse_dsv4_hc_post_rms_norm_mul_mat(const ggml_tensor * post, const ggml_tensor * rms_norm,
-        const ggml_tensor * mul_mat);
-bool ggml_cuda_should_fold_dsv4_hc_post(const ggml_tensor * post, const ggml_tensor * mul_p, const ggml_tensor * add_p,
-        const ggml_tensor * scale_p, const ggml_tensor * comb);
+        const ggml_tensor * mul_mat, const ggml_tensor * streams);
+bool ggml_cuda_should_fold_dsv4_hc_post(const ggml_tensor * post, const ggml_cuda_hc_post_fold & fold);
 void ggml_cuda_op_dsv4_hc_post_rms_norm_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml_tensor * rms_norm,
-        ggml_tensor * mul_mat, const ggml_tensor * const * fold);
+        ggml_tensor * mul_mat, const ggml_cuda_hc_post_fold * fold);
 
 // and the DSV4_HC_PRE of the next block (its weights MUL -> ADD -> SIGMOID -> SCALE of a slice of those mixes, as
 //   ggml_cuda_op_dsv4_hc_pre_coef fuses them) -> RMS_NORM -> MUL, with the q8_1 copy of the MUL if requested; pre_out:
-//   the DSV4_HC_PRE dst is read by more than the norm
+//   the DSV4_HC_PRE dst is read by more than the norm; ar: the input row of the launch (ggml_cuda_dsv4_hc_post_ar_input:
+//     of the post norm in fold or of the combine, nullptr if its lines cannot be polled) is the sum of an all-reduce whose
+//     lines the launch polls, or nullptr
 bool ggml_cuda_should_fuse_dsv4_hc_post_pre(const ggml_tensor * post, const ggml_tensor * mul_mat, const ggml_tensor * mul_w,
         const ggml_tensor * add_w, const ggml_tensor * scale_w, const ggml_tensor * pre, const ggml_tensor * norm,
         const ggml_tensor * mul, bool pre_out);
 void ggml_cuda_op_dsv4_hc_post_pre(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml_tensor * rms_norm,
         ggml_tensor * mul_mat, const ggml_tensor * mul_w, const ggml_tensor * add_w, const ggml_tensor * scale_w,
-        ggml_tensor * pre, bool pre_out, ggml_tensor * norm2, ggml_tensor * mul2, const ggml_tensor * const * fold);
+        ggml_tensor * pre, bool pre_out, ggml_tensor * norm2, ggml_tensor * mul2, const ggml_cuda_hc_post_fold * fold,
+        const ggml_cuda_ar_fold_args * ar = nullptr);
+const ggml_tensor * ggml_cuda_dsv4_hc_post_ar_input(const ggml_tensor * post, const ggml_cuda_hc_post_fold * fold);
 
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
@@ -153,3 +167,34 @@ void ggml_cuda_op_l2_clip_sets(ggml_backend_cuda_context & ctx, const ggml_cuda_
 bool ggml_cuda_should_fuse_depth_mix(const ggml_tensor * x, const ggml_tensor * cur, const ggml_tensor * query, const ggml_tensor * dst);
 void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * cur, const ggml_tensor * query,
         ggml_tensor * dst, float eps, float scale);
+
+// An engram of hy_v4_flash added to the hyper-connection streams: kv [n, hc + 1, n_tokens] are the keys of the streams and the value,
+//   without their bias kv_b. With f(d) = sigmoid(sign(d)*sqrt(clamp(|d|))) and s the stream:
+//   dst_s = x_s + any(valid)*(norm(value)*gamma)*(f(dot_scale*sum(norm(x_s)*norm(key_s)*gate_w_s)) + hc_scale_s)
+struct ggml_cuda_engram_args {
+    const ggml_tensor * kv;
+    const ggml_tensor * kv_b;
+    const ggml_tensor * x;
+    const ggml_tensor * gate_w;
+    const ggml_tensor * gamma;
+    const ggml_tensor * hc_scale;
+    const ggml_tensor * valid;
+    float eps_x;
+    float eps_key;
+    float eps_value;
+    float dot_scale;
+    float dot_bias;
+    float clamp_min;
+    float clamp_max;
+    float sign_scale;
+    float sign_bias;
+};
+bool ggml_cuda_op_engram_supported(const ggml_cuda_engram_args & a, const ggml_tensor * dst);
+void ggml_cuda_op_engram(ggml_backend_cuda_context & ctx, const ggml_cuda_engram_args & a, ggml_tensor * dst);
+
+// ggml_cuda_op_dsv4_hc_post_pre with an engram of its streams (a.x: the dst of post, which is not written) into streams, what the norm and
+//   pre then read. False if there is no launch for it; dry: only the answer
+bool ggml_cuda_op_dsv4_hc_post_engram_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * post, const ggml_cuda_engram_args & a,
+        ggml_tensor * streams, ggml_tensor * rms_norm, ggml_tensor * mul_mat, const ggml_tensor * mul_w, const ggml_tensor * add_w,
+        const ggml_tensor * scale_w, ggml_tensor * pre, bool pre_out, ggml_tensor * norm2, ggml_tensor * mul2, const ggml_cuda_hc_post_fold * fold,
+        const ggml_cuda_ar_fold_args * ar, bool dry);
