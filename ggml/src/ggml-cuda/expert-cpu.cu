@@ -1,4 +1,5 @@
 #include "expert-cpu.cuh"
+#include "common-reduce.cuh"
 #include "expert-cache.cuh"
 #include "spin.cuh"
 
@@ -18,54 +19,59 @@
 
 GGML_CUDA_SPIN_SETTER(expert_cpu)
 
-// waits for the CPU result the plan asked for (state[1], 0 = none) and adds it to dst; n % 4 == 0, dst 16-byte aligned.
-//   parts = 2: the sockets' partial sums out and out1, each with its own completion. Stats in state (u64 from [4]): request
+// one thread waits for the CPU result the plan asked for (state[1], 0 = none) and returns that request. parts = 2: the
+//   sockets' partial sums out and out1, each with its own completion. Stats in state (u64 from [4]): request
 //   time, GPU work and wait sums, waits, the waits under 4 us (the GPU was slower) and their GPU work, a histogram of the
 //   waits (< 4, 20, 50, 100, 200, more us) and, at state + 32, per split of the plan (CPU experts 1..EXPERT_CPU_BIN_K x copies
 //   0..EXPERT_CPU_BIN_C - 1, the last of each the rest) the waits, the GPU work and the wait: these two with prof only
 #define EXPERT_CPU_BIN_K 6
 #define EXPERT_CPU_BIN_C 3
 #define EXPERT_CPU_STATE_U32 (32 + 2*3*EXPERT_CPU_BIN_K*EXPERT_CPU_BIN_C)
+static __device__ uint32_t expert_cpu_wait(const ggml_cuda_expert_cpu_mbox * mb, uint32_t * state, const int parts, const int prof) {
+    const uint32_t seq = state[1];
+    unsigned long long t0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    // both flags in one round trip over the link
+    if (seq != 0 && !ggml_cuda_spin_until([&]() {
+                const uint32_t c0 = mb->completed;
+                const uint32_t c1 = parts < 2 ? seq : mb->completed1;
+                return c0 == seq && c1 == seq; })) {
+        ggml_cuda_spin_trap(GGML_CUDA_SPIN_SITE_EXPERT_CPU, -1, GGML_CUDA_SPIN_PEER_HOST);
+    }
+    if (seq != 0 && blockIdx.x == 0) {
+        // the GPU work between the request and this wait, and the wait
+        unsigned long long t1;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t1));
+        unsigned long long * st = (unsigned long long *) (state + 4);
+        const unsigned long long w = t1 - t0;
+        st[1] += t0 - st[0];
+        st[2] += w;
+        st[3] += 1;
+        if (w < 4000) {
+            // the GPU was the slower side (the first poll is a round trip over the link): how often, its work then
+            st[4] += 1;
+            st[5] += t0 - st[0];
+        }
+        if (prof) {
+            st[6 + (w < 4000 ? 0 : w < 20000 ? 1 : w < 50000 ? 2 : w < 100000 ? 3 : w < 200000 ? 4 : 5)] += 1;
+            // by the plan's split (state[2]: CPU experts, copies << 8)
+            const uint32_t kc = state[2];
+            const int b = min((int) (kc & 0xff), EXPERT_CPU_BIN_K) - 1 + EXPERT_CPU_BIN_K*min((int) (kc >> 8), EXPERT_CPU_BIN_C - 1);
+            unsigned long long * bins = (unsigned long long *) (state + 32);
+            bins[3*b + 0] += 1;
+            bins[3*b + 1] += t0 - st[0];
+            bins[3*b + 2] += w;
+        }
+    }
+    return seq;
+}
+
+// adds the CPU result to dst; n % 4 == 0, dst 16-byte aligned
 static __global__ void expert_cpu_wait_add(const ggml_cuda_expert_cpu_mbox * mb, uint32_t * state, float * dst, const int n,
         const int parts, const int prof) {
     __shared__ uint32_t s_seq;
     if (threadIdx.x == 0) {
-        const uint32_t seq = state[1];
-        unsigned long long t0;
-        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
-        // both flags in one round trip over the link
-        if (seq != 0 && !ggml_cuda_spin_until([&]() {
-                    const uint32_t c0 = mb->completed;
-                    const uint32_t c1 = parts < 2 ? seq : mb->completed1;
-                    return c0 == seq && c1 == seq; })) {
-            ggml_cuda_spin_trap(GGML_CUDA_SPIN_SITE_EXPERT_CPU, -1, GGML_CUDA_SPIN_PEER_HOST);
-        }
-        s_seq = seq;
-        if (seq != 0 && blockIdx.x == 0) {
-            // the GPU work between the request and this wait, and the wait
-            unsigned long long t1;
-            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t1));
-            unsigned long long * st = (unsigned long long *) (state + 4);
-            const unsigned long long w = t1 - t0;
-            st[1] += t0 - st[0];
-            st[2] += w;
-            st[3] += 1;
-            if (w < 4000) {
-                // the GPU was the slower side (the first poll is a round trip over the link): how often, its work then
-                st[4] += 1;
-                st[5] += t0 - st[0];
-            }
-            if (prof) {
-                st[6 + (w < 4000 ? 0 : w < 20000 ? 1 : w < 50000 ? 2 : w < 100000 ? 3 : w < 200000 ? 4 : 5)] += 1;
-                // by the plan's split (state[2]: CPU experts, copies << 8)
-                const uint32_t kc = state[2];
-                const int b = min((int) (kc & 0xff), EXPERT_CPU_BIN_K) - 1 + EXPERT_CPU_BIN_K*min((int) (kc >> 8), EXPERT_CPU_BIN_C - 1);
-                unsigned long long * bins = (unsigned long long *) (state + 32);
-                bins[3*b + 0] += 1;
-                bins[3*b + 1] += t0 - st[0];
-                bins[3*b + 2] += w;
-            }
-        }
+        s_seq = expert_cpu_wait(mb, state, parts, prof);
     }
     __syncthreads();
     if (s_seq == 0) {
@@ -90,6 +96,52 @@ static __global__ void expert_cpu_wait_add(const ggml_cuda_expert_cpu_mbox * mb,
         a.z += v.z;
         a.w += v.w;
         d4[i] = a;
+    }
+}
+
+// The weighted sum of the expert rows of one token (moe_weighted_reduction_f32) plus the CPU result, a column per thread.
+//   Its own rows are summed before the wait. dst may sit on the expert rows, not on the weights. q8_copy: also the q8_1
+//   copy of dst, zeros up to n_padded.
+#define EXPERT_CPU_SUM_MAX_ROWS 32
+template <bool q8_copy>
+static __global__ void expert_cpu_sum_wait_add(const ggml_cuda_expert_cpu_mbox * mb, uint32_t * state, const int parts, const int prof,
+        const float * experts, const float * weights, float * dst, const int n_embd, const int n_rows, block_q8_1 * q8, const int n_padded) {
+    __shared__ float    s_weights[EXPERT_CPU_SUM_MAX_ROWS];
+    __shared__ uint32_t s_seq;
+    if (threadIdx.x < n_rows) {
+        s_weights[threadIdx.x] = weights[threadIdx.x];
+    }
+    __syncthreads();
+    const int col = blockIdx.x*blockDim.x + threadIdx.x;
+    float sum = 0.0f;
+    if (col < n_embd) {
+#pragma unroll 8
+        for (int r = 0; r < n_rows; ++r) {
+            const float v = __fmul_rn(experts[(size_t) r*n_embd + col], s_weights[r]);
+            sum = r == 0 ? v : __fadd_rn(sum, v);
+        }
+    }
+    if (threadIdx.x == 0) {
+        s_seq = expert_cpu_wait(mb, state, parts, prof);
+    }
+    __syncthreads();
+    if (s_seq != 0) {
+        __threadfence_system();
+        if (col < n_embd) {
+            float v = __ldcv(mb->out + col);
+            if (parts == 2) {
+                v += __ldcv(mb->out1 + col);
+            }
+            sum += v;
+        }
+    }
+    if (col < n_embd) {
+        dst[col] = sum;
+    }
+    if constexpr (q8_copy) {
+        if (col < n_padded) {
+            quantize_q8_1_lane(sum, q8 + col/QK8_1, col % QK8_1);
+        }
     }
 }
 
@@ -1447,9 +1499,21 @@ void ggml_cuda_expert_cpu_merge(cudaStream_t stream, float * dst, int n_embd) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+void ggml_cuda_expert_cpu_sum_merge(cudaStream_t stream, const float * experts, const float * weights, float * dst, int n_embd,
+        int n_rows, void * q8_1, int64_t n_padded) {
+    const expert_cpu_service * S = g_svc.load();
+    GGML_ASSERT(S != nullptr && n_rows <= EXPERT_CPU_SUM_MAX_ROWS && (q8_1 == nullptr || n_embd % QK8_1 == 0));
+    const int n  = q8_1 != nullptr ? (int) n_padded : n_embd;
+    const int nt = 256;
+    (q8_1 != nullptr ? expert_cpu_sum_wait_add<true> : expert_cpu_sum_wait_add<false>)<<<(n + nt - 1)/nt, nt, 0, stream>>>(
+        S->mb_dev, S->state, S->ksplit ? 2 : 1, S->prof ? 1 : 0, experts, weights, dst, n_embd, n_rows, (block_q8_1 *) q8_1, n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_expert_cpu_stats_print() {
     expert_cpu_service * S = g_svc;
-    if (S == nullptr || S->n_calls.load() == 0) {
+    static std::atomic<bool> printed{false};
+    if (S == nullptr || S->n_calls.load() == 0 || printed.exchange(true)) {
         return;
     }
     unsigned long long st[12] = {};
@@ -1591,6 +1655,11 @@ void ggml_cuda_expert_cpu_kick() {
 
 void ggml_cuda_expert_cpu_merge(cudaStream_t stream, float * dst, int n_embd) {
     GGML_UNUSED_VARS(stream, dst, n_embd);
+}
+
+void ggml_cuda_expert_cpu_sum_merge(cudaStream_t stream, const float * experts, const float * weights, float * dst, int n_embd,
+        int n_rows, void * q8_1, int64_t n_padded) {
+    GGML_UNUSED_VARS(stream, experts, weights, dst, n_embd, n_rows, q8_1, n_padded);
 }
 
 void ggml_cuda_expert_cpu_stats_print() {

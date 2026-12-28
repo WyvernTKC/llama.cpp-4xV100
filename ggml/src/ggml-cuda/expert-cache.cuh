@@ -41,6 +41,12 @@ void ggml_cuda_expert_cache_gather(ggml_backend_cuda_context & ctx, const ggml_t
 void ggml_cuda_expert_cache_gather_group(ggml_backend_cuda_context & ctx, const ggml_tensor * const * pools, int n,
     const ggml_tensor * ids, ggml_tensor * ids_remap, const ggml_cuda_expert_cpu_args * cpu = nullptr);
 
+// GGML_CUDA_EXPERT_CPU_DEFER: fork starts the copy of the experts that the last gather left to the CPU, on a side stream; the
+//   layer that gathered them must be queued. join starts it too, and the stream of ctx waits for all of these copies:
+//   before a graph capture ends and at the end of a graph.
+void ggml_cuda_expert_cache_fork(ggml_backend_cuda_context & ctx);
+void ggml_cuda_expert_cache_join(ggml_backend_cuda_context & ctx);
+
 // Pins [base, base + size) for access from every device; true if it is already pinned.
 bool ggml_cuda_expert_cache_register_host(const void * base, size_t size);
 

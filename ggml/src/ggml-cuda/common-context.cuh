@@ -471,6 +471,9 @@ struct ggml_backend_cuda_context {
     //   of the all-reduce that ends it (n_embd floats), see ggml_cuda_expert_cpu_merge
     bool expert_cpu_merge  = false;
     int  expert_cpu_n_embd = 0;
+    // or to the sum of the experts, whose last node is expert_cpu_sum_at, where that sum does not end the subgraph
+    ggml_tensor * expert_cpu_sum    = nullptr;
+    int           expert_cpu_sum_at = -1;
 
     // A one-token gate/up GLU deferred to the MUL_MAT_ID gate/up GLU of the same input that follows it (node target),
     //   which runs it as one more channel; see ggml_cuda_try_defer_glu. Launched on its own if that does not happen.

@@ -983,6 +983,12 @@ ggml_cuda_internal_async::~ggml_cuda_internal_async() {
     if (event_call != nullptr) {
         CUDA_CHECK(cudaEventDestroy(event_call));
     }
+    if (expert_event != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(expert_event));
+    }
+    if (expert_stream != nullptr) {
+        CUDA_CHECK(cudaStreamDestroy(expert_stream));
+    }
     for (cudaStream_t stream : streams) {
         if (stream != nullptr) {
             CUDA_CHECK(cudaStreamDestroy(stream));

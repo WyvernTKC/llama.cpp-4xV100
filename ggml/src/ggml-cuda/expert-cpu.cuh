@@ -5,11 +5,13 @@
 // CPU/PCIe split of the expert-cache misses of a one-token MoE layer (GGML_CUDA_EXPERT_CPU=1, off by default, Windows).
 //   The plan of the device expert cache (expert_cache_plan) sends the misses with the lowest decayed routing frequency
 //   to the CPU instead of copying them: their ids read the zeroed slot past the pool (index cap), so the gathered GEMVs
-//   give 0 for them, and they are not put into the pool. It copies as many of the other misses as fit under the time of
+//   give 0 for them, and they are not put into the pool (GGML_CUDA_EXPERT_CPU_DEFER puts them there after the layer and
+//   sends every miss to the CPU, see expert-cache.cu). It copies as many of the other misses as fit under the time of
 //   the CPU (a cost model, see ggml_cuda_expert_cpu_args). Every device makes the same choice from the same ids and
 //   frequencies. The publishing device (0) writes x, the ids and their routing weights to a mailbox in mapped host
 //   memory; a pool of pinned CPU threads computes those experts with the CPU vec_dot and writes their weighted sum; that
-//   device adds it to the input of the all-reduce that ends the layer (ggml_cuda_expert_cpu_merge). The host experts are
+//   device adds it to the input of the all-reduce that ends the layer (ggml_cuda_expert_cpu_merge), or, when the sum of the
+//   experts does not end the layer (a latent MoE projects it first), to that sum (ggml_cuda_expert_cpu_sum_merge). The host experts are
 //   split between the two NUMA nodes (ggml_cuda_expert_cpu_place): gate/up by rows, down by K, so each socket computes
 //   half of the hidden and its part of down from its own memory, without waiting for the other (expert_cpu_work_k).
 
@@ -98,6 +100,11 @@ void ggml_cuda_expert_cpu_kick();
 // on the publishing device, after the layer's work and before its all-reduce: waits for the CPU result if the plan asked
 //   for one and adds it to dst (n_embd f32)
 void ggml_cuda_expert_cpu_merge(cudaStream_t stream, float * dst, int n_embd);
+
+// the same in the launch of the weighted sum of the device's n_rows experts (one token): dst = that sum + the CPU result; q8_1:
+//   also its q8_1 copy, zeros up to n_padded columns. dst may not sit on the weights
+void ggml_cuda_expert_cpu_sum_merge(cudaStream_t stream, const float * experts, const float * weights, float * dst, int n_embd,
+    int n_rows, void * q8_1, int64_t n_padded);
 
 // the host matrix behind a device pool of cached experts, see ggml_cuda_expert_cpu_mat (expert-cache.cu)
 bool ggml_cuda_expert_cache_cpu_mat(const ggml_tensor * pool, ggml_cuda_expert_cpu_mat & m);

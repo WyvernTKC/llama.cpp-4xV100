@@ -1,4 +1,5 @@
 #include "expert-cache.cuh"
+#include "internal-ops.cuh"
 
 #include <algorithm>
 #include <cstdio>
@@ -160,13 +161,20 @@ static __device__ __forceinline__ void expert_cache_fr_add_id(const ggml_cuda_ex
     expert_cache_fr_add(d, id, (float) c, tok);
 }
 
+// all: every miss (defer in expert_cache_plan), a repeated one with each of its weights. Otherwise:
 // The misses of a one-token window the CPU computes (see expert-cpu.cuh), lowest priority (decayed frequency before this
 //   window, then id) first: as few as keep the layer time within the slack of the best split. s_cpu[i] = the place of
 //   miss i in the CPU's list, -1 = copied. Returns how many. A repeated miss in the row turns it off.
 static __device__ int expert_cache_cpu_choose(const ggml_cuda_expert_cpu_args & cpu, const int * s_remap, const int * s_id,
-        const float * s_pri, int * s_cpu, const int n_ids) {
+        const float * s_pri, int * s_cpu, const int n_ids, const bool all) {
     int m[GGML_CUDA_EXPERT_CACHE_PLAN_FAST_IDS];
     int nm = 0;
+    if (all) {
+        for (int i = 0; i < n_ids; i++) {
+            s_cpu[i] = s_remap[i] >= 0 ? -1 : nm++;
+        }
+        return nm;
+    }
     bool repeat = false;
     for (int i = 0; i < n_ids; i++) {
         s_cpu[i] = -1;
@@ -279,9 +287,11 @@ static __device__ void expert_cache_cpu_publish(const ggml_cuda_expert_cpu_args 
 // fast (a few ids, decode): the same loop by warp 0 alone on a shared copy of last_used and expert_of, with the misses
 //   so far in shared memory instead of slot_of: no block barrier and no global round trip per miss, same victims.
 // cpu.on: a one-token window (fast, fr) may send misses to the CPU, see expert_cache_cpu_choose; their ids read
-//   cpu_slot and they do not enter the pool.
+//   cpu_slot and they do not enter the pool. defer: it takes all of them, and they enter the pool for the next windows (see
+//   expert_cache_defer_launch): nothing in this one reads their slots.
 static __global__ void expert_cache_plan(const ggml_cuda_expert_cache_group g, const int32_t * ids,
-        const int n_rows, const int n_per_row, const int row_stride, const bool fast, const ggml_cuda_expert_cpu_args cpu) {
+        const int n_rows, const int n_per_row, const int row_stride, const bool fast, const ggml_cuda_expert_cpu_args cpu,
+        const bool defer) {
     const ggml_cuda_expert_cache_dev & d = g.d[blockIdx.x];
     __shared__ int      s_n_miss;
     __shared__ uint32_t s_min_val[32];
@@ -371,7 +381,7 @@ static __global__ void expert_cache_plan(const ggml_cuda_expert_cache_group g, c
         int       n_cpu  = 0;
         if (use_cpu) {
             if (lane == 0) {
-                n_cpu = expert_cache_cpu_choose(cpu, s_remap, s_id, s_pri, s_cpu, n_ids);
+                n_cpu = expert_cache_cpu_choose(cpu, s_remap, s_id, s_pri, s_cpu, n_ids, defer);
                 d.stats[4] += n_cpu;
             }
             n_cpu = __shfl_sync(0xffffffff, n_cpu, 0);
@@ -389,7 +399,9 @@ static __global__ void expert_cache_plan(const ggml_cuda_expert_cache_group g, c
                 if (lane == 0) {
                     d.remap[i] = d.cpu_slot;
                 }
-                continue;
+                if (!defer) {
+                    continue;
+                }
             }
             const int id = s_id[i];
             int sl_now = -1; // a second occurrence of a miss handled earlier in this loop
@@ -397,7 +409,7 @@ static __global__ void expert_cache_plan(const ggml_cuda_expert_cache_group g, c
                 sl_now = s_miss_expert[k] == id ? s_miss_slot[k] : sl_now;
             }
             if (sl_now >= 0) {
-                if (lane == 0) {
+                if (lane == 0 && !defer) {
                     d.remap[i] = sl_now;
                 }
                 continue;
@@ -457,7 +469,9 @@ static __global__ void expert_cache_plan(const ggml_cuda_expert_cache_group g, c
                 d.slot_of[id]       = victim;
                 s_last[victim]      = clock + 1 + i;
                 d.last_used[victim] = clock + 1 + i;
-                d.remap[i]          = victim;
+                if (!defer) {
+                    d.remap[i] = victim;
+                }
                 d.miss_expert[n_miss] = id;
                 d.miss_slot[n_miss]   = victim;
                 s_miss_expert[n_miss] = id;
@@ -468,7 +482,7 @@ static __global__ void expert_cache_plan(const ggml_cuda_expert_cache_group g, c
         }
         if (lane == 0) {
             if (publish && n_cpu > 0 && cpu.prof) {
-                cpu.state[2] = (uint32_t) n_cpu | ((uint32_t) n_miss << 8); // for the waiter's stats
+                cpu.state[2] = (uint32_t) n_cpu | ((uint32_t) (defer ? 0 : n_miss) << 8); // for the waiter's stats
             }
             *d.n_miss = n_miss;
             *d.clock  = clock + 1 + n_ids;
@@ -1072,8 +1086,7 @@ void ggml_cuda_expert_cache_free(void * cache) {
     cudaDeviceSynchronize();
     static const bool stats = getenv("GGML_META_EXPERT_CACHE_STATS") != nullptr;
     if (stats) {
-        static std::once_flag cpu_once;
-        std::call_once(cpu_once, ggml_cuda_expert_cpu_stats_print);
+        ggml_cuda_expert_cpu_stats_print(); // once, not for the pools that are freed before they were used
         uint32_t st[7] = {0, 0, 0, 0, 0, 0, 0};
         if (cudaMemcpy(st, c->d.stats, sizeof(st), cudaMemcpyDeviceToHost) == cudaSuccess && (st[0] > 0 || st[2] > 0)) {
             fprintf(stderr, "expert-cache-dev: dev %d cap %d n_expert %d slot_bytes %zu calls %u misses %u miss/call %.4f MiB/call %.3f"
@@ -1106,6 +1119,71 @@ bool ggml_cuda_expert_cache_is(const ggml_tensor * pool) {
         ((const ggml_cuda_expert_cache *) pool->extra)->magic == GGML_CUDA_EXPERT_CACHE_MAGIC;
 }
 
+// the caches of the pools; nbx = the blocks per expert of their copy: enough threads in flight to keep the link busy, bounded
+//   so short slices do not launch empty blocks
+#define GGML_CUDA_EXPERT_CACHE_COPY_THREADS 256
+static ggml_cuda_expert_cache_group expert_cache_group_get(const ggml_tensor * const * pools, const int n, int & nbx) {
+    const int nthreads = GGML_CUDA_EXPERT_CACHE_COPY_THREADS;
+    nbx = 1;
+    ggml_cuda_expert_cache_group g = {};
+    g.n = n;
+    for (int k = 0; k < n; k++) {
+        const ggml_cuda_expert_cache * c = (const ggml_cuda_expert_cache *) pools[k]->extra;
+        GGML_ASSERT(pools[k]->nb[2] == c->d.slot_stride);
+        g.d[k]     = c->d;
+        g.pool[k]  = (char *) pools[k]->data;
+        g.align[k] = c->covering ? -c->align : c->align;
+        nbx = std::max(nbx, (int) std::min<size_t>(64, (c->d.slot_bytes/c->align + nthreads - 1)/nthreads));
+    }
+    return g;
+}
+
+// GGML_CUDA_EXPERT_CPU_DEFER=<blocks per weight>, 0 (default) = off: the CPU computes every miss of a one-token window, and
+//   the missing experts still come into the pool, for the next tokens: a side stream copies them next to the nodes after
+//   the layer. If they stayed out they would miss again (Hy4.1 Flash: 1.7 misses a layer instead of 0.65), and a copy that
+//   starts before the layer's sum slows its experts and the wait for the CPU. A small grid leaves the SMs to the compute.
+static int expert_cache_defer_blocks() {
+    static const int blocks = [] {
+        const char * env = getenv("GGML_CUDA_EXPERT_CPU_DEFER");
+        return env != nullptr ? std::max(0, atoi(env)) : 0;
+    }();
+    return blocks;
+}
+
+static void expert_cache_defer_launch(ggml_backend_cuda_context & ctx) {
+    ggml_cuda_internal_async & as = *ctx.internal_async;
+    if (as.expert_pools.empty()) {
+        return;
+    }
+    int nbx;
+    const int n = (int) as.expert_pools.size();
+    const ggml_cuda_expert_cache_group g = expert_cache_group_get(as.expert_pools.data(), n, nbx);
+    as.expert_pools.clear();
+    if (as.expert_stream == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&as.expert_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&as.expert_event, cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventRecord(as.expert_event, ctx.stream()));
+    CUDA_CHECK(cudaStreamWaitEvent(as.expert_stream, as.expert_event, 0));
+    expert_cache_copy<<<dim3(std::min(expert_cache_defer_blocks(), nbx), 1, n), GGML_CUDA_EXPERT_CACHE_COPY_THREADS, 0, as.expert_stream>>>(g);
+    CUDA_CHECK(cudaGetLastError());
+    as.expert_open = true;
+}
+
+void ggml_cuda_expert_cache_fork(ggml_backend_cuda_context & ctx) {
+    expert_cache_defer_launch(ctx);
+}
+
+void ggml_cuda_expert_cache_join(ggml_backend_cuda_context & ctx) {
+    ggml_cuda_internal_async & as = *ctx.internal_async;
+    expert_cache_defer_launch(ctx);
+    if (as.expert_open) {
+        CUDA_CHECK(cudaEventRecord(as.expert_event, as.expert_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), as.expert_event, 0));
+        as.expert_open = false;
+    }
+}
+
 void ggml_cuda_expert_cache_gather_group(ggml_backend_cuda_context & ctx, const ggml_tensor * const * pools, const int n,
         const ggml_tensor * ids, ggml_tensor * ids_remap, const ggml_cuda_expert_cpu_args * cpu) {
     GGML_ASSERT(n >= 1 && n <= GGML_CUDA_EXPERT_CACHE_GROUP_MAX);
@@ -1117,19 +1195,11 @@ void ggml_cuda_expert_cache_gather_group(ggml_backend_cuda_context & ctx, const 
     const int row_stride = (int) (ids->nb[1]/sizeof(int32_t));
     GGML_ASSERT(ids->ne[2] == 1 && ids->ne[3] == 1);
 
-    // enough threads in flight to keep the link busy, bounded so short slices do not launch empty blocks
-    const int nthreads = 256;
-    int       nbx      = 1;
-    ggml_cuda_expert_cache_group g = {};
-    g.n = n;
+    const int nthreads = GGML_CUDA_EXPERT_CACHE_COPY_THREADS;
+    int       nbx;
+    const ggml_cuda_expert_cache_group g = expert_cache_group_get(pools, n, nbx);
     for (int k = 0; k < n; k++) {
-        const ggml_cuda_expert_cache * c = (const ggml_cuda_expert_cache *) pools[k]->extra;
-        GGML_ASSERT(n_rows*n_per_row <= c->d.max_ids);
-        GGML_ASSERT(pools[k]->nb[2] == c->d.slot_stride);
-        g.d[k]     = c->d;
-        g.pool[k]  = (char *) pools[k]->data;
-        g.align[k] = c->covering ? -c->align : c->align;
-        nbx = std::max(nbx, (int) std::min<size_t>(64, (c->d.slot_bytes/c->align + nthreads - 1)/nthreads));
+        GGML_ASSERT(n_rows*n_per_row <= g.d[k].max_ids);
     }
 
     int cap_min = INT_MAX;
@@ -1147,8 +1217,17 @@ void ggml_cuda_expert_cache_gather_group(ggml_backend_cuda_context & ctx, const 
     if (cpu != nullptr) {
         cpu_args = *cpu;
     }
-    expert_cache_plan<<<n, 512, smem, stream>>>(g, (const int32_t *) ids->data, n_rows, n_per_row, row_stride, fast, cpu_args);
+    const bool defer = expert_cache_defer_blocks() > 0 && cpu_args.on && fast && fr && n_rows == 1 && n_ids <= GGML_CUDA_EXPERT_CPU_MAX_K;
+    if (defer) {
+        expert_cache_defer_launch(ctx); // of the gather before this one, if nothing launched it yet
+    }
+    expert_cache_plan<<<n, 512, smem, stream>>>(g, (const int32_t *) ids->data, n_rows, n_per_row, row_stride, fast, cpu_args, defer);
     CUDA_CHECK(cudaGetLastError());
+
+    if (defer) {
+        ggml_cuda_internal_async & as = *ctx.internal_async;
+        as.expert_pools.assign(pools, pools + n);
+    }
 
     // A decode step misses few experts, and most of its launches none: Qwen3.8-Flash ~28 of 36 a token. Blocks for every
     //   id made those launches 1920 blocks that only read n_miss, 4.7 us against ~2.2 for a small kernel; one block
@@ -1159,8 +1238,10 @@ void ggml_cuda_expert_cache_gather_group(ggml_backend_cuda_context & ctx, const 
         return env != nullptr ? std::max(0, atoi(env)) : 2;
     }();
     const int n_y = std::max(1, copy_rows > 0 ? std::min(n_ids, copy_rows) : n_ids);
-    expert_cache_copy<<<dim3(nbx, n_y, n), nthreads, 0, stream>>>(g);
-    CUDA_CHECK(cudaGetLastError());
+    if (!defer) {
+        expert_cache_copy<<<dim3(nbx, n_y, n), nthreads, 0, stream>>>(g);
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     for (int k = 0; k < n; k++) {
         ggml_tensor * r = &ids_remap[k];

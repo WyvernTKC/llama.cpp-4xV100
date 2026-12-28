@@ -9638,7 +9638,36 @@ static void ggml_cuda_flush_deferred_glu(ggml_backend_cuda_context * cuda_ctx) {
 // GGML_CUDA_EXPERT_CPU: the CPU split of a one-token MoE layer whose gate, up and down pools are gathered as one group
 //   (mm: their MUL_MAT_IDs, the first is node i), see expert-cpu.cuh. The CPU computes the GLU between them and the
 //   routing weights the down outputs are multiplied by, so both must be what it knows; the publishing device adds the
-//   CPU's weighted sum to the input of the all-reduce that ends the subgraph (ggml_cuda_expert_cpu_merge_pending).
+//   CPU's weighted sum to the input of the all-reduce that ends the subgraph (ggml_cuda_expert_cpu_merge_pending), or to
+//   the sum of the experts where something else than an ADD reads that sum: a latent MoE.
+
+// the sum t of the experts, computed by node j, reaches the last compute node of the subgraph through ADDs only; the nodes
+//   that do not read it (a shared expert) may come before or after it
+static bool ggml_cuda_expert_cpu_sum_ends_graph(const ggml_cgraph * cgraph, const int j, const ggml_tensor * t) {
+    std::vector<const ggml_tensor *> chain = { t }; // the sum, its views and what they were added to
+    const ggml_tensor * last = t;                   // the last compute node
+    for (int k = j + 1; k < cgraph->n_nodes; k++) {
+        const ggml_tensor * node = cgraph->nodes[k];
+        const bool view = ggml_cuda_is_view_or_noop(node);
+        if (!view && !(node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            continue;
+        }
+        last = view ? last : node;
+        bool reads = false;
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            reads = reads || (node->src[s] != nullptr && std::find(chain.begin(), chain.end(), node->src[s]) != chain.end());
+        }
+        if (!reads) {
+            continue;
+        }
+        if ((!view && node->op != GGML_OP_ADD) || ggml_nelements(node) != ggml_nelements(t)) {
+            return false;
+        }
+        chain.push_back(node);
+    }
+    return std::find(chain.begin(), chain.end(), last) != chain.end();
+}
+
 static bool ggml_cuda_expert_cpu_try_args(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i,
         const ggml_tensor * const * mm, const int n, ggml_cuda_expert_cpu_args & args) {
     args = {};
@@ -9686,10 +9715,12 @@ static bool ggml_cuda_expert_cpu_try_args(ggml_backend_cuda_context * cuda_ctx, 
         }
     }
     const ggml_tensor * w = nullptr;
+    int j_mul = -1;
     for (int j = j_down + 1; j_down >= 0 && j < cgraph->n_nodes && j <= j_down + 8; j++) {
         const ggml_tensor * m = cgraph->nodes[j];
         if (m->op == GGML_OP_MUL && m->src[0] == down) {
-            w = m->src[1];
+            w     = m->src[1];
+            j_mul = j;
             break;
         }
     }
@@ -9716,8 +9747,57 @@ static bool ggml_cuda_expert_cpu_try_args(ggml_backend_cuda_context * cuda_ctx, 
     if (args.mbox != nullptr) {
         cuda_ctx->expert_cpu_merge  = true;
         cuda_ctx->expert_cpu_n_embd = (int) x->ne[0];
+        cuda_ctx->expert_cpu_sum    = nullptr;
+        ggml_cuda_moe_weighted_reduction_match sum;
+        if (ggml_cuda_match_moe_weighted_reduction(cgraph, j_mul, sum) && sum.expert_scale == nullptr) {
+            const int j_sum = j_mul + sum.node_count - 1;
+            if (!ggml_cuda_expert_cpu_sum_ends_graph(cgraph, j_sum, sum.dst)) {
+                cuda_ctx->expert_cpu_sum    = sum.dst;
+                cuda_ctx->expert_cpu_sum_at = j_sum;
+            }
+        }
     }
     return true;
+}
+
+static void ggml_cuda_expert_cpu_report(const ggml_tensor * dst) {
+    static bool reported = false;
+    if (!reported) {
+        reported = true;
+        GGML_LOG_INFO("%s: the CPU experts are added to %s (%s)\n", __func__, dst->name, ggml_op_desc(dst));
+    }
+}
+
+// The CPU's sum added in the launch of the weighted sum of a latent MoE (match, computed by the nodes up to j), if it goes there
+static bool ggml_cuda_expert_cpu_try_sum_merge(ggml_backend_cuda_context * cuda_ctx, const ggml_cuda_moe_weighted_reduction_match & match,
+        const int j) {
+    if (!cuda_ctx->expert_cpu_merge || cuda_ctx->expert_cpu_sum == nullptr || match.dst != cuda_ctx->expert_cpu_sum ||
+            j != cuda_ctx->expert_cpu_sum_at || match.expert_scale != nullptr || ggml_cuda_tensors_overlap(match.dst, match.weights)) {
+        return false;
+    }
+    const int64_t n_embd = match.dst->ne[0];
+    GGML_ASSERT(n_embd == cuda_ctx->expert_cpu_n_embd && ggml_nrows(match.dst) == 1 && match.experts->ne[0] == n_embd);
+    ggml_cuda_expert_cpu_report(match.dst);
+    int64_t n_padded = n_embd;
+    void * q8_1 = n_embd % QK8_1 != 0 ? nullptr : cuda_ctx->q8_1_emit_alloc(match.dst, n_padded);
+    ggml_cuda_expert_cpu_sum_merge(cuda_ctx->stream(), (const float *) match.experts->data, (const float *) match.weights->data,
+        (float *) match.dst->data, (int) n_embd, (int) match.experts->ne[1], q8_1, n_padded);
+    cuda_ctx->expert_cpu_merge = false;
+    return true;
+}
+
+// The same in a launch of its own, before the first node after the sum: whatever launch computed it
+static void ggml_cuda_expert_cpu_merge_sum_pending(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
+    ggml_tensor * sum = cuda_ctx->expert_cpu_sum;
+    for (int k = cuda_ctx->expert_cpu_sum_at + 1; k < i; k++) {
+        GGML_ASSERT(ggml_cuda_is_view_or_noop(cgraph->nodes[k]) && "a launch took the sum of the experts and its reader");
+    }
+    GGML_ASSERT(sum->type == GGML_TYPE_F32 && ggml_is_contiguous(sum) && sum->ne[0] == cuda_ctx->expert_cpu_n_embd && ggml_nrows(sum) == 1);
+    cuda_ctx->expert_cpu_merge = false;
+    ggml_cuda_expert_cpu_report(sum);
+    ggml_cuda_expert_cpu_merge(cuda_ctx->stream(), (float *) sum->data, cuda_ctx->expert_cpu_n_embd);
+    cuda_ctx->q8_1_input_invalidate(sum);
+    cuda_ctx->cublas_input_invalidate(sum);
 }
 
 // The CPU's sum (see ggml_cuda_expert_cpu_try_args) added to the input of the all-reduce that ends the subgraph: its last
@@ -9726,6 +9806,7 @@ static void ggml_cuda_expert_cpu_merge_pending(ggml_backend_cuda_context * cuda_
     if (!cuda_ctx->expert_cpu_merge) {
         return;
     }
+    GGML_ASSERT(cuda_ctx->expert_cpu_sum == nullptr && "the sum of the experts was not computed");
     cuda_ctx->expert_cpu_merge = false;
     ggml_tensor * dst = nullptr;
     for (int k = cgraph->n_nodes - 1; k >= 0 && dst == nullptr; k--) {
@@ -9736,11 +9817,7 @@ static void ggml_cuda_expert_cpu_merge_pending(ggml_backend_cuda_context * cuda_
     }
     GGML_ASSERT(dst != nullptr && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
         dst->ne[0] == cuda_ctx->expert_cpu_n_embd && ggml_nrows(dst) == 1);
-    static bool reported = false;
-    if (!reported) {
-        reported = true;
-        GGML_LOG_INFO("%s: the CPU experts are added to %s (%s)\n", __func__, dst->name, ggml_op_desc(dst));
-    }
+    ggml_cuda_expert_cpu_report(dst);
     if (cuda_ctx->session_red.dst != nullptr && cuda_ctx->session_red.dst->data == dst->data) {
         ggml_cuda_session_reduction_flush(cuda_ctx);
     }
@@ -12402,6 +12479,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 if (n_tokens == 1 && !no_q8 && match.dst == cgraph->nodes[i + match.node_count - 1]) {
                     ggml_cuda_q8_1_request(cuda_ctx, cgraph, i + match.node_count - 1);
                 }
+                if (ggml_cuda_expert_cpu_try_sum_merge(cuda_ctx, match, i + match.node_count - 1)) {
+                    return match.node_count - 1;
+                }
                 ggml_cuda_op_moe_weighted_reduction(
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst, over_w && n_tokens > 1);
                 return match.node_count - 1;
@@ -14184,6 +14264,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
+                    ggml_cuda_expert_cache_join(*cuda_ctx);
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
@@ -14223,6 +14304,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 if (cuda_ctx->glu_deferred.glu != nullptr && i > cuda_ctx->glu_deferred.target) {
                     ggml_cuda_flush_deferred_glu(cuda_ctx);
+                }
+                if (cuda_ctx->expert_cpu_merge && cuda_ctx->expert_cpu_sum != nullptr && i > cuda_ctx->expert_cpu_sum_at) {
+                    ggml_cuda_expert_cpu_merge_sum_pending(cuda_ctx, cgraph, i);
                 }
 
                 if (ggml_cuda_is_view_or_noop(node)) {
@@ -14355,6 +14439,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_cuda_expert_cpu_merge_pending(cuda_ctx, cgraph);
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
+            if (cuda_ctx->session_mode == ggml_backend_cuda_context::SESSION_OFF) {
+                ggml_cuda_expert_cache_join(*cuda_ctx);
+            }
         }
 
 #ifdef USE_CUDA_GRAPH
@@ -14439,6 +14526,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // in a session the subgraph is one part of the session's graph, see ggml_backend_cuda_session_plan
     if (cuda_ctx->session_mode != ggml_backend_cuda_context::SESSION_OFF) {
         ggml_cuda_session_reduction_flush(cuda_ctx);
+        ggml_cuda_expert_cache_fork(*cuda_ctx); // of the subgraph before this one
         ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, false, false, nullptr);
         // a subgraph without compute nodes did not take the all-reduce before it
         ggml_cuda_ar_fold_consume(cuda_ctx, nullptr, 0);
@@ -14812,6 +14900,7 @@ static void ggml_backend_cuda_session_end(ggml_backend_t backend) {
     f.next   = nullptr;
     f.pushed = false;
     f.bound  = nullptr;
+    ggml_cuda_expert_cache_join(*cuda_ctx);
     cuda_ctx->session_mode = ggml_backend_cuda_context::SESSION_OFF;
 
 #ifdef USE_CUDA_GRAPH

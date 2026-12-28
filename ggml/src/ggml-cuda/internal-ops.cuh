@@ -18,6 +18,12 @@ struct ggml_cuda_internal_async {
     cudaEvent_t  event      = nullptr;
     cudaEvent_t  event_call = nullptr; // the arguments of the last host call are in host memory
 
+    // the copies of experts for the next tokens, see ggml_cuda_expert_cache_join
+    cudaStream_t expert_stream = nullptr;
+    cudaEvent_t  expert_event  = nullptr;
+    bool         expert_open   = false;
+    std::vector<const ggml_tensor *> expert_pools; // of the gather whose copy did not start yet
+
     std::vector<const ggml_tensor *> fills; // copies that did not join yet, in turn on the first streams
     std::vector<const ggml_tensor *> books; // book ops that did not join yet, on the stream after them
     std::vector<const ggml_tensor *> calls; // host calls that did not join yet, on the last stream
