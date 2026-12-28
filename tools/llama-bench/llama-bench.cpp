@@ -347,6 +347,7 @@ struct cmd_params {
     std::vector<int>                 n_ubatch;
     std::vector<ggml_type>           type_k;
     std::vector<ggml_type>           type_v;
+    std::vector<ggml_type>           type_act;
     std::vector<int>                 n_threads;
     std::vector<int>                 expert_cache;
     bool                             profile_cache;
@@ -395,6 +396,7 @@ static const cmd_params cmd_params_defaults = {
     /* n_ubatch             */ { 512 },
     /* type_k               */ { GGML_TYPE_F16 },
     /* type_v               */ { GGML_TYPE_F16 },
+    /* type_act             */ { GGML_TYPE_F32 },
     /* n_threads            */ { common_cpu_get_num_math() },
     /* expert_cache         */ { -1 },   // -1 = leave whatever GGML_META_EXPERT_CACHE says
     /* profile_cache        */ false,
@@ -471,6 +473,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -ub, --ubatch-size <n>                            (default: %s)\n", join(cmd_params_defaults.n_ubatch, ",").c_str());
     printf("  -ctk, --cache-type-k <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_k, ggml_type_name), ",").c_str());
     printf("  -ctv, --cache-type-v <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_v, ggml_type_name), ",").c_str());
+    printf("  -at, --act-type <f32|bf16>                        (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_act, ggml_type_name), ",").c_str());
     printf("  -t, --threads <n>                                 (default: %s)\n", join(cmd_params_defaults.n_threads, ",").c_str());
     printf("  -C, --cpu-mask <hex,hex>                          (default: %s)\n", join(cmd_params_defaults.cpu_mask, ",").c_str());
     printf("  --cpu-strict <0|1>                                (default: %s)\n", join(cmd_params_defaults.cpu_strict, ",").c_str());
@@ -631,6 +634,26 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     break;
                 }
                 params.type_k.insert(params.type_k.end(), types.begin(), types.end());
+            } else if (arg == "-at" || arg == "--act-type") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<std::string>(argv[i], split_delim);
+
+                for (const auto & t : p) {
+                    if (t == "f32") {
+                        params.type_act.push_back(GGML_TYPE_F32);
+                    } else if (t == "bf16") {
+                        params.type_act.push_back(GGML_TYPE_BF16);
+                    } else {
+                        invalid_param = true;
+                        break;
+                    }
+                }
+                if (invalid_param) {
+                    break;
+                }
             } else if (arg == "-ctv" || arg == "--cache-type-v") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1138,6 +1161,9 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     if (params.type_v.empty()) {
         params.type_v = cmd_params_defaults.type_v;
     }
+    if (params.type_act.empty()) {
+        params.type_act = cmd_params_defaults.type_act;
+    }
     if (params.n_gpu_layers.empty()) {
         params.n_gpu_layers = cmd_params_defaults.n_gpu_layers;
     }
@@ -1223,6 +1249,7 @@ struct cmd_params_instance {
     int                n_ubatch;
     ggml_type          type_k;
     ggml_type          type_v;
+    ggml_type          type_act;
     int                n_threads;
     // Deliberately absent from equal_mparams: the cap is a runtime setting, so sweeping it reuses
     // the loaded model instead of paying a reload per value.
@@ -1319,6 +1346,7 @@ struct cmd_params_instance {
         cparams.n_ubatch        = n_ubatch;
         cparams.type_k          = type_k;
         cparams.type_v          = type_v;
+        cparams.type_act        = type_act;
         cparams.offload_kqv     = !no_kv_offload;
         cparams.flash_attn_type = flash_attn;
         cparams.embeddings      = embeddings;
@@ -1354,6 +1382,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
     for (const auto & nub : params.n_ubatch)
     for (const auto & tk : params.type_k)
     for (const auto & tv : params.type_v)
+    for (const auto & ta : params.type_act)
     for (const auto & nkvo : params.no_kv_offload)
     for (const auto & fa : params.flash_attn)
     for (const auto & nt : params.n_threads)
@@ -1375,6 +1404,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_ubatch              = */ nub,
                 /* .type_k                = */ tk,
                 /* .type_v                = */ tv,
+                /* .type_act              = */ ta,
                 /* .n_threads             = */ nt,
                 /* .expert_cache          = */ xc,
                 /* .cpu_mask              = */ cm,
@@ -1414,6 +1444,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_ubatch              = */ nub,
                 /* .type_k                = */ tk,
                 /* .type_v                = */ tv,
+                /* .type_act              = */ ta,
                 /* .n_threads             = */ nt,
                 /* .expert_cache          = */ xc,
                 /* .cpu_mask              = */ cm,
@@ -1453,6 +1484,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_ubatch              = */ nub,
                 /* .type_k                = */ tk,
                 /* .type_v                = */ tv,
+                /* .type_act              = */ ta,
                 /* .n_threads             = */ nt,
                 /* .expert_cache          = */ xc,
                 /* .cpu_mask              = */ cm,
@@ -1503,6 +1535,7 @@ struct test {
     int                      poll;
     ggml_type                type_k;
     ggml_type                type_v;
+    ggml_type                type_act;
     int                      n_gpu_layers;
     int                      n_cpu_moe;
     llama_split_mode         split_mode;
@@ -1545,6 +1578,7 @@ struct test {
         poll           = inst.poll;
         type_k         = inst.type_k;
         type_v         = inst.type_v;
+        type_act       = inst.type_act;
         n_gpu_layers   = inst.n_gpu_layers;
         n_cpu_moe      = inst.n_cpu_moe;
         split_mode     = inst.split_mode;
@@ -1616,7 +1650,7 @@ struct test {
             "build_commit",   "build_number",   "cpu_info",      "gpu_info",       "backends",
             "model_filename", "model_type",     "model_size",    "model_n_params", "n_batch",
             "n_ubatch",       "n_threads",      "expert_cache",  "cache_degraded", "cpu_mask",      "cpu_strict",     "poll",
-            "type_k",         "type_v",         "n_gpu_layers",  "n_cpu_moe",      "split_mode",
+            "type_k",         "type_v",         "type_act",      "n_gpu_layers",  "n_cpu_moe",      "split_mode",
             "main_gpu",       "no_kv_offload",  "flash_attn",    "devices",        "tensor_split",
             "tensor_buft_overrides",            "load_mode",     "lazy_mode",
             "embeddings",
@@ -1710,6 +1744,7 @@ struct test {
                                             std::to_string(poll),
                                             ggml_type_name(type_k),
                                             ggml_type_name(type_v),
+                                            ggml_type_name(type_act),
                                             std::to_string(n_gpu_layers),
                                             std::to_string(n_cpu_moe),
                                             split_mode_str(split_mode),
@@ -1903,6 +1938,9 @@ struct markdown_printer : public printer {
         if (field == "type_k" || field == "type_v") {
             return 6;
         }
+        if (field == "type_act") {
+            return 8;
+        }
         if (field == "split_mode") {
             return 6;
         }
@@ -2033,6 +2071,9 @@ struct markdown_printer : public printer {
         }
         if (params.type_v.size() > 1 || params.type_v != cmd_params_defaults.type_v) {
             fields.emplace_back("type_v");
+        }
+        if (params.type_act.size() > 1 || params.type_act != cmd_params_defaults.type_act) {
+            fields.emplace_back("type_act");
         }
         if (params.main_gpu.size() > 1 || params.main_gpu != cmd_params_defaults.main_gpu) {
             fields.emplace_back("main_gpu");

@@ -1762,6 +1762,17 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
     }
 }
 
+bool llm_arch_supports_act_bf16(const llm_arch & arch) {
+    switch (arch) {
+        // QWEN35, QWEN35MOE, QWEN4EXP and INKLING2 (LOOP) are not here: their graphs have another node order for the fusions
+        //   and are built in F32 only
+        case LLM_ARCH_LLAMA:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool llm_arch_mmid_down_bf16(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_MISTRAL4:

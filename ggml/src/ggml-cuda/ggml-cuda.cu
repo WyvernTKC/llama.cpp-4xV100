@@ -2731,6 +2731,21 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 ne12*ne13,
                 cu_compute_type,
                 CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    } else if (r2 == 1 && ne03 == 1 && ne02 > 1 && is_src0_cont_2 && is_src1_cont_2) {
+        // src0 is broadcast across dim 3 only and src0, src1 are contiguous across dim 2
+        // use one cublasGemmStridedBatchedEx per dim 3 index
+        const int64_t stride_c = nb2 / sizeof(float); // in elements, also for an output in the compute type
+        for (int64_t i13 = 0; i13 < ne13; ++i13) {
+            CUBLAS_CHECK(
+            cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                    ne01, ne11, ne10,
+                    alpha, src0_ptr,           cu_data_type_a, s01, s02,       // strideA
+                           src1_ptr + i13*s13, cu_data_type_b, s11, s12,       // strideB
+                    beta,   dst_ptr + i13*nbd3, cu_data_type,   ldc, stride_c, // strideC
+                    ne12,
+                    cu_compute_type,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
     } else {
         const size_t nb02_eff = s02 * sizeof(cuda_t);
         const size_t nb03_eff = s03 * sizeof(cuda_t);
@@ -3116,7 +3131,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, cons
         return false;
     }
 
-    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc)) {
+    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > ggml_cuda_mmvq_get_mmid_max_batch(src0->type, cc)) {
         return false;
     }
 
@@ -3239,7 +3254,7 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const bool    is_id     = up->op == GGML_OP_MUL_MAT_ID;
     const int64_t ncols     = is_id ? y->ne[2]    : y->ne[1];
     const int64_t nchannels = is_id ? x_up->ne[2] : y->ne[2]*y->ne[3];
-    const bool    use_mmvq  = is_id ? ncols <= get_mmvq_mmid_max_batch(x_up->type, cc) : ggml_cuda_should_use_mmvq(x_up->type, cc, ncols);
+    const bool    use_mmvq  = is_id ? ncols <= ggml_cuda_mmvq_get_mmid_max_batch(x_up->type, cc) : ggml_cuda_should_use_mmvq(x_up->type, cc, ncols);
     // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat; for MUL_MAT_ID the fused MMQ keeps the expert gate and up
     if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, up, cc)) {
         return false;
@@ -3469,7 +3484,7 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
 
     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
         if (ggml_is_quantized(src0->type)) {
-            if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+            if (dst->ne[2] <= ggml_cuda_mmvq_get_mmid_max_batch(src0->type, cc)) {
                 return false;
             }
         } else if (ggml_cuda_mul_mat_id_use_mmvf(src0, src1->type, dst->ne[2], cc)) {
@@ -3554,7 +3569,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
         if (!use_mmq_few && ne2 <= MMVQ_MAX_BATCH_SIZE) {
             if (ggml_is_quantized(src0->type)) {
-                const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
+                const int mmvq_mmid_max = ggml_cuda_mmvq_get_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
                     const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst, /*with_gate =*/ false, /*cache_ok =*/ false, /*ext_ok =*/ true);
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
@@ -7932,7 +7947,7 @@ static void ggml_cuda_q8_1_request(ggml_backend_cuda_context * cuda_ctx, const g
                 (y == t || (y->view_src == t && y->view_offs == 0))) {
             const bool mmvq = n->op == GGML_OP_MUL_MAT ?
                 ggml_cuda_mul_mat_choose(*cuda_ctx, n->src[0], y, n) == GGML_CUDA_MUL_MAT_PATH_MMVQ && !ggml_cuda_op_mul_mat_use_fwht(n) :
-                ggml_is_quantized(n->src[0]->type) && n->ne[2] <= get_mmvq_mmid_max_batch(n->src[0]->type, cc);
+                ggml_is_quantized(n->src[0]->type) && n->ne[2] <= ggml_cuda_mmvq_get_mmid_max_batch(n->src[0]->type, cc);
             if (mmvq && n->op == GGML_OP_MUL_MAT && ggml_cuda_mul_mat_vec_q_ring(n->src[0], y)) {
                 return; // it reads the f32 values
             }

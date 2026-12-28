@@ -1013,6 +1013,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 (mask_h, tile_mask, stride_mask, k_VKQ_0, k_VKQ_sup, jt*ncols1, ne01, indices, rel);
         }
     }
+    (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 
     // For MLA K and V have the same data.
     // Therefore, iterate over K in reverse and later re-use the data if possible.
@@ -1371,7 +1372,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 (K_h2, tile_K, min(nbatch_K2, DKQ/2), stride_K, kb0_next*nbatch_fa, k_VKQ_sup, indices);
         }
     }
-
+    (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 
     if constexpr (split_d) {
         static_assert(nstages <= 1 && !V_is_K_view, "split_d loads V synchronously and does not reuse the K tile");

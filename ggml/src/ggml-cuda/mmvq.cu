@@ -557,7 +557,7 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
 }
 
 // Host function: returns the max batch size for the current arch+type at runtime.
-int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+int ggml_cuda_mmvq_get_mmid_max_batch(ggml_type type, int cc) {
     // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
         cc = ggml_cuda_highest_compiled_arch(cc);
@@ -3533,7 +3533,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
 
     if (fusion) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
+        GGML_ASSERT( !ids || dst->ne[2] <= ggml_cuda_mmvq_get_mmid_max_batch(src0->type, cc));
         // past one column only sibling rows
         GGML_ASSERT(  ids || dst->ne[1] == 1 || (fusion->sib && !fusion->gate && !fusion->x_bias && !fusion->gate_bias &&
             !fusion->x_scale && !fusion->gate_scale && !fusion->x_sigmoid && !fusion->gdn_beta && !fusion->sib_gate &&
