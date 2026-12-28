@@ -783,6 +783,12 @@ static size_t ggml_backend_meta_buffer_type_get_alloc_size(ggml_backend_buffer_t
     ggml_backend_meta_split_state split_state;
     if (!leaf_full_size && ggml_backend_meta_leaf_split_state(buft, tensor, split_state)) {
         const size_t size = split_size(split_state);
+        if (size >= (1u << 20) && tensor->ne[2] > 1 && ggml_is_quantized(tensor->type)) {
+            // The copies of a layer's gate, up and down experts follow each other in one place. The backend pads the rows of
+            //   only some of them, those split by K, and one that is a few bytes larger than the hole the last one left goes
+            //   past it: 306 MiB more compute buffer for some graphs of Hy4.1 Flash. So they all get the same room.
+            return GGML_PAD(size + 1, 4096);
+        }
         if (size > 0) {
             return size;
         }
