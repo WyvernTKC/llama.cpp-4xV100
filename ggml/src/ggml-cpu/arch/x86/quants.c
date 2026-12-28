@@ -1174,7 +1174,46 @@ void ggml_vec_dot_q4_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     int ib = 0;
 
-#if defined(__AVX2__) || defined(__AVX__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__) && defined(__F16C__)
+    // two blocks a step; the same float operations in the same order as the AVX2 code, so the same bits
+    __m256 acc   = _mm256_setzero_ps();
+    __m128 summs = _mm_setzero_ps();
+
+    for (; ib + 1 < nb; ib += 2) {
+        _mm_prefetch((const char *) (x + ib) + 1024, _MM_HINT_T0);
+
+        // of each block d*d in lane 0, m*s in lane 1
+        const __m128 dm0 = _mm_mul_ps(_mm_cvtph_ps(_mm_castps_si128(_mm_load_ss((const float *) &x[ib].d))),
+                                      _mm_cvtph_ps(_mm_castps_si128(_mm_load_ss((const float *) &y[ib].d))));
+        const __m128 dm1 = _mm_mul_ps(_mm_cvtph_ps(_mm_castps_si128(_mm_load_ss((const float *) &x[ib + 1].d))),
+                                      _mm_cvtph_ps(_mm_castps_si128(_mm_load_ss((const float *) &y[ib + 1].d))));
+
+        // the low nibbles of both blocks, then the high ones; reordered to the low and high ones of each block
+        const __m256i qs = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *) x[ib].qs)),
+                                                   _mm_loadu_si128((const __m128i *) x[ib + 1].qs), 1);
+        __m512i qx = _mm512_inserti64x4(_mm512_castsi256_si512(qs), _mm256_srli_epi16(qs, 4), 1);
+        qx = _mm512_and_si512(_mm512_shuffle_i64x2(qx, qx, 0xD8), _mm512_set1_epi8(0x0F));
+
+        const __m512i qy = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) y[ib].qs)),
+                                              _mm256_loadu_si256((const __m256i *) y[ib + 1].qs), 1);
+        const __m512  xy = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(_mm512_setzero_si512(), qx, qy));
+
+        acc   = _mm256_fmadd_ps(_mm256_broadcastss_ps(dm0), _mm512_castps512_ps256(xy), acc);
+        summs = _mm_add_ps(summs, dm0);
+        acc   = _mm256_fmadd_ps(_mm256_broadcastss_ps(dm1), _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(xy), 1)), acc);
+        summs = _mm_add_ps(summs, dm1);
+    }
+    for (; ib < nb; ++ib) {
+        const __m128 dm = _mm_mul_ps(_mm_cvtph_ps(_mm_castps_si128(_mm_load_ss((const float *) &x[ib].d))),
+                                     _mm_cvtph_ps(_mm_castps_si128(_mm_load_ss((const float *) &y[ib].d))));
+        const __m256 xy = mul_sum_us8_pairs_float(bytes_from_nibbles_32(x[ib].qs), _mm256_loadu_si256((const __m256i *) y[ib].qs));
+
+        acc   = _mm256_fmadd_ps(_mm256_broadcastss_ps(dm), xy, acc);
+        summs = _mm_add_ps(summs, dm);
+    }
+
+    *s = hsum_float_8(acc) + _mm_cvtss_f32(_mm_movehdup_ps(summs));
+#elif defined(__AVX2__) || defined(__AVX__)
     // Initialize accumulator with zeros
     __m256 acc = _mm256_setzero_ps();
 
