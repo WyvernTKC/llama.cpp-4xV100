@@ -4367,7 +4367,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
                 const char * src_lo = (const char *) tensor->src[i]->data;
                 const char * dst_lo = (const char *) tensor->data;
                 const size_t src_size = ggml_nbytes(tensor->src[i]);
-                const size_t dst_size = ggml_nbytes(tensor);
+                const size_t dst_size = ggml_nbytes(t_ij); // only the slice of this device: split tensors are allocated by it
                 if (src_lo != nullptr && dst_lo != nullptr && src_size > 0 && dst_size > 0 &&
                         dst_lo < src_lo + src_size && src_lo < dst_lo + dst_size) {
                     GGML_ABORT("%s (%s) would write over the replicated src %s it reads a slice of on each device",
