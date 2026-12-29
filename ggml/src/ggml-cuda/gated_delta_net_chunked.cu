@@ -8,7 +8,8 @@
 //   S = G_C S + (exp(gamma_C - gamma) K)^T Delta
 // The prep kernel computes U, W, P and K~^T for all chunks in parallel, the scan kernel steps over the chunks and keeps
 //   the start state of each chunk and Delta, the out kernel computes O for all chunks in parallel.
-// f16 is used only for the tensor core operands, everything that accumulates is fp32.
+// f16 is used only for the tensor core operands, everything that accumulates is fp32. T beta and T beta G also get a product
+//   with their f16 rounding error: if the keys of a chunk are similar, this error is alike in all its tokens and adds up in S.
 
 using namespace ggml_cuda_mma;
 
@@ -41,6 +42,11 @@ static constexpr size_t gdn_ch_prep_smem =
     2*gdn_ch_C*gdn_ch_SH*sizeof(half2) + gdn_ch_D*gdn_ch_SC*sizeof(half2) + gdn_ch_C*gdn_ch_SA*sizeof(float) + 4*gdn_ch_C*sizeof(float);
 static_assert(gdn_ch_D*gdn_ch_SC*sizeof(half2) >= gdn_ch_C*gdn_ch_SA*sizeof(float), "K~^T region holds A");
 static_assert(2*gdn_ch_C*gdn_ch_SH*sizeof(half2) >= gdn_ch_C*(gdn_ch_D + 4)*sizeof(float), "K and Q regions hold U");
+
+// the part of (x, y) that hi = f16(x, y) lost
+static __device__ __forceinline__ half2 gdn_ch_lo(const half2 hi, const float x, const float y) {
+    return make_half2(x - __half2float(hi.x), y - __half2float(hi.y));
+}
 
 template <int BV>
 static constexpr size_t gdn_ch_scan_smem() {
@@ -348,11 +354,17 @@ static __global__ void __launch_bounds__(gdn_ch_prep_threads, 1) gated_delta_net
             const float  t8[8] = {ta.x, ta.y, ta.z, ta.w, tb.x, tb.y, tb.z, tb.w};
             gdn_tile_A aU;
             gdn_tile_A aW;
+            gdn_tile_A aU_lo;
+            gdn_tile_A aW_lo;
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
                 const int s = 8*ks + 2*m;
-                aU.x[m] = make_half2(t8[2*m]*sbeta[s], t8[2*m + 1]*sbeta[s + 1]);
-                aW.x[m] = make_half2(t8[2*m]*sbg  [s], t8[2*m + 1]*sbg  [s + 1]);
+                const float u0 = t8[2*m]*sbeta[s], u1 = t8[2*m + 1]*sbeta[s + 1];
+                const float w0 = t8[2*m]*sbg  [s], w1 = t8[2*m + 1]*sbg  [s + 1];
+                aU.x[m] = make_half2(u0, u1);
+                aW.x[m] = make_half2(w0, w1);
+                aU_lo.x[m] = gdn_ch_lo(aU.x[m], u0, u1);
+                aW_lo.x[m] = gdn_ch_lo(aW.x[m], w0, w1);
             }
 #pragma unroll
             for (int n = 0; n < nu; ++n) {
@@ -362,6 +374,8 @@ static __global__ void __launch_bounds__(gdn_ch_prep_threads, 1) gated_delta_net
                 load_ldmatrix(bK, sK  + 8*ks*SH + 4*(ct0 + n), SH);
                 mma(accU[n], aU, bV);
                 mma(accW[n], aW, bK);
+                mma(accU[n], aU_lo, bV);
+                mma(accW[n], aW_lo, bK);
             }
         }
         // through shared memory, for whole rows of U and W
