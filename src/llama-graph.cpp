@@ -1125,9 +1125,10 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
 }
 
 // page-sparse decode (experimental), read at every graph build:
-//   LLAMA_SPARSE_DECODE=<B>             single-token decode attends to about B cells: page 0, the recent window
+//   LLAMA_SPARSE_DECODE=<B>             decode of a few tokens (see LLAMA_SPARSE_DECODE_ROWS) attends to about B cells: page 0, the recent window
 //                                       and the top (B - 80)/64 pages of 64 cells per KV head
-//   LLAMA_SPARSE_DECODE_MIN_CTX=<n>     only caches of at least n cells use it (default 32768, below it dense is faster)
+//   LLAMA_SPARSE_DECODE_MIN_CTX=<n>     only caches of at least n cells use it (default 32768, below it dense is faster); at
+//                                       least B + 64, so that there are as many full pages as it picks
 //   LLAMA_SPARSE_DECODE_SCORE=mv|quest  page score (default mv; mean also exists, always unfused)
 //   LLAMA_SPARSE_DECODE_FUSED=0|1|2|3   quest or mv with cached statistics: 3 (default) with ggml_page_top_k_chunks, flash attention
 //                                       gathers the listed chunks, no per-head mask; 1 selects with ggml_page_top_k and masks per head,
@@ -1143,7 +1144,7 @@ static int llama_sparse_pages_budget() {
 
 static int64_t llama_sparse_pages_min_ctx() {
     const char * e = getenv("LLAMA_SPARSE_DECODE_MIN_CTX");
-    return e ? atoll(e) : 32768;
+    return std::max<int64_t>(e ? atoll(e) : 32768, llama_sparse_pages_budget() + 64);
 }
 
 static int llama_sparse_pages_fused() {
@@ -1158,6 +1159,16 @@ static int llama_sparse_pages_fused() {
 static int llama_sparse_pages_reuse() {
     const char * e = getenv("LLAMA_SPARSE_DECODE_REUSE");
     return e ? std::max(1, atoi(e)) : 1;
+}
+
+// LLAMA_SPARSE_DECODE_ROWS=<n>: FUSED=3 also serves batches of up to n tokens (default 1 = single tokens only, at most 8), e.g.
+//   a token with its drafts. The first token picks the pages for all of them. Faster, but the drafts are then no longer
+//   verified against the whole cache
+static constexpr int64_t LLAMA_SPARSE_ROWS_MAX = 8;
+
+static int64_t llama_sparse_pages_rows() {
+    const char * e = getenv("LLAMA_SPARSE_DECODE_ROWS");
+    return e ? std::max<int64_t>(1, std::min<int64_t>(LLAMA_SPARSE_ROWS_MAX, atoi(e))) : 1;
 }
 
 static int llama_sparse_pages_score() {
@@ -1237,9 +1248,10 @@ void llm_graph_input_attn_kv::set_input_sparse(const llama_ubatch * ubatch) {
     }
 
     if (sp_page_mask && sp_page_mask->buffer) {
-        GGML_ASSERT(ubatch->n_tokens == 1);
-        // the cell of the token: everything after it is empty, everything before it older
-        const int64_t pos = mctx->sparse_cells().first;
+        // the cells of the tokens: everything after them is empty, everything before them older
+        const int64_t pos  = mctx->sparse_cells().first;
+        const int64_t last = (int64_t) mctx->sparse_cells().second - 1;
+        GGML_ASSERT(ubatch->n_tokens == 1 || (sp_chunks_ex && last - pos < LLAMA_SPARSE_ROWS_MAX));
 
         const int64_t n_page  = sp_page_mask->ne[0];
         const int64_t win_blk = std::max<int64_t>(0, (pos - 63)/64);
@@ -1251,17 +1263,17 @@ void llm_graph_input_attn_kv::set_input_sparse(const llama_ubatch * ubatch) {
         ggml_backend_tensor_set(sp_page_mask, pm.data(), 0, ggml_nbytes(sp_page_mask));
 
         if (sp_chunks_ex && sp_chunks_ex->buffer) {
-            // page 0, then the window cells max(64, 64*win_blk) .. pos, as 32-cell chunks
+            // page 0, then the window cells max(64, 64*win_blk) .. last, as 32-cell chunks (at most 7 chunks in all)
             std::vector<int32_t> ex(ggml_nelements(sp_chunks_ex), -1);
             int64_t j = 0;
             ex[j++] = 0;
             ex[j++] = 1;
-            for (int64_t c = std::max<int64_t>(2, 2*win_blk); c <= pos/32; ++c) {
+            for (int64_t c = std::max<int64_t>(2, 2*win_blk); c <= last/32; ++c) {
                 GGML_ASSERT(j < (int64_t) ex.size());
                 ex[j++] = (int32_t) c;
             }
             // -2 at the end: the lists of the last token are kept
-            if (sp_keep && mctx->sparse_reuse_picks((sp_budget - 80)/64, llama_sparse_pages_reuse())) {
+            if (sp_keep && ubatch->n_tokens == 1 && mctx->sparse_reuse_picks((sp_budget - 80)/64, llama_sparse_pages_reuse())) {
                 GGML_ASSERT(j < (int64_t) ex.size());
                 ex.back() = -2;
             }
@@ -1295,7 +1307,8 @@ void llm_graph_input_attn_kv::set_input_sparse(const llama_ubatch * ubatch) {
 
 bool llm_graph_input_attn_kv::can_reuse_sparse(const llama_kv_cache_context * mctx_new) const {
     // a graph that picks pages, shrunk in place to a short cache, would pick from pages past its end
-    if (sp_page_mask && mctx_new->get_n_kv_used() < llama_sparse_pages_min_ctx()) {
+    // the lists have room for the window of a few cells in a row
+    if (sp_page_mask && (mctx_new->get_n_kv_used() < llama_sparse_pages_min_ctx() || mctx_new->sparse_span() > LLAMA_SPARSE_ROWS_MAX)) {
         return false;
     }
     return sp_budget == llama_sparse_pages_budget() && sp_score == llama_sparse_pages_score() && sp_fused == llama_sparse_pages_fused() &&
@@ -4531,10 +4544,11 @@ ggml_tensor * llm_graph_context::build_attn(
         ps = build_page_stats(inp, k, mctx_cur->get_ps(il), il);
     }
 
-    // page-sparse decode: one token, flash attention, f16 mask, one stream, cache length a multiple of the page size; not
+    // page-sparse decode: a few tokens, flash attention, f16 mask, one stream, cache length a multiple of the page size; not
     //   over a mask the caller gives (e.g. a top-k selection), which the page selection does not know. The length is that
     //   of the ubatch, not the longer one the graph may be built for (see can_reuse_sparse)
-    if (inp->sp_budget > 0 && ps && !mask_in && !kv_rows && cparams.flash_attn && !cparams.training && q->ne[2] == 1 && mask->type == GGML_TYPE_F16 &&
+    const int64_t sp_rows = inp->sp_fused == 3 && inp->sp_score != 2 ? llama_sparse_pages_rows() : 1;
+    if (inp->sp_budget > 0 && ps && !mask_in && !kv_rows && cparams.flash_attn && !cparams.training && q->ne[2] <= sp_rows && mctx_cur->sparse_span() <= LLAMA_SPARSE_ROWS_MAX && mask->type == GGML_TYPE_F16 &&
             k->ne[3] == 1 && k->ne[2] % 64 == 0 && mctx_cur->get_n_kv_used() >= llama_sparse_pages_min_ctx()) {
         std::tie(mask, n_kv_max) = build_sparse_pages(inp, q, k, mask, ps, mctx_cur->get_pl(il), kq_scale, il, &chunk_list);
     }

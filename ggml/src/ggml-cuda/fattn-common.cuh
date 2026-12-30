@@ -1045,6 +1045,7 @@ void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
 #define FATTN_PAGED_CHUNK 32
+#define FATTN_PAGED_MAX_Q 8 // queries with one chunk list, one block each
 
 // page-sparse decode: per (sequence, q head) mask row, the ordered list of visible chunks of FATTN_PAGED_CHUNK cells,
 // written as a row [n, chunks...] of n_chunks + 1 ints (the layout of ggml_flash_attn_ext_set_chunk_list).
@@ -1672,13 +1673,13 @@ void launch_fattn(
     const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
     const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
 
-    // paged (vector kernel, one query): per (sequence, q head) a row [n, chunks...] of n_kv/FATTN_PAGED_CHUNK + 1 ints,
+    // paged (vector kernel, one query per block): per (sequence, q head) a row [n, chunks...] of n_kv/FATTN_PAGED_CHUNK + 1 ints,
     // from the op's chunk list (src[6]) or else from the mask
     const ggml_tensor * chunk_list = KQV->src[7];
     GGML_ASSERT(!chunk_list || paged);
     int64_t n_kv_paged = 0;
     if (paged) {
-        GGML_ASSERT(!use_sparse && !stream_k && !kv_rows && mask != nullptr && ncols1 == 1 && Q->ne[1] == 1);
+        GGML_ASSERT(!use_sparse && !stream_k && !kv_rows && mask != nullptr && ncols1 == 1 && (Q->ne[1] == 1 || chunk_list));
         GGML_ASSERT(K->ne[1] % FATTN_PAGED_CHUNK == 0 && mask->ne[0] == K->ne[1]);
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
         GGML_ASSERT(n_kv_max_query > 0);
@@ -1987,7 +1988,7 @@ void launch_fattn(
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
-        // paged: ne11 is only the row length of the chunk lists (ncols1 == 1, the mask is read on row 0)
+        // paged: ne11 is only the row length of the chunk lists (ncols1 == 1, the mask row is found with nb31)
         K->ne[0], chunk_list ? (int64_t) (chunk_list->ne[0] - 1)*FATTN_PAGED_CHUNK : n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
         nb21, nb22, nb23,
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,

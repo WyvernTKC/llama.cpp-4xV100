@@ -583,6 +583,7 @@ public:
     bool sparse_reuse_picks(int32_t n_top, int32_t n_max) const;
     // the first cell of the current ubatch and one past its last
     std::pair<uint32_t, uint32_t> sparse_cells() const;
+    uint32_t sparse_span() const; // the number of cells from the first to the last of the current ubatch, 0 if it has none yet
 
     // store k_cur and v_cur in the cache based on the provided head location
     // note: the heads in k_cur and v_cur should be laid out contiguously in memory

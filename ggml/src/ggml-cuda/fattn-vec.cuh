@@ -620,7 +620,7 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     if constexpr (cols_per_block == 1 && !use_logit_softcap) {
         const ggml_tensor * mask = dst->src[3];
         paged = mask && ggml_get_op_params_i32(dst, 6) == FATTN_PAGED_CHUNK && ggml_get_op_params_i32(dst, 4) > 0 &&
-            dst->src[0]->ne[1] == 1 && dst->src[1]->ne[1] % FATTN_PAGED_CHUNK == 0;
+            (dst->src[0]->ne[1] == 1 || dst->src[7]) && dst->src[1]->ne[1] % FATTN_PAGED_CHUNK == 0;
         if (paged) {
             fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true>;
         }
@@ -642,7 +642,7 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
-    if (Q->ne[1] == 1) {
+    if (Q->ne[1] == 1 || dst->src[7]) { // a chunk list is read by blocks of one query
         constexpr int cols_per_block = 1;
         if (logit_softcap == 0.0f) {
             constexpr bool use_logit_softcap = false;

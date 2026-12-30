@@ -4483,6 +4483,14 @@ std::pair<uint32_t, uint32_t> llama_kv_cache_context::sparse_cells() const {
     return { *std::min_element(idxs.begin(), idxs.end()), *std::max_element(idxs.begin(), idxs.end()) + 1 };
 }
 
+uint32_t llama_kv_cache_context::sparse_span() const {
+    if (i_cur >= sinfos.size() || sinfos[i_cur].idxs.empty() || sinfos[i_cur].idxs[0].empty()) {
+        return 0;
+    }
+    const auto [c0, c1] = sparse_cells();
+    return c1 - c0;
+}
+
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
     ggml_tensor * v = kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
     add_graph_root(v, 2); // reshape is off for a transposed V

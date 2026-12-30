@@ -322,9 +322,10 @@ struct test_flash_attn_ext_pages : public test_case {
     const ggml_type type_KV;
     const bool      shared;  // the q heads of a KV head share their pages
     const bool      list;    // one causal mask row for all heads and the pages as a chunk list (ggml_flash_attn_ext_set_chunk_list)
+    const int64_t   nq;      // tokens, more than one share the list of their head
 
     std::string vars() override {
-        return VARS_TO_STR8(hs, nh, gqa, kv, n_pages, type_KV, shared, list);
+        return VARS_TO_STR9(hs, nh, gqa, kv, n_pages, type_KV, shared, list, nq);
     }
 
     double max_nmse_err() override {
@@ -333,21 +334,23 @@ struct test_flash_attn_ext_pages : public test_case {
 
     uint64_t op_flops(ggml_tensor * t) override {
         GGML_UNUSED(t);
-        return 2 * 2 * nh*gqa * (n_pages + 2)*64 * hs;
+        return 2 * 2 * nh*gqa * (n_pages + 2)*64 * hs * nq;
     }
 
     test_flash_attn_ext_pages(int64_t hs = 128, int64_t nh = 8, int64_t gqa = 4, int64_t kv = 8192, int64_t n_pages = 16,
-                              ggml_type type_KV = GGML_TYPE_F16, bool shared = true, bool list = false)
-        : hs(hs), nh(nh), gqa(gqa), kv(kv), n_pages(n_pages), type_KV(type_KV), shared(shared), list(list) {}
+                              ggml_type type_KV = GGML_TYPE_F16, bool shared = true, bool list = false, int64_t nq = 1)
+        : hs(hs), nh(nh), gqa(gqa), kv(kv), n_pages(n_pages), type_KV(type_KV), shared(shared), list(list), nq(nq) {
+        GGML_ASSERT(nq == 1 || list);
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, 1, nh*gqa, 1);
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nq, nh*gqa, 1);
         ggml_set_name(q, "q");
         ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, hs, kv, nh, 1);
         ggml_set_name(k, "k");
         ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, hs, kv, nh, 1);
         ggml_set_name(v, "v");
-        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, 1, list ? 1 : nh*gqa, 1);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nq, list ? 1 : nh*gqa, 1);
         ggml_set_name(m, "m");
 
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hs), 0.0f, 0.0f);
@@ -367,9 +370,11 @@ struct test_flash_attn_ext_pages : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (list && strcmp(t->name, "m") == 0) {
                 // causal: the last page is cut off part-way, finite values vary
-                std::vector<float> f(kv, -INFINITY);
-                for (int64_t c = 0; c < kv - 64 + 21; ++c) {
-                    f[c] = -0.03125f * float(1 + c % 7);
+                std::vector<float> f(kv*nq, -INFINITY);
+                for (int64_t j = 0; j < nq; ++j) {
+                    for (int64_t c = 0; c < kv - 64 + 21 + j; ++c) {
+                        f[j*kv + c] = -0.03125f * float(1 + (c + j) % 7);
+                    }
                 }
                 std::vector<ggml_fp16_t> h(f.size());
                 ggml_fp32_to_fp16_row(f.data(), h.data(), h.size());
@@ -3449,6 +3454,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
                         }
                     }
                 }
+            }
+        }
+    }
+    // a few tokens that share the pages of the first one (a token with its drafts), also the MiniCPM-o shape (D 256, 2 KV heads)
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t nq : {2, 3, 8}) {
+            for (int64_t kv : {4096, 32768}) {
+                test_cases.emplace_back(new test_flash_attn_ext_pages(128, 8, 4, kv, 32, type_KV, true, true, nq));
+                test_cases.emplace_back(new test_flash_attn_ext_pages(256, 2, 4, kv, 32, type_KV, true, true, nq));
             }
         }
     }
