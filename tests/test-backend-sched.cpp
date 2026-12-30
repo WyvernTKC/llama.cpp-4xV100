@@ -971,6 +971,111 @@ static test_result test_user_input_overwrite_after_async(ggml_backend_t gpu, ggm
     return TEST_OK;
 }
 
+// Tests ggml_backend_sched_set_wait_event with two backends of one device, as a target and a draft context use it:
+//   writer: 0 + 1 -> sleep -> shared, then an event
+//   reader: shared + in, waits for the event
+// Correct result is {1 + 2} = {3}, {2} when the reader did not wait. The host copies the input of the reader first, so it
+// must return while the writer still sleeps.
+static test_result test_wait_event(ggml_backend_t gpu, ggml_backend_t cpu, int64_t tensor_len, int32_t sleep_us, bool use_device_host_buft) {
+    const int GPU = 0;
+
+    const size_t graph_size = 16;
+
+    ggml_backend_dev_t dev = ggml_backend_get_device(gpu);
+
+    ggml_backend_event_ptr event(ggml_backend_event_new(dev));
+    if (!event) {
+        return skip("%s has no events", ggml_backend_name(gpu));
+    }
+    ggml_backend_ptr writer(ggml_backend_dev_init(dev, nullptr));
+    GGML_ASSERT(writer != nullptr);
+
+    const std::vector<ggml_backend_t> backends_w = { writer.get(), cpu };
+    const std::vector<ggml_backend_t> backends_r = { gpu,          cpu };
+
+    backend_consts consts(backends_r, tensor_len);
+
+    ggml_backend_sched_ptr sched_w = create_test_scheduler(backends_w, graph_size, use_device_host_buft);
+    ggml_backend_sched_ptr sched_r = create_test_scheduler(backends_r, graph_size, use_device_host_buft);
+
+    ggml_context_ptr ctx_static(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * shared = ggml_new_tensor_1d(ctx_static.get(), GGML_TYPE_F32, tensor_len);
+    ggml_backend_buffer_ptr buf_static(ggml_backend_alloc_ctx_tensors(ctx_static.get(), gpu));
+    GGML_ASSERT(buf_static != nullptr);
+
+    ggml_context_ptr ctx_input(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * in = ggml_new_tensor_1d(ctx_input.get(), GGML_TYPE_F32, tensor_len);
+    ggml_set_input(in);
+    ggml_backend_buffer_ptr buf_input(ggml_backend_alloc_ctx_tensors(ctx_input.get(), cpu));
+    GGML_ASSERT(buf_input != nullptr);
+
+    const size_t mem_size = graph_size*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false);
+    ggml_context_ptr ctx_w(ggml_init({ mem_size, nullptr, true }));
+    ggml_context_ptr ctx_r(ggml_init({ mem_size, nullptr, true }));
+
+    helper_graph g_w(ctx_w.get(), graph_size);
+    ggml_tensor * cur = g_w.add(ggml_add(ctx_w.get(), consts.zero[GPU], consts.one[GPU]), GPU);
+    cur = g_w.add(ggml_sleep(ctx_w.get(), cur, sleep_us), GPU);
+    g_w.add(ggml_cpy(ctx_w.get(), cur, shared), GPU);
+
+    helper_graph g_r(ctx_r.get(), graph_size);
+    ggml_tensor * out = g_r.add(ggml_add(ctx_r.get(), shared, in), GPU);
+    ggml_set_output(out);
+
+    const auto alloc = [&](ggml_backend_sched_t sched, const helper_graph & g, ggml_backend_t backend) {
+        for (ggml_tensor * node : g.nodes) {
+            ggml_backend_sched_set_tensor_backend(sched, node, backend);
+        }
+        return ggml_backend_sched_alloc_graph(sched, g.gf);
+    };
+    for (const helper_graph * g : { &g_w, &g_r }) {
+        for (ggml_tensor * node : g->nodes) {
+            if (!backend_supports_op(gpu, node)) {
+                return skip("%s does not support %s", ggml_backend_name(gpu), ggml_op_name(node->op));
+            }
+        }
+    }
+    if (!alloc(sched_w.get(), g_w, writer.get()) || !alloc(sched_r.get(), g_r, gpu)) {
+        return fail("failed to allocate the graphs");
+    }
+
+    std::vector<float> data(tensor_len);
+
+    // the first round also loads the kernels
+    for (int i = 0; i < 3; i++) {
+        std::fill(data.begin(), data.end(), 0.0f);
+        ggml_backend_tensor_set(shared, data.data(), 0, ggml_nbytes(shared));
+        std::fill(data.begin(), data.end(), 2.0f);
+        ggml_backend_tensor_set(in, data.data(), 0, ggml_nbytes(in));
+
+        const int64_t t_start = ggml_time_us();
+        if (ggml_backend_sched_graph_compute_async(sched_w.get(), g_w.gf) != GGML_STATUS_SUCCESS) {
+            return fail("failed to compute the writer graph");
+        }
+        ggml_backend_event_record(event.get(), writer.get());
+
+        ggml_backend_sched_set_wait_event(sched_r.get(), gpu, event.get());
+        if (ggml_backend_sched_graph_compute_async(sched_r.get(), g_r.gf) != GGML_STATUS_SUCCESS) {
+            return fail("failed to compute the reader graph");
+        }
+        const int64_t t_host = ggml_time_us() - t_start;
+
+        ggml_backend_sched_synchronize(sched_r.get());
+
+        ggml_backend_tensor_get(out, data.data(), 0, ggml_nbytes(out));
+        for (int64_t j = 0; j < tensor_len; j++) {
+            if (data[j] != 3.0f) {
+                return fail("out[%" PRId64 "] = %f, expected 3.000000 - the reader did not wait", j, data[j]);
+            }
+        }
+        if (i > 0 && t_host >= sleep_us) {
+            return fail("the host returned after %" PRId64 " us, the writer sleeps for %d us", t_host, sleep_us);
+        }
+    }
+
+    return TEST_OK;
+}
+
 // Tests Y-shaped scheduling: two parallel lanes merging into 1. Lane A and B, merging into a single split.
 // The lanes join in a final split on backend_a that receives one activation from each of the two backend_b splits.
 static test_result test_y_shaped_graph(const std::vector<ggml_backend_t> & backends, int backend_a, int backend_b, int64_t tensor_len,
@@ -1293,6 +1398,11 @@ int main(int argc, char ** argv) {
                         case_end(test_user_input_overwrite_after_async(backend, cpu, tensor_len, sleep_us, parallel, use_device_host_buft));
                     }
                 }
+            }
+
+            for (int tensor_len : { 2, 4096 }) {
+                case_begin("test_wait_event                       %-8s tensor_len = %4d", name_backend, tensor_len);
+                case_end(test_wait_event(backend, cpu, tensor_len, /*sleep_us =*/ 100000, use_device_host_buft));
             }
 
             log_maybe("\n");

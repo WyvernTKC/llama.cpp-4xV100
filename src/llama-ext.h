@@ -262,6 +262,16 @@ LLAMA_API bool llama_spec_states_ring(struct llama_context * ctx_tgt, int32_t n_
 // The target states row entry i of the last batch of ctx_tgt was written to, -1 if none
 LLAMA_API int32_t llama_spec_state_row(struct llama_context * ctx_tgt, int32_t i);
 
+// The number of the last batch of ctx_tgt that wrote target states, -1 without device states
+LLAMA_API int64_t llama_spec_states_batch(struct llama_context * ctx_tgt);
+
+// Whether the rows of that batch are still there (not for ring rows). With only nextn embeddings they stay until the
+//   second batch after it, with layer inputs until the next one
+LLAMA_API bool llama_spec_states_kept(struct llama_context * ctx_tgt, int64_t batch);
+
+// Read the nextn embedding in a target states row to the host (n_embd_nextn floats). Waits for ctx_tgt
+LLAMA_API bool llama_spec_state_get(struct llama_context * ctx_tgt, int32_t row, float * dst);
+
 // role of a span, read by a decision head (clef, vllm-decision2)
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
 // An option belongs to the last question before it

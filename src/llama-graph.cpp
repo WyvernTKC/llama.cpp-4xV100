@@ -615,9 +615,14 @@ void llm_graph_input_spec_rows::set_input(const llama_ubatch * ubatch) {
     std::vector<int64_t> data(n_tokens);
     const bool has_idxs = ubatch->data && ubatch->data->batch_idxs.size() == (size_t) n_tokens;
     const bool to_ring  = ring && ring->size > 0 && n_tokens <= ring->n_tokens_max;
+    if (ring && ring->new_batch) {
+        ring->new_batch = false;
+        ring->n_batches++;
+    }
+    const int64_t row0 = ring ? (ring->n_batches % ring->n_bank)*ring->n_bank_rows : 0;
     for (int64_t i = 0; i < n_tokens; ++i) {
         const int64_t idx = has_idxs ? ubatch->data->batch_idxs[i] : i;
-        data[i] = to_ring ? ring->base + (ring->next + i) % ring->size : idx;
+        data[i] = to_ring ? ring->base + (ring->next + i) % ring->size : row0 + idx;
         if (ring) {
             if ((int64_t) ring->rows.size() <= idx) {
                 ring->rows.resize(idx + 1, -1);

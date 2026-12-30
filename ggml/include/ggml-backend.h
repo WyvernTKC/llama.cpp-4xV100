@@ -454,6 +454,10 @@ extern "C" {
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 
+    // The next graph waits for event on the stream of backend, behind the input copies of its first split there. A wait
+    //   queued before the graph would hold up the host too, as the copies wait for what the backend has queued.
+    GGML_API void                 ggml_backend_sched_set_wait_event(ggml_backend_sched_t sched, ggml_backend_t backend, ggml_backend_event_t event);
+
     //
     // MoE expert cache
     //

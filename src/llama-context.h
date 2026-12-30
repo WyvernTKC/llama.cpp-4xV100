@@ -164,6 +164,11 @@ struct llama_context {
     bool    set_spec_states_ring(int32_t n_tokens_max);
     int32_t spec_state_row(int32_t i) const;
 
+    // see llama_spec_states_batch, llama_spec_states_kept and llama_spec_state_get
+    int64_t spec_states_batch() const;
+    bool    spec_states_kept(int64_t batch) const;
+    bool    spec_state_get(int32_t row, float * dst);
+
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);

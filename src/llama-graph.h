@@ -962,6 +962,13 @@ struct llama_spec_ring {
     int64_t n_tokens_max = 0; // batches of at most this many entries go to the ring, 0 = none
     int64_t next         = 0; // the next ring slot
 
+    // The batch rows are n_bank blocks of n_bank_rows, a block per batch in turn: with two, the rows of a batch stay
+    //   while the next one runs (llama_spec_states_kept)
+    int64_t n_bank      = 1;
+    int64_t n_bank_rows = 0;
+    int64_t n_batches   = 0;     // batches written so far
+    bool    new_batch   = false; // the next ubatch is the first of its batch
+
     std::vector<int32_t> rows; // the row each entry of the last batch was written to, by batch index
 };
 

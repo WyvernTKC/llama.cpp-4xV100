@@ -1260,6 +1260,10 @@ struct ggml_backend_sched {
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
 
+    // the next graph waits for it before its first split on wait_backend, see ggml_backend_sched_set_wait_event
+    ggml_backend_event_t wait_event;
+    ggml_backend_t       wait_backend;
+
     char * context_buffer;
     size_t context_buffer_size;
 
@@ -3126,6 +3130,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         wait_host_reads();
         flush_inputs();
 
+        if (sched->wait_event != NULL && sched->wait_backend == split_backend) {
+            ggml_backend_event_wait(split_backend, sched->wait_event);
+            sched->wait_event = NULL;
+        }
+
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
@@ -4044,7 +4053,15 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
         }
     }
 
-    return ggml_backend_sched_compute_splits(sched);
+    const enum ggml_status status = ggml_backend_sched_compute_splits(sched);
+
+    // no split on that backend: what is queued there next still comes after the event
+    if (sched->wait_event != NULL) {
+        ggml_backend_event_wait(sched->wait_backend, sched->wait_event);
+        sched->wait_event = NULL;
+    }
+
+    return status;
 }
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
@@ -4076,6 +4093,12 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
     GGML_ASSERT(sched);
     sched->callback_realloc = callback;
     sched->callback_realloc_user_data = user_data;
+}
+
+void ggml_backend_sched_set_wait_event(ggml_backend_sched_t sched, ggml_backend_t backend, ggml_backend_event_t event) {
+    GGML_ASSERT(sched);
+    sched->wait_backend = backend;
+    sched->wait_event   = event;
 }
 
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {

@@ -2248,6 +2248,26 @@ int32_t llama_context::spec_state_row(int32_t i) const {
     return spec_states->ring.rows[i];
 }
 
+int64_t llama_context::spec_states_batch() const {
+    return spec_states && spec_owner ? spec_states->ring.n_batches : -1;
+}
+
+bool llama_context::spec_states_kept(int64_t batch) const {
+    return spec_states && spec_owner && batch >= 0 && spec_states->ring.n_batches - batch < spec_states->ring.n_bank;
+}
+
+bool llama_context::spec_state_get(int32_t row, float * dst) {
+    if (!spec_states || !spec_owner || !spec_states->t.h || row < 0 || row >= spec_states->t.h->ne[1]) {
+        return false;
+    }
+    synchronize();
+
+    const size_t size = spec_states->t.h->nb[1];
+    ggml_backend_tensor_get(spec_states->t.h, dst, row*size, size);
+
+    return true;
+}
+
 bool llama_context::spec_layer_on_device(uint32_t il) const {
     return spec_states && spec_owner && il < spec_states->t.col.size() && spec_states->t.col[il] >= 0;
 }
@@ -2296,11 +2316,16 @@ bool llama_context::set_spec_states_device(llama_context & dft) {
     }
 
     // a row per batch entry, kept until the next batch, then a ring for small batches (llama_spec_states_ring)
+    // nextn rows are kept one batch longer: the first token of a batch pairs with the last row of the batch before it.
+    //   Not the layer inputs, which are several times larger and have no such pair
     const int64_t n_ring = 256;
-    const int64_t n_rows = cparams.n_batch + n_ring;
-    states->ring.base = cparams.n_batch;
-    states->ring.size = n_ring;
-    states->t.ring    = &states->ring;
+    const int64_t n_bank = n_col == 0 ? 2 : 1;
+    const int64_t n_rows = n_bank*cparams.n_batch + n_ring;
+    states->ring.base        = n_bank*cparams.n_batch;
+    states->ring.size        = n_ring;
+    states->ring.n_bank      = n_bank;
+    states->ring.n_bank_rows = cparams.n_batch;
+    states->t.ring           = &states->ring;
 
     ggml_init_params params = {
         /*.mem_size   =*/ 2*ggml_tensor_overhead(),
@@ -2632,14 +2657,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    // the target states on the devices: a write waits for the draft graphs that read the last ones, a read for the write
+    // the target states on the devices: a write waits for the draft graphs that read the last ones, a read for the write.
+    //   The devices wait behind the input copies, so the host can queue the draft graph behind a target graph that runs
     if (spec_states) {
         if (res->spec_written && spec_states->read_pending) {
-            ggml_backend_event_wait(spec_backend, spec_states->read.get());
+            ggml_backend_sched_set_wait_event(sched_cur, spec_backend, spec_states->read.get());
             spec_states->read_pending = false;
         }
         if (res->spec_read) {
-            ggml_backend_event_wait(spec_backend, spec_states->written.get());
+            ggml_backend_sched_set_wait_event(sched_cur, spec_backend, spec_states->written.get());
         }
     }
 
@@ -3098,6 +3124,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     output_swaps.clear();
     embd_batch_idxs.clear();
+
+    if (spec_states && spec_owner) {
+        spec_states->ring.new_batch = true;
+    }
 
     sched_reserve();
 
@@ -6701,6 +6731,18 @@ bool llama_spec_states_ring(llama_context * ctx_tgt, int32_t n_tokens_max) {
 
 int32_t llama_spec_state_row(llama_context * ctx_tgt, int32_t i) {
     return ctx_tgt->spec_state_row(i);
+}
+
+int64_t llama_spec_states_batch(llama_context * ctx_tgt) {
+    return ctx_tgt->spec_states_batch();
+}
+
+bool llama_spec_states_kept(llama_context * ctx_tgt, int64_t batch) {
+    return ctx_tgt->spec_states_kept(batch);
+}
+
+bool llama_spec_state_get(llama_context * ctx_tgt, int32_t row, float * dst) {
+    return ctx_tgt->spec_state_get(row, dst);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
