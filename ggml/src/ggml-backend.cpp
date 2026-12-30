@@ -10,6 +10,7 @@
 
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include "ggml-unit-major.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 
@@ -264,6 +265,7 @@ void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
     }
 
     ggml_backend_meta_buffer_freed(buffer);
+    ggml_unit_major_buffer_freed(buffer);
     if (buffer->iface.free_buffer != NULL) {
         buffer->iface.free_buffer(buffer);
     }

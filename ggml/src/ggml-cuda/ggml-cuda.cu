@@ -12,6 +12,7 @@
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/expert-cache.cuh"
+#include "ggml-cuda/unit-major.cuh"
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
@@ -4453,6 +4454,11 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+}
+
+// optional for the meta backend: puts experts copied in the unit-major layout of the host into rows
+static void ggml_backend_cuda_unit_major_to_rows(ggml_backend_t backend, const ggml_tensor * tensor, int64_t e0, int64_t n_e) {
+    ggml_cuda_unit_major_to_rows(*(ggml_backend_cuda_context *) backend->context, tensor, e0, n_e);
 }
 
 static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,
@@ -17033,6 +17039,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_session_plan") == 0) {
         return (void *)ggml_backend_cuda_session_plan;
+    }
+    if (strcmp(name, "ggml_backend_unit_major_to_rows") == 0) {
+        return (void *)ggml_backend_cuda_unit_major_to_rows;
     }
     if (strcmp(name, "ggml_backend_set_tensors_batch") == 0) {
         return (void *)ggml_backend_cuda_set_tensors_batch;

@@ -2,6 +2,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include "ggml-unit-major.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
 
@@ -1596,6 +1597,10 @@ static ggml_backend_meta_gathered_weight * ggml_backend_meta_gathered_weight_get
         gw.failed = true;
         return nullptr;
     };
+
+    if (ggml_unit_major_find(w->data, nullptr)) {
+        return give_up("its host copy is laid out by input unit");
+    }
 
     ggml_backend_reg_t breg = ggml_backend_dev_backend_reg(ggml_backend_meta_dev_simple_dev(meta_dev, 0));
     auto cache_create = (ggml_backend_expert_cache_create_t) ggml_backend_reg_get_proc_address(breg, "ggml_backend_expert_cache_create");
@@ -4894,7 +4899,36 @@ static bool ggml_backend_meta_set_narrow_rows(ggml_tensor * simple_tensor, const
     return true;
 }
 
+// The experts of a unit-major weight (ggml-unit-major.h) that a copy of [offset, offset + size) covers, see
+//   ggml_backend_meta_dm_range
+static void ggml_backend_meta_unit_major_range(const ggml_unit_major & um, const void * data, size_t offset, size_t size,
+        int64_t & e0, int64_t & n_e) {
+    GGML_ASSERT(offset % um.expert_bytes == 0 && (size_t) ((const char *) data - um.base) == offset &&
+        "a copy of a unit-major expert weight must start at an expert of that weight");
+    e0  = (int64_t) (offset/um.expert_bytes);
+    n_e = std::min<int64_t>((int64_t) ((size + um.expert_bytes - 1)/um.expert_bytes), um.n_expert - e0);
+}
+
+// the slow way, for a split or a backend that cannot take the layout: set(rows, offset, size) per expert, done when it returns
+template <typename F>
+static void ggml_backend_meta_unit_major_set_rows(const ggml_unit_major & um, const void * data, size_t offset, size_t size, F set) {
+    int64_t e0, n_e;
+    ggml_backend_meta_unit_major_range(um, data, offset, size, e0, n_e);
+    std::vector<char> rows(um.expert_bytes);
+    for (int64_t e = e0; e < e0 + n_e; e++) {
+        ggml_unit_major_to_rows(um.base + e*um.expert_bytes, rows.data(), um.n_rows, um.n_blocks);
+        set(rows.data(), e*um.expert_bytes, um.expert_bytes);
+    }
+}
+
 static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_unit_major um;
+    if (size > 0 && ggml_unit_major_find(data, &um)) {
+        ggml_backend_meta_unit_major_set_rows(um, data, offset, size, [&](const void * rows, size_t offset_e, size_t size_e) {
+            ggml_backend_meta_buffer_set_tensor(buffer, tensor, rows, offset_e, size_e);
+        });
+        return;
+    }
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
     GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
@@ -5640,6 +5674,10 @@ struct ggml_backend_meta_context {
     typedef void (*graph_alloc_deps_t)(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
     graph_alloc_deps_t graph_alloc_deps = nullptr;
 
+    // optional: puts experts copied in the unit-major layout of the host (ggml-unit-major.h) into rows
+    typedef void (*unit_major_to_rows_t)(ggml_backend_t backend, const ggml_tensor * tensor, int64_t e0, int64_t n_e);
+    unit_major_to_rows_t unit_major_to_rows = nullptr;
+
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
         n_reduce_steps = std::ceil(std::log2(n_devs));
@@ -5662,6 +5700,8 @@ struct ggml_backend_meta_context {
             ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0])), "ggml_backend_set_tensors_batch");
         graph_alloc_deps = (graph_alloc_deps_t) ggml_backend_reg_get_proc_address(
             ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0])), "ggml_backend_graph_alloc_deps");
+        unit_major_to_rows = (unit_major_to_rows_t) ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0])), "ggml_backend_unit_major_to_rows");
 
         if (n_devs > 1) {
             ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
@@ -5813,6 +5853,33 @@ static void ggml_backend_meta_set_tensor_async_dev(ggml_tensor * tensor, const v
         i_stop - i_start, chunk_size_j, chunk_size_full);
 }
 
+// whether every device can put its part of a unit-major weight into rows: it owns whole blocks of units, one run of every expert
+static bool ggml_backend_meta_unit_major_on_device(ggml_backend_t backend, const ggml_backend_meta_split_state & split_state) {
+    return ((ggml_backend_meta_context *) backend->context)->unit_major_to_rows != nullptr &&
+        split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 && split_state.n_segments == 1 && split_state.nr[0] == 1;
+}
+
+// Puts the experts of a unit-major weight that a copy of [offset, offset + size) from data covers into rows, on the compute
+//   streams: on a staging stream it would wait for the kernels of the compute stream, and the next copies with it.
+//   Once per copied expert. Nothing to do for any other weight.
+static void ggml_backend_meta_unit_major_to_rows(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_unit_major um;
+    if (size == 0 || !ggml_unit_major_find(data, &um) ||
+            !ggml_backend_meta_unit_major_on_device(backend, ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false))) {
+        return;
+    }
+    int64_t e0, n_e;
+    ggml_backend_meta_unit_major_range(um, data, offset, size, e0, n_e);
+    for (size_t j = 0; j < ggml_backend_meta_n_backends(backend); j++) {
+        ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+        if (ggml_nelements(simple_tensor) > 0) {
+            ((ggml_backend_meta_context *) backend->context)->unit_major_to_rows(
+                ggml_backend_meta_simple_backend(backend, j), simple_tensor, e0, n_e);
+        }
+    }
+}
+
+// with backends_override the caller calls ggml_backend_meta_unit_major_to_rows once the compute streams have waited for the copy
 static void ggml_backend_meta_set_tensor_async_impl(ggml_backend_t backend, ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, const std::vector<ggml_backend_t> * backends_override) {
     if (size == 0) {
@@ -5823,6 +5890,36 @@ static void ggml_backend_meta_set_tensor_async_impl(ggml_backend_t backend, ggml
         return backends_override ? (*backends_override)[j] : ggml_backend_meta_simple_backend(backend, j);
     };
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+
+    ggml_unit_major um;
+    if (ggml_unit_major_find(data, &um)) {
+        if (!ggml_backend_meta_unit_major_on_device(backend, split_state)) {
+            ggml_backend_meta_unit_major_set_rows(um, data, offset, size, [&](const void * rows, size_t offset_e, size_t size_e) {
+                ggml_backend_meta_set_tensor_async_impl(backend, tensor, rows, offset_e, size_e, backends_override);
+                for (size_t j = 0; j < n_backends; j++) {
+                    ggml_backend_synchronize(backend_j(j));
+                }
+            });
+            return;
+        }
+        int64_t e0, n_e;
+        ggml_backend_meta_unit_major_range(um, data, offset, size, e0, n_e);
+        size_t src = 0;
+        for (size_t j = 0; j < n_backends; j++) {
+            ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+            const size_t  slice         = ggml_nelements(simple_tensor) > 0 ? simple_tensor->nb[2] : 0;
+            if (slice > 0) {
+                ggml_backend_tensor_set_2d_async(backend_j(j), simple_tensor, (const char *) data + src,
+                    e0*slice, slice, n_e, slice, um.expert_bytes);
+            }
+            src += slice;
+        }
+        GGML_ASSERT(src == um.expert_bytes);
+        if (backends_override == nullptr) {
+            ggml_backend_meta_unit_major_to_rows(backend, tensor, data, offset, size);
+        }
+        return;
+    }
 
     // partial copies are allowed; offset and size must land on chunk boundaries, asserted below. Only
     // the chunk splicing needs a contiguous tensor - a mirrored write goes to every device as-is, so a
@@ -6504,6 +6601,16 @@ bool ggml_backend_meta_stage_weight_ranges(ggml_backend_t backend, ggml_tensor *
         ggml_backend_event_record(slot.ready[j], ctx->stage_backends[j]);
         ggml_backend_event_wait(ggml_backend_meta_simple_backend(backend, j), slot.ready[j]);
     }
+    // the ranges are in order, but one can reach into the next with what it copies extra
+    size_t done = 0;
+    for (size_t r = 0; r < n_ranges; r++) {
+        const size_t begin = std::max(done, offsets[r]);
+        const size_t end   = std::min(offsets[r] + (sizes[r] + extra + dst->nb[2] - 1)/dst->nb[2]*dst->nb[2], span);
+        if (begin < end) {
+            ggml_backend_meta_unit_major_to_rows(backend, dst, (const char *) base + begin, begin, end - begin);
+            done = end;
+        }
+    }
     ctx->stage_pending.push_back(slot_id);
     return true;
 }
@@ -6690,6 +6797,7 @@ static bool ggml_backend_meta_stage_weight(ggml_backend_t backend, ggml_tensor *
             fill(j, ggml_backend_meta_simple_backend(backend, j));
         }
     }
+    ggml_backend_meta_unit_major_to_rows(backend, dst, data, 0, size);
     ctx->stage_pending.push_back(slot_id);
     return true;
 }

@@ -41,6 +41,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/amx/amx.h
         ggml-cpu/amx/mmq.cpp
         ggml-cpu/amx/mmq.h
+        ggml-cpu/unit-major.cpp
+        ggml-cpu/unit-major.h
         ggml-cpu/tiled/tiled.cpp
         ggml-cpu/tiled/tiled.h
         ggml-cpu/tiled/tiled-kernel.cpp

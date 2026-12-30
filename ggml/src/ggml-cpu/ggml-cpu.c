@@ -15,6 +15,8 @@
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
+#include "unit-major.h"
+#include "ggml-unit-major.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -700,7 +702,7 @@ static void ggml_numa_experts_init(void) {
 }
 
 // 0 or 1: the node this thread runs on now
-static int ggml_numa_experts_node(void) {
+int ggml_numa_experts_node(void) {
 #if defined(_WIN32)
     return (g_numa_experts_cpus >> GetCurrentProcessorNumber()) & 1 ? 0 : 1;
 #else
@@ -1805,6 +1807,13 @@ static void ggml_compute_forward_mul_mat_id(
     const enum ggml_type type = src0->type;
 
     const bool src1_cont = ggml_is_contiguous(src1);
+
+    // the weights by input unit: skips the units that are 0
+    if (type == GGML_TYPE_Q5_1 && ggml_unit_major_find(src0->data, NULL)) {
+        ggml_compute_forward_mul_mat_id_unit_major(params, dst);
+        ggml_compute_forward_mul_mat_id_scale(params, dst);
+        return;
+    }
 
     enum ggml_type    const vec_dot_type = type_traits_cpu[type].vec_dot_type;
     ggml_from_float_t const from_float   = type_traits_cpu[vec_dot_type].from_float;
@@ -3245,6 +3254,9 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                        if (src0->type == GGML_TYPE_Q5_1 && ggml_unit_major_find(src0->data, NULL)) {
+                            cur = MAX(cur, ggml_unit_major_wsize(node));
+                        }
                     } break;
                 case GGML_OP_OUT_PROD:
                     {

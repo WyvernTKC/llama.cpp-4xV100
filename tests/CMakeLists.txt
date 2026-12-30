@@ -386,6 +386,7 @@ llama_build(test-backend-ops/main.cpp
 llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
 unset(LLAMA_TEST_NAME)
 llama_build_and_test(test-expert-cache.cpp LINK ggml)
+llama_build_and_test(test-unit-major.cpp LINK ggml)
 llama_build(test-backend-allreduce.cpp LINK ggml)
 
 # MoE cache internal ops and compute buffer borrowing

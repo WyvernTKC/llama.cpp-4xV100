@@ -1254,6 +1254,49 @@ void llama_context::sched_sync_family() {
     }
 }
 
+// GGML_SPARSE_EXPERTS=1: the down projections that the CPU computes behind a ReLU are laid out by input unit in host memory,
+//   so that MUL_MAT_ID can skip the units that are 0 (ggml-unit-major.h). gf: the reserved graph of a single token
+static void llama_sparse_experts_init(ggml_cgraph * gf) {
+    static const bool enabled = getenv("GGML_SPARSE_EXPERTS") != nullptr && atoi(getenv("GGML_SPARSE_EXPERTS")) != 0;
+    if (!enabled || ggml_backend_expert_cache_cap() > 0) {
+        return;
+    }
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto * apply = reg ? (bool (*)(const ggml_tensor *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_unit_major_apply") : nullptr;
+    if (apply == nullptr) {
+        return;
+    }
+
+    const int64_t t_start_us = ggml_time_us();
+    int    n_weights = 0;
+    int    n_kept    = 0;
+    size_t size      = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        const ggml_tensor * node = ggml_graph_node(gf, i);
+        if (node->op != GGML_OP_MUL_MAT_ID) {
+            continue;
+        }
+        const ggml_tensor * w = node->src[0];
+        const ggml_tensor * x = node->src[1];
+        if (x->op == GGML_OP_SQR) {
+            x = x->src[0];
+        }
+        if (x->op != GGML_OP_UNARY || ggml_get_unary_op(x) != GGML_UNARY_OP_RELU || w->buffer == nullptr ||
+                !ggml_backend_buffer_is_host(w->buffer) || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            continue;
+        }
+        if (apply(w)) {
+            n_weights++;
+            size += ggml_nbytes(w);
+        } else {
+            n_kept++;
+        }
+    }
+    LLAMA_LOG_INFO("%s: %d expert weights (%.2f GiB) laid out by input unit in %.1f s, %d kept in rows\n", __func__,
+            n_weights, size/1024.0/1024.0/1024.0, (ggml_time_us() - t_start_us)/1e6, n_kept);
+}
+
 void llama_context::sched_reserve() {
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
     sched_sync_family();
@@ -1485,6 +1528,12 @@ void llama_context::sched_reserve() {
         n_nodes_tg         = ggml_graph_n_nodes(gf);
         n_inputs_tg        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_tg = this->n_input_tensors;
+
+        // only the copies of the meta backend know the layout
+        const bool can_copy = cparams.split_tensor || !cparams.op_offload || model.n_devices() == 0;
+        if (can_copy && !moe_cache && !model.no_alloc()) {
+            llama_sparse_experts_init(gf);
+        }
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
