@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Callable, Iterable, cast
 
@@ -8,11 +9,31 @@ import numpy as np
 import torch
 
 from .base import LazyTorchTensor, MmprojModel, ModelBase, gguf, logger
-from .deepseek41 import _StreamedBytes
 from .hy_v4 import HYV4Model
 
 # the reference derives the hash multipliers from the Engram seed, the 1-based layer id and the compressed vocab size
 ENGRAM_SEED_STRIDE = 10007
+
+
+class _StreamedBytes:
+    """Raw tensor bytes produced chunk by chunk at write time."""
+    def __init__(self, shape: tuple[int, ...], chunks: Callable[[], Iterable[np.ndarray]]):
+        self.shape = shape
+        self.dtype = np.dtype(np.uint8)
+        self.nbytes = math.prod(shape)
+        self._chunks = chunks
+
+    def tofile(self, fout) -> None:
+        written = 0
+        for chunk in self._chunks():
+            chunk = np.ascontiguousarray(chunk, dtype=np.uint8)
+            chunk.tofile(fout)
+            written += chunk.nbytes
+        if written != self.nbytes:
+            raise ValueError(f"streamed {written} bytes, expected {self.nbytes}")
+
+    def byteswap(self, inplace: bool = False):
+        raise NotImplementedError("streamed tensors are written little-endian only")
 
 
 @ModelBase.register("HYV4FlashForCausalLM", "HYV4FlashForConditionalGeneration")
