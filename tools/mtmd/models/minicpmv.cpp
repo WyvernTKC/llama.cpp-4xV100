@@ -115,6 +115,9 @@ ggml_cgraph * mtmd_graph_minicpmv::build() {
 
 ggml_cgraph * mtmd_graph_minicpmv4_6::build() {
     const bool is_4x = hparams.n_merge == 2;
+    // B images of the same size: the batch is flattened to [n_embd, n_pos * B] except in the attention,
+    // the index inputs cover all of them
+    const int B      = n_batch;
     const int n_pos  = n_patches;
     const int half_h = n_patches_y / 2;
     const int half_w = n_patches_x / 2;
@@ -134,36 +137,33 @@ ggml_cgraph * mtmd_graph_minicpmv4_6::build() {
 
     ggml_tensor * vit_merger_window_idx     = nullptr;
     ggml_tensor * vit_merger_inv_window_idx = nullptr;
-    ggml_tensor * vit_merger_window_mask    = nullptr;
     ggml_tensor * vit_merger_ds_idx_0       = nullptr;
     ggml_tensor * vit_merger_ds_idx_1       = nullptr;
     ggml_tensor * vit_merger_ds_idx_2       = nullptr;
     ggml_tensor * vit_merger_ds_idx_3       = nullptr;
 
     if (!is_4x) {
-        // ViT merger window reorder indices + block-diagonal mask
-        // (mask layout follows qwen2vl: -inf except for 4x4 blocks on the diagonal,
-        // so each window-major group of 4 tokens only attends to itself)
-        vit_merger_window_idx     = add_i32_input("vit_merger_window_idx", n_pos);
-        vit_merger_inv_window_idx = add_i32_input("vit_merger_inv_window_idx", n_pos);
-        vit_merger_window_mask    = build_inp_attn_mask(n_pos, n_pos);
+        // ViT merger window reorder indices
+        vit_merger_window_idx     = add_i32_input("vit_merger_window_idx", n_pos * B);
+        vit_merger_inv_window_idx = add_i32_input("vit_merger_inv_window_idx", n_pos * B);
 
         // ViT merger 2x2 downsample gather indices
-        vit_merger_ds_idx_0 = add_i32_input("vit_merger_ds_idx_0", n_ds);
-        vit_merger_ds_idx_1 = add_i32_input("vit_merger_ds_idx_1", n_ds);
-        vit_merger_ds_idx_2 = add_i32_input("vit_merger_ds_idx_2", n_ds);
-        vit_merger_ds_idx_3 = add_i32_input("vit_merger_ds_idx_3", n_ds);
+        vit_merger_ds_idx_0 = add_i32_input("vit_merger_ds_idx_0", n_ds * B);
+        vit_merger_ds_idx_1 = add_i32_input("vit_merger_ds_idx_1", n_ds * B);
+        vit_merger_ds_idx_2 = add_i32_input("vit_merger_ds_idx_2", n_ds * B);
+        vit_merger_ds_idx_3 = add_i32_input("vit_merger_ds_idx_3", n_ds * B);
     }
 
     // final merger 2x2 downsample gather indices
-    ggml_tensor * merger_ds_idx_0 = add_i32_input("merger_ds_idx_0", n_out);
-    ggml_tensor * merger_ds_idx_1 = add_i32_input("merger_ds_idx_1", n_out);
-    ggml_tensor * merger_ds_idx_2 = add_i32_input("merger_ds_idx_2", n_out);
-    ggml_tensor * merger_ds_idx_3 = add_i32_input("merger_ds_idx_3", n_out);
+    ggml_tensor * merger_ds_idx_0 = add_i32_input("merger_ds_idx_0", n_out * B);
+    ggml_tensor * merger_ds_idx_1 = add_i32_input("merger_ds_idx_1", n_out * B);
+    ggml_tensor * merger_ds_idx_2 = add_i32_input("merger_ds_idx_2", n_out * B);
+    ggml_tensor * merger_ds_idx_3 = add_i32_input("merger_ds_idx_3", n_out * B);
 
     // patch embedding + positional embedding
     ggml_tensor * inp = build_inp();
     inp = ggml_add(ctx0, inp, learned_pos_embd);
+    inp = ggml_reshape_2d(ctx0, inp, n_embd, n_pos * B);
     cb(inp, "pos_embed", -1);
 
     ggml_tensor * inpL = inp;
@@ -194,9 +194,9 @@ ggml_cgraph * mtmd_graph_minicpmv4_6::build() {
                     Vcur = ggml_add(ctx0, Vcur, layer.v_b);
                 }
 
-                Qcur = ggml_reshape_3d(ctx0, Qcur, d_head, n_head, n_pos_layer);
-                Kcur = ggml_reshape_3d(ctx0, Kcur, d_head, n_head, n_pos_layer);
-                Vcur = ggml_reshape_3d(ctx0, Vcur, d_head, n_head, n_pos_layer);
+                Qcur = ggml_reshape_4d(ctx0, Qcur, d_head, n_head, n_pos_layer, B);
+                Kcur = ggml_reshape_4d(ctx0, Kcur, d_head, n_head, n_pos_layer, B);
+                Vcur = ggml_reshape_4d(ctx0, Vcur, d_head, n_head, n_pos_layer, B);
                 cb(Qcur, "Qcur", il);
                 cb(Kcur, "Kcur", il);
                 cb(Vcur, "Vcur", il);
@@ -237,9 +237,7 @@ ggml_cgraph * mtmd_graph_minicpmv4_6::build() {
 
         // ViT merger: window self-attention
         // Tokens are reordered to window-major (4 tokens per window are contiguous),
-        // and a block-diagonal mask restricts attention to within each window. This
-        // mirrors the qwen2vl windowed-attention pattern so build_attn() can pick the
-        // flash-attention path when available.
+        // and each window is its own stream of the attention, so no mask is needed.
         {
             ggml_tensor * residual = inpL;
             ggml_tensor * cur = build_norm(inpL,
@@ -263,15 +261,15 @@ ggml_cgraph * mtmd_graph_minicpmv4_6::build() {
                 Vcur = ggml_add(ctx0, Vcur, model.vit_merger_attn_v_b);
             }
 
-            Qcur = ggml_reshape_3d(ctx0, Qcur, d_head, n_head, n_pos);
-            Kcur = ggml_reshape_3d(ctx0, Kcur, d_head, n_head, n_pos);
-            Vcur = ggml_reshape_3d(ctx0, Vcur, d_head, n_head, n_pos);
+            Qcur = ggml_reshape_4d(ctx0, Qcur, d_head, n_head, 4, n_pos / 4 * B);
+            Kcur = ggml_reshape_4d(ctx0, Kcur, d_head, n_head, 4, n_pos / 4 * B);
+            Vcur = ggml_reshape_4d(ctx0, Vcur, d_head, n_head, 4, n_pos / 4 * B);
             cb(Qcur, "vit_merger_Qcur", -1);
             cb(Kcur, "vit_merger_Kcur", -1);
             cb(Vcur, "vit_merger_Vcur", -1);
 
             cur = build_attn(model.vit_merger_attn_o_w, model.vit_merger_attn_o_b,
-                             Qcur, Kcur, Vcur, vit_merger_window_mask, kq_scale, -1);
+                             Qcur, Kcur, Vcur, nullptr, kq_scale, -1);
             cb(cur, "vit_merger_attn_out", -1);
 
             cur = ggml_get_rows(ctx0, cur, vit_merger_inv_window_idx);

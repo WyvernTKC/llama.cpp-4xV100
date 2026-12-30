@@ -33,6 +33,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <atomic>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -912,6 +913,38 @@ struct mtmd_context {
     // batching
     int32_t batch_max_tokens;
 
+    // copies of the vision encoder on the other devices of ctx_params.devices, each with its own scheduler:
+    //   the tiles of one image are encoded side by side (see mtmd_encode_tiles), the order of the devices does not matter
+    struct vision_copy {
+        std::unique_ptr<mtmd_model>      model;
+        std::unique_ptr<mtmd_backends>   backends;
+        std::unique_ptr<mtmd_subcontext> sctx;
+    };
+    std::vector<vision_copy> vision_copies;
+
+    // reads the weights of a copy from the first encoder, allocates them first if they were parked
+    void fill_vision_copy(vision_copy & copy) {
+        ggml_context * ctx_dst = copy.model->ctx_data.get();
+        ggml_context * ctx_src = models.v->ctx_data.get();
+        if (!copy.model->buf) {
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(copy.backends->device);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_dst, buft);
+            if (buf == nullptr) {
+                throw std::runtime_error(mtmd_format("%s: failed to allocate the vision encoder in %s\n", __func__, ggml_backend_buft_name(buft)));
+            }
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            copy.model->buf.reset(buf);
+        }
+        ggml_tensor * dst = ggml_get_first_tensor(ctx_dst);
+        for (ggml_tensor * src = ggml_get_first_tensor(ctx_src); src != nullptr; src = ggml_get_next_tensor(ctx_src, src)) {
+            GGML_ASSERT(dst != nullptr && strcmp(src->name, dst->name) == 0 && src->type == dst->type && ggml_are_same_shape(src, dst) && ggml_are_same_stride(src, dst));
+            if (src->view_src == nullptr && src->buffer != nullptr) {
+                ggml_backend_tensor_copy(src, dst);
+            }
+            dst = ggml_get_next_tensor(ctx_dst, dst);
+        }
+    }
+
     // mtmd_park: the host copies of the device weights of the models, made by the first park and kept (weights do not
     //   change); warmup_on_unpark is ctx_params.warmup, mtmd_unpark warms up again as the constructor did
     struct park_entry {
@@ -1017,8 +1050,39 @@ struct mtmd_context {
             /* flash_attn_type   */ mtmd_to_flash_attn_type(ctx_params.flash_attn_type),
             /* warmup            */ ctx_params.warmup,
         };
+        std::vector<ggml_backend_dev_t> copy_devs; // the devices with a copy of the encoder
+        if (models.v && mtmd_proj_is_canvas(models.v->proj_type)) {
+            for (size_t i = 0; i < ctx_params.n_devices && ctx_params.use_gpu && n_split == 1 && ctx_params.cb_eval == nullptr; i++) {
+                if (ctx_params.devices[i] != device) {
+                    copy_devs.push_back(ctx_params.devices[i]);
+                }
+            }
+            // MTMD_TILE_BATCH: the most tiles of one size that a device encodes together
+            // all tiles of an image can have the size of the overview, every device takes its share of them
+            const char * env = std::getenv("MTMD_TILE_BATCH");
+            const int n_tiles_all = 1 + std::max(1, models.v->hparams.max_slice_nums);
+            const int n_dev       = 1 + (int) copy_devs.size();
+            sctx_params.n_tiles = std::max(1, std::min(env ? std::atoi(env) : 8, (n_tiles_all + n_dev - 1) / n_dev));
+        }
         if (models.v) {
             ctx_v = std::make_unique<mtmd_subcontext>(*models.v, *backends, sctx_params);
+        }
+        if (!copy_devs.empty() && !no_alloc) {
+            mtmd_model_params copy_params = model_params;
+            copy_params.no_alloc          = true; // the data comes from the first encoder
+            copy_params.vision_only       = true;
+            copy_params.progress_callback = nullptr;
+            for (ggml_backend_dev_t dev : copy_devs) {
+                vision_copy copy;
+                copy.model    = std::move(mtmd_model_load(mmproj_fname, copy_params, ggml_backend_dev_buffer_type(dev)).v);
+                copy.backends = std::make_unique<mtmd_backends>(dev, 1, max_nodes, nullptr, nullptr);
+                fill_vision_copy(copy);
+                copy.sctx     = std::make_unique<mtmd_subcontext>(*copy.model, *copy.backends, sctx_params);
+                vision_copies.push_back(std::move(copy));
+            }
+            if (!vision_copies.empty()) {
+                LOG_INF("%s: the tiles of an image are encoded on %zu devices\n", __func__, 1 + vision_copies.size());
+            }
         }
         if (models.a) {
             ctx_a = std::make_unique<mtmd_subcontext>(*models.a, *backends, sctx_params);
@@ -1834,6 +1898,13 @@ bool mtmd_park(mtmd_context * ctx) {
         }
     }
     ctx->backends->release();
+    for (auto & copy : ctx->vision_copies) {
+        n_freed += ggml_backend_buffer_get_size(copy.model->buf.get());
+        copy.model->buf.reset();
+        ggml_backend_park_clear_ctx_tensors(copy.model->ctx_data.get());
+        copy.sctx->release_compute();
+        copy.backends->release();
+    }
     ctx->parked = true;
     LOG_INF("%s: parked %.2f MiB of device weights in host memory (copied %.2f MiB), freed the compute buffers in %.2f s\n",
         __func__, n_freed/1048576.0, n_copied/1048576.0, (ggml_time_us() - t_start)/1e6);
@@ -1869,12 +1940,29 @@ bool mtmd_unpark(mtmd_context * ctx) {
         n_restored += ggml_backend_buffer_get_size(buf);
         e.model->buf.reset(buf);
     }
+    try {
+        for (auto & copy : ctx->vision_copies) {
+            if (copy.backends->released) {
+                copy.backends->restore();
+            }
+            if (!copy.model->buf) {
+                ctx->fill_vision_copy(copy);
+                n_restored += ggml_backend_buffer_get_size(copy.model->buf.get());
+            }
+        }
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
+        return false;
+    }
     const int64_t t_weights = ggml_time_us();
     if (ctx->warmup_on_unpark) {
         for (mtmd_subcontext * sub : { ctx->ctx_v.get(), ctx->ctx_a.get(), ctx->ctx_gen_a.get() }) {
             if (sub != nullptr) {
                 sub->warmup(sub->get_dummy_batch());
             }
+        }
+        for (auto & copy : ctx->vision_copies) {
+            copy.sctx->warmup(copy.sctx->get_dummy_batch());
         }
     }
     ctx->parked = false;
@@ -2296,10 +2384,7 @@ struct mtmd_tokenizer {
 
                 // convert mtmd_bitmap to mtmd_image_u8
                 mtmd_image_u8 img_u8;
-                img_u8.set_size(
-                    {(int)bmp->nx, (int)bmp->ny},
-                    bmp->is_placeholder());
-                img_u8.cpy_buf(bmp->get_ro_buf());
+                img_u8.set_image({(int)bmp->nx, (int)bmp->ny}, bmp->get_ro_buf());
 
                 // preprocess image
                 mtmd_image_preproc_out tmp_preproc_out = bmp->is_video_frame()
@@ -2331,8 +2416,7 @@ struct mtmd_tokenizer {
             const bool has_tiling_grid = (preproc_out.grid_x > 0 && preproc_out.grid_y > 0)
                 || preproc_out.has_overview();
 
-            if (has_tiling_grid && (ctx->proj_type_v() == PROJECTOR_TYPE_MINICPMV4_7 ||
-                                    ctx->proj_type_v() == PROJECTOR_TYPE_MINICPMO5_5)) {
+            if (has_tiling_grid && mtmd_proj_is_canvas(ctx->proj_type_v())) {
                 GGML_ASSERT(bitmaps.size() == 1);
                 if (ctx->has_prompt_img_id) {
                     add_text("<image_id>" + std::to_string(n_images_added) + "</image_id>", true);
@@ -2892,6 +2976,76 @@ int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
     }
 }
 
+// encodes the tiles of one image, the rows of all tiles follow each other in out_embd
+// the tiles differ in size: neighbours of the same size are encoded together, spread over the copies of the encoder
+// MTMD_TILE_BATCH is the maximum number of tiles in one graph, 1 encodes them one by one
+static bool mtmd_encode_tiles(mtmd_context * ctx, const std::vector<mtmd_image_f32> & entries, std::vector<float> & out_embd) {
+    std::vector<mtmd_subcontext *> sctxs = { ctx->ctx_v.get() };
+    for (auto & copy : ctx->vision_copies) {
+        sctxs.push_back(copy.sctx.get());
+    }
+
+    struct job {
+        size_t first;
+        size_t count;
+        size_t offset;   // in out_embd
+        size_t n_values;
+    };
+    std::vector<job> jobs;
+    size_t n_values = 0;
+    for (size_t first = 0; first < entries.size(); ) {
+        size_t last = first + 1;
+        while (last < entries.size() && entries[last].nx() == entries[first].nx() && entries[last].ny() == entries[first].ny()) {
+            last++;
+        }
+        // an equal share of the group for every device
+        const size_t n_share = (last - first + sctxs.size() - 1) / sctxs.size();
+        const size_t n_tiles = sctxs[0]->support_batch ? std::min((size_t) sctxs[0]->n_tiles, n_share) : 1;
+        for (; first < last; first += jobs.back().count) {
+            job cur = { first, std::min(n_tiles, last - first), n_values, 0 };
+            for (size_t i = cur.first; i < cur.first + cur.count; i++) {
+                cur.n_values += (size_t) ctx->n_embd_out() * sctxs[0]->model.n_output_tokens(&entries[i]);
+            }
+            n_values += cur.n_values;
+            jobs.push_back(cur);
+        }
+    }
+    out_embd.resize(n_values);
+
+    // the largest jobs first, a device takes the next one when it is done
+    std::stable_sort(jobs.begin(), jobs.end(), [](const job & a, const job & b) { return a.n_values > b.n_values; });
+    std::atomic<size_t> i_next = 0;
+    std::atomic<bool>   ok     = true;
+    auto work = [&](mtmd_subcontext * sctx) {
+        try {
+            for (size_t i = i_next++; i < jobs.size() && ok; i = i_next++) {
+                const job & cur = jobs[i];
+                mtmd_image_f32_batch tiles;
+                tiles.entries.assign(entries.begin() + cur.first, entries.begin() + cur.first + cur.count);
+                std::vector<float> embd(cur.n_values);
+                if (!sctx->encode_batch(ctx->n_threads, &tiles, embd)) {
+                    ok = false;
+                    return;
+                }
+                GGML_ASSERT(embd.size() == cur.n_values);
+                std::copy(embd.begin(), embd.end(), out_embd.begin() + cur.offset);
+            }
+        } catch (const std::exception & e) {
+            LOG_ERR("%s: error: %s\n", __func__, e.what());
+            ok = false;
+        }
+    };
+    std::vector<std::thread> workers;
+    for (size_t i = 1; i < std::min(sctxs.size(), jobs.size()); i++) {
+        workers.emplace_back(work, sctxs[i]);
+    }
+    work(sctxs[0]);
+    for (auto & worker : workers) {
+        worker.join();
+    }
+    return ok;
+}
+
 static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * image_tokens, mtmd_output & output) {
     auto & out_embd = output.host;
     mtmd_subcontext * sctx = ctx->ctx_v.get();
@@ -2910,22 +3064,7 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
     }
 
     if (image_tokens->pos == MTMD_POS_TYPE_CANVAS) {
-        // the tiles differ in size, encode them one by one
-        out_embd.resize(output.n_elements);
-        size_t offset = 0;
-        for (const auto & entry : image_tokens->batch_f32.entries) {
-            mtmd_image_f32_batch one;
-            one.entries.push_back(entry);
-            std::vector<float> embd((size_t) n_embd_out * sctx->model.n_output_tokens(&entry));
-            if (!sctx->encode_batch(ctx->n_threads, &one, embd)) {
-                return 1;
-            }
-            GGML_ASSERT(offset + embd.size() <= out_embd.size());
-            std::copy(embd.begin(), embd.end(), out_embd.begin() + offset);
-            offset += embd.size();
-        }
-        GGML_ASSERT(offset == out_embd.size());
-        return 0;
+        return mtmd_encode_tiles(ctx, image_tokens->batch_f32.entries, out_embd) ? 0 : 1;
     }
 
     bool ok = sctx->encode_batch(ctx->n_threads,
@@ -6596,6 +6735,11 @@ size_t mtmd_get_compute_buffer_size(const mtmd_context * ctx) {
     for (const auto & [dev, size] : ctx->backends->get_mem_compute()) {
         res += size;
     }
+    for (const auto & copy : ctx->vision_copies) {
+        for (const auto & [dev, size] : copy.backends->get_mem_compute()) {
+            res += size;
+        }
+    }
     return res;
 }
 
@@ -6620,6 +6764,15 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
             if (m) {
                 for (auto & [dev, size] : m->mem_weights) {
                     total_mem[dev] += size;
+                }
+            }
+        }
+        // each further device gets a copy of the vision encoder
+        if (ctx->models.v && ctx_params.use_gpu && mtmd_proj_is_canvas(ctx->models.v->proj_type)) {
+            const size_t size_first = total_mem[ggml_backend_get_device(ctx->backends->backend)];
+            for (size_t i = 0; i < ctx_params.n_devices; i++) {
+                if (ctx_params.devices[i] != ggml_backend_get_device(ctx->backends->backend)) {
+                    total_mem[ctx_params.devices[i]] += size_first;
                 }
             }
         }

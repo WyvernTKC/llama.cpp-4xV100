@@ -5301,6 +5301,9 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
     if (loader.has_vision) {
         res.v = load(MTMD_MODALITY_VISION);
     }
+    if (params.vision_only) {
+        return res;
+    }
 
     // TODO: we don't support audio for Gemma 3N, but GGUF contains audio tensors
     // we can remove this check when we implement audio support for Gemma 3N

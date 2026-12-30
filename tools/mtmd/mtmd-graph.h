@@ -172,6 +172,8 @@ struct mtmd_graph {
     ggml_tensor * build_stack(ggml_tensor * cur, int32_t stack_factor, int32_t n_embed);
 
     // append the separators of img.suffix_type after the image tokens
+    // batch: cur is [n_embd, n_tokens * n_batch], the result has the rows of all entries one after another,
+    //   or is [n_embd, n_tokens, n_batch] if there are no separators
     ggml_tensor * build_suffix(ggml_tensor * cur);
 };
 

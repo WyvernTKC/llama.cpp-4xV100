@@ -706,6 +706,22 @@ ggml_tensor * mtmd_graph::build_stack(ggml_tensor * cur, int32_t stack_factor, i
 // aka pixel_shuffle / pixel_unshuffle / patch_merger (Kimi-VL)
 // support dynamic resolution
 ggml_tensor * mtmd_graph::build_suffix(ggml_tensor * cur) {
+    if (n_batch > 1) {
+        int64_t n_rows = 0;
+        for (const auto & entry : img_batch->entries) {
+            n_rows += (int64_t) mtmd_suffix_rows(entry.suffix_type).size();
+        }
+        if (n_rows == 0) {
+            return ggml_reshape_3d(ctx0, cur, cur->ne[0], cur->ne[1] / n_batch, n_batch);
+        }
+        GGML_ASSERT(model.tok_embd_sep);
+        // the separators follow the image tokens of all entries, then the rows are put in order
+        ggml_tensor * idx = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, cur->ne[1] + n_rows);
+        ggml_set_name(idx, "suffix_idx");
+        ggml_set_input(idx);
+        cur = ggml_concat(ctx0, cur, ggml_cast(ctx0, model.tok_embd_sep, cur->type), 1);
+        return ggml_get_rows(ctx0, cur, idx);
+    }
     for (int idx : mtmd_suffix_rows(img.suffix_type)) {
         GGML_ASSERT(model.tok_embd_sep && idx < model.tok_embd_sep->ne[1]);
         ggml_tensor * row = ggml_view_2d(ctx0, model.tok_embd_sep, model.tok_embd_sep->ne[0], 1,

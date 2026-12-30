@@ -5,6 +5,7 @@
 #include "gguf.h"
 #include "mtmd.h"
 
+#include <functional>
 #include <array>
 #include <climits>
 #include <cmath>
@@ -776,6 +777,11 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_INKLING2V,         "inkling2v"},
 };
 
+// the models that put all tiles of an image in one chunk (MTMD_POS_TYPE_CANVAS)
+static inline bool mtmd_proj_is_canvas(projector_type proj) {
+    return proj == PROJECTOR_TYPE_MINICPMV4_7 || proj == PROJECTOR_TYPE_MINICPMO5_5;
+}
+
 static projector_type projector_type_from_string(const std::string & str) {
     for (const auto & pair : PROJECTOR_TYPE_NAMES) {
         if (pair.second == str) {
@@ -820,6 +826,25 @@ struct mtmd_image_u8 {
 
     void cpy_buf(const std::vector<uint8_t> & new_buf) {
         buf = new_buf;
+    }
+
+    // set_size() and cpy_buf() without the zero fill and, for a temporary, without the copy
+    void set_image(mtmd_image_size size, std::vector<uint8_t> new_buf) {
+        nx  = size.width;
+        ny  = size.height;
+        buf = std::move(new_buf);
+        GGML_ASSERT(buf.empty() || buf.size() == n_elements());
+    }
+
+    // the rectangle of src at x, y
+    void set_crop(const mtmd_image_u8 & src, int x, int y, mtmd_image_size size) {
+        std::vector<uint8_t> rows;
+        rows.reserve((size_t) size.width * size.height * 3);
+        for (int i = 0; i < size.height && !src.is_placeholder(); ++i) {
+            const uint8_t * row = src.buf.data() + ((size_t) (y + i) * src.nx + x) * 3;
+            rows.insert(rows.end(), row, row + (size_t) size.width * 3);
+        }
+        set_image(size, std::move(rows));
     }
 
     const std::vector<uint8_t> & get_ro_buf() const {
@@ -1164,6 +1189,11 @@ struct mtmd_image_f32_batch {
 //
 // common utils
 //
+
+// calls fn(first, last) for parts of [0, n) on several threads; the items must not depend on each other
+// n_ops is the total amount of work in simple operations, small jobs stay on the calling thread
+// MTMD_PREPROC_THREADS=1 does everything on the calling thread
+void mtmd_parallel_ranges(int n, int64_t n_ops, const std::function<void(int, int)> & fn);
 
 #ifdef _WIN32
 static std::ifstream open_ifstream_binary(const std::string & fname) {

@@ -140,6 +140,7 @@ struct mtmd_graph_minicpmv : mtmd_graph {
 struct mtmd_graph_minicpmv4_6 : mtmd_graph {
     mtmd_graph_minicpmv4_6(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
+    bool support_batch() const override { return true; }
 };
 
 struct mtmd_graph_internvl : mtmd_graph {

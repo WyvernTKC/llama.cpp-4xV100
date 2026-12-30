@@ -31,6 +31,8 @@ struct mtmd_subctx_params {
     bool warmup;
     // the subcontext is the only user of the shared scheduler, so a graph it allocated stays allocated between calls
     bool sched_exclusive = false;
+    // the largest number of tiles that are encoded together, reserved by the warmup (see mtmd_encode_tiles)
+    int n_tiles = 1;
 };
 
 // the device the weights and the graphs are placed on, nullptr means CPU
@@ -254,6 +256,7 @@ struct mtmd_subcontext {
     bool debug_output_embeddings = false;
 
     bool support_batch = false;
+    int  n_tiles       = 1; // see mtmd_subctx_params
 
     // forget the graphs and allocation of the scheduler, which mtmd_backends::release() frees (mtmd_park)
     void release_compute() {

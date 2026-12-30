@@ -2,7 +2,31 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <functional>
+#include <thread>
 #include <vector>
+
+void mtmd_parallel_ranges(int n, int64_t n_ops, const std::function<void(int, int)> & fn) {
+    static const int n_max = [] {
+        const char * env = std::getenv("MTMD_PREPROC_THREADS");
+        return std::max(1, env ? std::atoi(env) : std::min(8, (int) std::thread::hardware_concurrency() / 2));
+    }();
+    const int n_threads = (int) std::min({ (int64_t) n_max, (int64_t) n, 1 + n_ops / (8 * 1000 * 1000) });
+    if (n_threads <= 1) {
+        fn(0, n);
+        return;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve(n_threads - 1);
+    for (int i = 1; i < n_threads; i++) {
+        workers.emplace_back(fn, (int) ((int64_t) n * i / n_threads), (int) ((int64_t) n * (i + 1) / n_threads));
+    }
+    fn(0, n / n_threads);
+    for (auto & worker : workers) {
+        worker.join();
+    }
+}
 
 void mtmd_image_preproc_out::append(const mtmd_hparams & hparams, const mtmd_image_u8 & img, bool normalized) {
     mtmd_image_f32 dst;
@@ -14,9 +38,21 @@ void mtmd_image_preproc_out::append(const mtmd_hparams & hparams, const mtmd_ima
 }
 
 void mtmd_image_preproc_out::append(const mtmd_hparams & hparams, const std::vector<mtmd_image_u8> & imgs, bool normalized) {
+    const size_t n_prev = entries.size();
+    int64_t n_values = 0;
     for (const auto & img : imgs) {
-        append(hparams, img, normalized);
+        n_values += img.n_elements();
     }
+    entries.resize(n_prev + imgs.size());
+    mtmd_parallel_ranges((int) imgs.size(), 8 * n_values, [&](int first, int last) {
+        for (int i = first; i < last; i++) {
+            auto & dst = entries[n_prev + i];
+            dst.from_u8(imgs[i]);
+            if (normalized) {
+                dst.normalize(hparams.image_mean, hparams.image_std);
+            }
+        }
+    });
 }
 
 void mtmd_image_preproc_out::append(const mtmd_hparams & hparams, mtmd_image_f32 & img, bool normalized) {
@@ -102,16 +138,15 @@ struct img_tool {
             resize_algo algo,
             pad_style padding = PAD_CEIL,
             std::array<uint8_t, 3> pad_color = {0, 0, 0}) {
-        dst.set_size(target_resolution, src.is_placeholder());
-
         if (src.is_placeholder()) {
             // no-op for placeholder image, just set the size and return
+            dst.set_size(target_resolution, true);
             return;
         }
 
-        if (dst.get_size() == src.get_size()) {
+        if (target_resolution == src.get_size()) {
             // no resize needed, simple copy
-            dst.cpy_buf(src.get_ro_buf());
+            dst.set_image(target_resolution, src.get_ro_buf());
             return;
         }
 
@@ -137,6 +172,7 @@ struct img_tool {
             resize_pillow(src, resized_image, new_width, new_height, algo);
 
             // fill dst with pad_color
+            dst.set_size(target_resolution, false);
             fill(dst, pad_color);
 
             int offset_x, offset_y;
@@ -154,18 +190,7 @@ struct img_tool {
     static void crop(const mtmd_image_u8 & image, mtmd_image_u8 & dst, int x, int y, int w, int h) {
         GGML_ASSERT(x >= 0 && y >= 0 && w > 0 && h > 0);
         GGML_ASSERT(x + w <= image.get_size().width && y + h <= image.get_size().height);
-        dst.set_size({w, h}, image.is_placeholder());
-
-        if (image.is_placeholder()) {
-            // no-op for placeholder image, just set the size and return
-            return;
-        }
-
-        for (int i = 0; i < h; ++i) {
-            for (int j = 0; j < w; ++j) {
-                dst.set_pixel(j, i, image.get_pixel(x + j, y + i));
-            }
-        }
+        dst.set_crop(image, x, y, {w, h});
     }
 
     struct calc_size_opt {
@@ -463,15 +488,21 @@ private:
             std::vector<uint8_t> out((size_t) out_nx * in_ny * 3);
 
             // Process each row independently
-            for (int yy = 0; yy < in_ny; yy++) {
+            mtmd_parallel_ranges(in_ny, (int64_t) in_ny * out_nx * ksize * 3, [&](int first, int last) {
+            // locals: the compiler reloads captured values after every write to the output
+            const int       nx = out_nx;
+            const int       ks = ksize;
+            const int     * bd = bounds.data();
+            const int32_t * wt = weights.data();
+            for (int yy = first; yy < last; yy++) {
                 const uint8_t * src_row = src + (size_t) yy * in_nx * 3;
-                uint8_t * dst_row = out.data() + (size_t) yy * out_nx * 3;
+                uint8_t * dst_row = out.data() + (size_t) yy * nx * 3;
 
                 // For each output pixel in this row
-                for (int xx = 0; xx < out_nx; xx++) {
-                    const int xmin = bounds[xx * 2 + 0];  // First input pixel index
-                    const int xcnt = bounds[xx * 2 + 1];  // Number of input pixels
-                    const int32_t * k = &weights[xx * ksize];
+                for (int xx = 0; xx < nx; xx++) {
+                    const int xmin = bd[xx * 2 + 0];  // First input pixel index
+                    const int xcnt = bd[xx * 2 + 1];  // Number of input pixels
+                    const int32_t * k = &wt[xx * ks];
                     const uint8_t * p = src_row + (size_t) xmin * 3;
 
                     // Accumulators for RGB channels, with rounding bias (0.5 in fixed-point)
@@ -493,6 +524,7 @@ private:
                     dst_row[xx * 3 + 2] = clip8(ss2 >> PRECISION_BITS);
                 }
             }
+            });
 
             return out;
         };
@@ -503,12 +535,13 @@ private:
         auto resample_vertical = [&](const uint8_t * src, int in_nx,
                                      int out_ny,
                                      int ksize, const std::vector<int> & bounds, const std::vector<int32_t> & weight) {
-            const size_t row_elems = (size_t) in_nx * 3;
-            std::vector<uint8_t> out(row_elems * out_ny);
-            std::vector<int32_t> acc(row_elems);
+            std::vector<uint8_t> out((size_t) in_nx * 3 * out_ny);
 
             // For each output row
-            for (int yy = 0; yy < out_ny; yy++) {
+            mtmd_parallel_ranges(out_ny, (int64_t) out.size() * ksize, [&](int first, int last) {
+            const size_t row_elems = (size_t) in_nx * 3;
+            std::vector<int32_t> acc(row_elems);
+            for (int yy = first; yy < last; yy++) {
                 const int ymin = bounds[yy * 2 + 0];  // First input row index
                 const int ycnt = bounds[yy * 2 + 1];  // Number of input rows
                 const int32_t * k = &weight[yy * ksize];
@@ -531,6 +564,7 @@ private:
                     dst_row[i] = clip8(acc[i] >> PRECISION_BITS);
                 }
             }
+            });
 
             return out;
         };
@@ -565,18 +599,14 @@ private:
         const uint8_t * src = img.get_ro_buf().data();
         if (need_horizontal && need_vertical) {
             auto temp = resample_horizontal(src, src_width, src_height, target_width, ksize_horiz, bounds_horiz, weights_horiz);
-            dst.set_size({target_width, target_height}, false);
-            dst.cpy_buf(resample_vertical(temp.data(), target_width, target_height, ksize_vert, bounds_vert, weights_vert));
+            dst.set_image({target_width, target_height}, resample_vertical(temp.data(), target_width, target_height, ksize_vert, bounds_vert, weights_vert));
         } else if (need_horizontal) {
-            dst.set_size({target_width, src_height}, false);
-            dst.cpy_buf(resample_horizontal(src, src_width, src_height, target_width, ksize_horiz, bounds_horiz, weights_horiz));
+            dst.set_image({target_width, src_height}, resample_horizontal(src, src_width, src_height, target_width, ksize_horiz, bounds_horiz, weights_horiz));
         } else if (need_vertical) {
-            dst.set_size({src_width, target_height}, false);
-            dst.cpy_buf(resample_vertical(src, src_width, target_height, ksize_vert, bounds_vert, weights_vert));
+            dst.set_image({src_width, target_height}, resample_vertical(src, src_width, target_height, ksize_vert, bounds_vert, weights_vert));
         } else {
             // No resizing needed - direct copy
-            dst.set_size(img.get_size(), false);
-            dst.cpy_buf(img.get_ro_buf());
+            dst.set_image(img.get_size(), img.get_ro_buf());
         }
 
         return true;

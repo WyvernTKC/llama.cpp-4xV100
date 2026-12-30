@@ -388,6 +388,9 @@ ggml_backend_dev_t mtmd_split_device(const char * fname, const ggml_backend_dev_
     }
     gguf_free(ctx);
     ggml_free(meta);
+    if (why != nullptr && mtmd_proj_is_canvas(projector_type_from_string(proj))) {
+        return nullptr; // every device gets a copy of the encoder instead, see mtmd_context::vision_copies
+    }
     if (why != nullptr) {
         LOG_WRN("%s: the mmproj stays on one device: %s\n", __func__, why);
         return nullptr;
@@ -561,6 +564,7 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
         backends(backends),
         max_nodes(model.max_nodes),
         flash_attn_type(params.flash_attn_type),
+        n_tiles(params.n_tiles),
         sched_exclusive(params.sched_exclusive) {
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO && !model.flash_attn_auto) {
         flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
@@ -709,6 +713,19 @@ void mtmd_subcontext::warmup_steps() {
     const auto batch1 = make_batch(1, 1);
 
     switch (model.proj_type) {
+        case PROJECTOR_TYPE_MINICPMV4_7:
+        case PROJECTOR_TYPE_MINICPMO5_5:
+            {
+                // get_dummy_batch() is one tile, also reserve as many as mtmd_encode_tiles() encodes together
+                if (support_batch && n_tiles > 1) {
+                    auto batch = get_dummy_batch();
+                    batch.entries.resize(n_tiles, batch.entries[0]);
+                    for (auto & entry : batch.entries) {
+                        entry.suffix_type = MTMD_SUFFIX_MINICPMV_ROW_END; // the most separators
+                    }
+                    reserve_step(batch, {});
+                }
+            } break;
         case PROJECTOR_TYPE_DEEPSEEKOCR:
             {
                 // get_dummy_batch() is the global view, also reserve the widest row of tiles
@@ -1877,7 +1894,8 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
             const int ny = imgs.entries[0].ny();
             const int n  = nx * ny;
 
-            for (int b = 0; b < n_batch_cur; b++) {
+            mtmd_parallel_ranges(n_batch_cur, 4 * (int64_t) nelem, [&](int b_first, int b_last) {
+            for (int b = b_first; b < b_last; b++) {
                 LOG_DBG("%s: copying image %d/%d to input buffer (nx=%d, ny=%d)\n", __func__, b+1, n_batch_cur, nx, ny);
                 const auto & buf = imgs.entries[b].get_ro_buf();
                 float * batch_entry = inp_raw.data() + b * (3*n);
@@ -1891,6 +1909,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     }
                 }
             }
+            });
         }
         set_input_f32("inp_raw", inp_raw);
 
@@ -1909,6 +1928,28 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         GGML_ASSERT((size_t)n_step * n_mel == buf.size());
 
         set_input_f32("inp_raw", buf);
+    }
+
+    // order of the image tokens and separators, see mtmd_graph::build_suffix()
+    if (ggml_tensor * suffix_idx = ggml_graph_get_tensor(gf, "suffix_idx")) {
+        const int n_embd_rows = (int) ggml_nelements(suffix_idx);
+        int n_sep = 0;
+        for (const auto & entry : imgs.entries) {
+            n_sep += (int) mtmd_suffix_rows(entry.suffix_type).size();
+        }
+        const int n_image = n_embd_rows - n_sep; // image tokens of all entries
+        std::vector<int32_t> idx;
+        idx.reserve(n_embd_rows);
+        for (int b = 0; b < n_batch_cur; b++) {
+            const int n = n_image / n_batch_cur;
+            for (int i = 0; i < n; i++) {
+                idx.push_back(b * n + i);
+            }
+            for (int row : mtmd_suffix_rows(imgs.entries[b].suffix_type)) {
+                idx.push_back(n_image + row);
+            }
+        }
+        set_input_i32("suffix_idx", idx);
     }
 
     // set input per projector
@@ -2105,6 +2146,17 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 const int half_h = pos_h / 2;
                 const int half_w = pos_w / 2;
 
+                // the graph flattens the batch: the indices of entry b are shifted by b * (rows per entry)
+                auto set_batch_idx = [&](const char * name, const std::vector<int32_t> & idx, int n_rows) {
+                    std::vector<int32_t> all(idx.size() * n_batch_cur);
+                    for (int b = 0; b < n_batch_cur; b++) {
+                        for (size_t i = 0; i < idx.size(); i++) {
+                            all[b * idx.size() + i] = b * n_rows + idx[i];
+                        }
+                    }
+                    set_input_i32(name, all);
+                };
+
                 auto make_ds_idx = [](int off_r, int off_c, int ds_h, int ds_w, int stride_w) {
                     std::vector<int32_t> idx(ds_h * ds_w);
                     for (int i = 0; i < ds_h; i++) {
@@ -2133,31 +2185,18 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                             inv_window_idx[window_idx[i]] = i;
                         }
                     }
-                    set_input_i32("vit_merger_window_idx",     window_idx);
-                    set_input_i32("vit_merger_inv_window_idx", inv_window_idx);
-
-                    // block-diagonal attention mask: tokens in the same 4-token
-                    // window attend to each other (mask = 0), all other positions
-                    // are masked out (-inf). matches the window-major reorder above.
-                    std::vector<float> window_mask_data(n_pos * n_pos, std::numeric_limits<float>::lowest());
-                    for (int wi = 0; wi < n_pos / 4; wi++) {
-                        for (int i = 0; i < 4; i++) {
-                            for (int j = 0; j < 4; j++) {
-                                window_mask_data[(wi*4 + i) * n_pos + (wi*4 + j)] = 0.0f;
-                            }
-                        }
-                    }
-                    set_input_attn_mask(window_mask_data);
+                    set_batch_idx("vit_merger_window_idx",     window_idx, n_pos);
+                    set_batch_idx("vit_merger_inv_window_idx", inv_window_idx, n_pos);
 
                     // ViT merger 2x2 downsample indices
                     auto vit_merger_ds_0 = make_ds_idx(0, 0, half_h, half_w, pos_w);
                     auto vit_merger_ds_1 = make_ds_idx(0, 1, half_h, half_w, pos_w);
                     auto vit_merger_ds_2 = make_ds_idx(1, 0, half_h, half_w, pos_w);
                     auto vit_merger_ds_3 = make_ds_idx(1, 1, half_h, half_w, pos_w);
-                    set_input_i32("vit_merger_ds_idx_0", vit_merger_ds_0);
-                    set_input_i32("vit_merger_ds_idx_1", vit_merger_ds_1);
-                    set_input_i32("vit_merger_ds_idx_2", vit_merger_ds_2);
-                    set_input_i32("vit_merger_ds_idx_3", vit_merger_ds_3);
+                    set_batch_idx("vit_merger_ds_idx_0", vit_merger_ds_0, n_pos);
+                    set_batch_idx("vit_merger_ds_idx_1", vit_merger_ds_1, n_pos);
+                    set_batch_idx("vit_merger_ds_idx_2", vit_merger_ds_2, n_pos);
+                    set_batch_idx("vit_merger_ds_idx_3", vit_merger_ds_3, n_pos);
                 }
 
                 const int merger_h = is_4x ? pos_h : half_h;
@@ -2166,10 +2205,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 auto m_ds_1 = make_ds_idx(0, 1, merger_h / 2, merger_w / 2, merger_w);
                 auto m_ds_2 = make_ds_idx(1, 0, merger_h / 2, merger_w / 2, merger_w);
                 auto m_ds_3 = make_ds_idx(1, 1, merger_h / 2, merger_w / 2, merger_w);
-                set_input_i32("merger_ds_idx_0", m_ds_0);
-                set_input_i32("merger_ds_idx_1", m_ds_1);
-                set_input_i32("merger_ds_idx_2", m_ds_2);
-                set_input_i32("merger_ds_idx_3", m_ds_3);
+                set_batch_idx("merger_ds_idx_0", m_ds_0, merger_h * merger_w);
+                set_batch_idx("merger_ds_idx_1", m_ds_1, merger_h * merger_w);
+                set_batch_idx("merger_ds_idx_2", m_ds_2, merger_h * merger_w);
+                set_batch_idx("merger_ds_idx_3", m_ds_3, merger_h * merger_w);
             } break;
         case PROJECTOR_TYPE_LFM3VL:
             {
@@ -3928,7 +3967,13 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     if (embeddings != nullptr) {
         // sanity check (assuming that all images in batch have the same number of tokens, so we only check the first one)
         const int n_tokens_out = embeddings->ne[1];
-        const int expected_n_tokens_out = model.n_output_tokens(&imgs.entries[0], imgs.is_video);
+        int expected_n_tokens_out = model.n_output_tokens(&imgs.entries[0], imgs.is_video);
+        if (ggml_graph_get_tensor(gf, "suffix_idx") != nullptr) {
+            // the entries differ in their separators, their rows follow each other
+            for (int b = 1; b < n_batch_cur; b++) {
+                expected_n_tokens_out += model.n_output_tokens(&imgs.entries[b], imgs.is_video);
+            }
+        }
         if (n_tokens_out != expected_n_tokens_out) {
             LOG_ERR("%s: expected output %d tokens, got %d\n", __func__, expected_n_tokens_out, n_tokens_out);
             GGML_ABORT("Invalid number of output tokens");
