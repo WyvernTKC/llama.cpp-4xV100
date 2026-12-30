@@ -710,4 +710,8 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // set during a decode() until the first graph is built, see llama_batch_ext_set_fill()
+    bool (*embd_fill)(void * user_data) = nullptr;
+    void * embd_fill_data = nullptr;
 };

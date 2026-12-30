@@ -155,6 +155,10 @@ struct llama_batch_ext {
     ggml_backend_buffer_ptr embd_buf;
     ggml_tensor * embd_tensor = nullptr;
 
+    // see llama_batch_ext_set_fill()
+    bool (*fill)(void * user_data) = nullptr;
+    void * fill_data = nullptr;
+
     bool has_device_embd() const {
         return embd_tensor && ggml_backend_buffer_get_type(embd_buf.get()) != ggml_backend_cpu_buffer_type();
     }

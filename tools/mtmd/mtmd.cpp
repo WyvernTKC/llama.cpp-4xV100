@@ -562,9 +562,9 @@ struct mtmd_batch {
     bool encoded = false;
     mtmd_batch(mtmd_context * ctx): ctx(ctx) {}
     int32_t output_offset(const mtmd_input_chunk * chunk) const {
-        if (!encoded) {
-            return -1;
-        }
+        return encoded ? chunk_offset(chunk) : -1;
+    }
+    int32_t chunk_offset(const mtmd_input_chunk * chunk) const {
         int32_t offset = 0;
         for (const auto * entry : entries) {
             if (entry == chunk) {
@@ -3326,28 +3326,14 @@ float * mtmd_get_output_embd(mtmd_context * ctx) {
     return data;
 }
 
-int32_t mtmd_batch_transfer_output(mtmd_batch * batch, const mtmd_input_chunk * chunk, llama_batch_ext * dst,
-                                   llama_seq_id seq_id, llama_pos pos, int32_t offset, int32_t n_tokens) {
-    const int32_t start = batch->output_offset(chunk);
-    if (start < 0 || !dst || offset < 0 || n_tokens <= 0 ||
-            (int64_t) start + offset + n_tokens > INT32_MAX || (int64_t) pos + offset + n_tokens - 1 > INT32_MAX ||
+int32_t mtmd_batch_reserve_output(mtmd_batch * batch, const mtmd_input_chunk * chunk, llama_batch_ext * dst,
+                                  llama_seq_id seq_id, llama_pos pos, int32_t offset, int32_t n_tokens) {
+    // not output_offset(): the encoder may be running
+    if (batch->chunk_offset(chunk) < 0 || !dst || offset < 0 || n_tokens <= 0 || (int64_t) pos + offset + n_tokens - 1 > INT32_MAX ||
             (size_t) offset + n_tokens > mtmd_input_chunk_get_n_tokens(chunk)) {
         return -1;
     }
-
-    auto & output = batch->output;
-    ggml_context_ptr meta;
-    auto * src = output.tensor;
-    if (!src) {
-        const size_t width = batch->ctx->n_embd_out();
-        if (output.host.size() != width*batch->n_tokens()) {
-            return -1;
-        }
-        meta.reset(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
-        src = ggml_new_tensor_2d(meta.get(), GGML_TYPE_F32, width, batch->n_tokens());
-        src->data = output.host.data();
-    }
-    const int32_t first = llama_batch_ext_add_embd_tensor(dst, seq_id, src, start + offset, n_tokens);
+    const int32_t first = llama_batch_ext_add_embd_later(dst, seq_id, n_tokens);
     if (first < 0) {
         return first;
     }
@@ -3364,6 +3350,46 @@ int32_t mtmd_batch_transfer_output(mtmd_batch * batch, const mtmd_input_chunk * 
             positions[3] = v.z;
         }
         llama_batch_ext_set_pos(dst, first + i, positions);
+    }
+    return first;
+}
+
+// calls fn with the rows of all chunks as a tensor, returns false if there are none
+static bool mtmd_batch_with_output(mtmd_batch * batch, const std::function<bool(const ggml_tensor *)> & fn) {
+    auto & output = batch->output;
+    if (output.tensor) {
+        return fn(output.tensor);
+    }
+    const size_t width = batch->ctx->n_embd_out();
+    if (output.host.size() != width*batch->n_tokens()) {
+        return false;
+    }
+    ggml_context_ptr meta(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * src = ggml_new_tensor_2d(meta.get(), GGML_TYPE_F32, width, batch->n_tokens());
+    src->data = output.host.data();
+    return fn(src);
+}
+
+bool mtmd_batch_write_output(mtmd_batch * batch, const mtmd_input_chunk * chunk, llama_batch_ext * dst,
+                             int32_t first, int32_t offset, int32_t n_tokens) {
+    const int32_t start = batch->output_offset(chunk);
+    if (start < 0 || !dst || offset < 0 || n_tokens <= 0 || (int64_t) start + offset + n_tokens > INT32_MAX ||
+            (size_t) offset + n_tokens > mtmd_input_chunk_get_n_tokens(chunk)) {
+        return false;
+    }
+    return mtmd_batch_with_output(batch, [&](const ggml_tensor * src) {
+        return llama_batch_ext_set_embd_rows(dst, first, src, start + offset, n_tokens);
+    });
+}
+
+int32_t mtmd_batch_transfer_output(mtmd_batch * batch, const mtmd_input_chunk * chunk, llama_batch_ext * dst,
+                                   llama_seq_id seq_id, llama_pos pos, int32_t offset, int32_t n_tokens) {
+    if (batch->output_offset(chunk) < 0 || !mtmd_batch_with_output(batch, [](const ggml_tensor *) { return true; })) {
+        return -1;
+    }
+    const int32_t first = mtmd_batch_reserve_output(batch, chunk, dst, seq_id, pos, offset, n_tokens);
+    if (first >= 0) {
+        GGML_ASSERT(mtmd_batch_write_output(batch, chunk, dst, first, offset, n_tokens));
     }
     return first;
 }

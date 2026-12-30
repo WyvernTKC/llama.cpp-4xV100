@@ -43,6 +43,29 @@ LLAMA_API int32_t llama_batch_ext_add_embd_tensor(
         int32_t offset,
         int32_t n_tokens);
 
+// the same for rows that are not computed yet, so that llama_process() can build its graph meanwhile:
+// - add the rows (returns the first batch index or an error code) and set their positions
+// - fill() is called once by the next llama_process(), after the graph of its first ubatch is built. It writes the rows with
+//   llama_batch_ext_set_embd_rows(), first is a batch index. If it returns false, llama_process() fails
+LLAMA_API int32_t llama_batch_ext_add_embd_later(
+        llama_batch_ext * batch,
+        llama_seq_id seq_id,
+        int32_t n_tokens);
+
+LLAMA_API bool llama_batch_ext_set_embd_rows(
+        llama_batch_ext * batch,
+        int32_t first,
+        const ggml_tensor * src,
+        int32_t offset,
+        int32_t n_tokens);
+
+typedef bool (*llama_batch_ext_fill)(void * user_data);
+
+LLAMA_API void llama_batch_ext_set_fill(
+        llama_batch_ext * batch,
+        llama_batch_ext_fill fill,
+        void * user_data);
+
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 

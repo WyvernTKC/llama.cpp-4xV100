@@ -405,6 +405,21 @@ MTMD_API float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input
 // append n_tokens encoded rows starting at offset in chunk, including their positions
 // pos is the start of the whole chunk, even when offset > 0
 // return the first index in dst, or a negative error without changing dst
+// mtmd_batch_reserve_output() does the same without the rows and can run before or during mtmd_batch_encode(),
+// mtmd_batch_write_output() then writes them at that index, see llama_batch_ext_set_fill()
+MTMD_API int32_t mtmd_batch_reserve_output(mtmd_batch * batch,
+                                             const mtmd_input_chunk * chunk,
+                                             struct llama_batch_ext * dst,
+                                             llama_seq_id seq_id,
+                                             llama_pos pos,
+                                             int32_t offset,
+                                             int32_t n_tokens);
+MTMD_API bool mtmd_batch_write_output(mtmd_batch * batch,
+                                             const mtmd_input_chunk * chunk,
+                                             struct llama_batch_ext * dst,
+                                             int32_t first,
+                                             int32_t offset,
+                                             int32_t n_tokens);
 MTMD_API int32_t mtmd_batch_transfer_output(mtmd_batch * batch,
                                              const mtmd_input_chunk * chunk,
                                              struct llama_batch_ext * dst,

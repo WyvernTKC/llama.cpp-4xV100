@@ -2607,6 +2607,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         reused = true; // ends the loop
     }
 
+    // the graph is ready, wait for the rows that were still being computed
+    if (embd_fill != nullptr) {
+        const auto fill = embd_fill;
+        embd_fill = nullptr;
+        if (!fill(embd_fill_data)) {
+            LLAMA_LOG_ERROR("%s: failed to get the embeddings of the batch\n", __func__);
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+    }
+
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
@@ -2937,6 +2948,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         std::vector<llama_pos> & v;
         ~prefill_exact_guard() { std::fill(v.begin(), v.end(), -1); }
     } prefill_exact_guard_{ prefill_exact };
+
+    embd_fill      = batch_inp.fill;
+    embd_fill_data = batch_inp.fill_data;
+    struct embd_fill_guard { bool (*& fill)(void *); ~embd_fill_guard() { fill = nullptr; } } embd_fill_guard_{ embd_fill };
 
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);

@@ -35,6 +35,7 @@
 #include <exception>
 #include <memory>
 #include <filesystem>
+#include <future>
 #include <random>
 #include <utility>
 #include <fstream>
@@ -154,10 +155,30 @@ enum slot_state {
 
 struct server_slot; // forward declaration
 
+// an encoder that runs while the server goes on, see add_media_mixed()
+struct server_mbatch_job {
+    std::shared_ptr<mtmd_batch> batch;
+    std::future<int32_t> future;
+    int32_t res = 0;
+
+    bool running() const {
+        return future.valid();
+    }
+
+    // returns false if the encoder failed
+    bool wait() {
+        if (running()) {
+            res = future.get();
+        }
+        return res == 0;
+    }
+};
+
 struct server_mbatch {
     std::shared_ptr<mtmd_batch> batch;
     size_t first = 0;
     size_t last = 0;
+    std::shared_ptr<server_mbatch_job> job; // null if the batch was encoded in place
 
     bool contains(size_t idx) const {
         return batch && first <= idx && idx <= last;
@@ -169,12 +190,38 @@ struct server_media : common_batch::embd_source {
     const mtmd_input_chunk * chunk;
     llama_pos pos;
     const mtmd_image_tokens * image;
+    std::shared_ptr<server_mbatch_job> job;
+
+    // the rows [offset, offset + n) that were added to a batch at index first while the encoder was running
+    struct rows {
+        int32_t first;
+        int32_t offset;
+        int32_t n;
+    };
+    mutable std::vector<rows> pending;
 
     server_media(const server_mbatch & src, const mtmd_input_chunk * chunk, llama_pos pos, bool mrope) :
-        batch(src.batch), chunk(chunk), pos(pos), image(mrope ? mtmd_input_chunk_get_tokens_image(chunk) : nullptr) {}
+        batch(src.batch), chunk(chunk), pos(pos), image(mrope ? mtmd_input_chunk_get_tokens_image(chunk) : nullptr), job(src.job) {}
 
     int32_t transfer(llama_batch_ext * dst, llama_seq_id seq_id, int32_t offset, int32_t n) const override {
+        if (job && job->running()) {
+            const int32_t first = mtmd_batch_reserve_output(batch.get(), chunk, dst, seq_id, pos, offset, n);
+            if (first >= 0) {
+                pending.push_back({ first, offset, n });
+            }
+            return first;
+        }
         return mtmd_batch_transfer_output(batch.get(), chunk, dst, seq_id, pos, offset, n);
+    }
+
+    // wait for the encoder and write the pending rows
+    bool fill(llama_batch_ext * dst) const {
+        bool ok = pending.empty() || job->wait();
+        for (const auto & r : pending) {
+            ok = ok && mtmd_batch_write_output(batch.get(), chunk, dst, r.first, r.offset, r.n);
+        }
+        pending.clear();
+        return ok;
     }
 
     void add(common_batch & dst, int32_t row, size_t width, llama_seq_id seq_id, bool output) const {
@@ -193,6 +240,7 @@ struct server_media : common_batch::embd_source {
 
 struct server_batch {
     common_batch view; // the rendered sub-batch [off, off + n_tokens), see render()
+    llama_batch_ext * view_ext = nullptr; // see get_view()
 
     struct token {
         int32_t id_slot;
@@ -313,6 +361,25 @@ struct server_batch {
     void set_attn_scope(int32_t idx, int32_t scope) {
         GGML_ASSERT(idx >= 0 && idx < (int32_t)tokens.size());
         tokens[idx].attn_scope = scope;
+    }
+
+    // the rendered sub-batch for llama_process(), which waits for the images that are still being encoded
+    llama_batch_ext * get_view() {
+        for (const auto & m : media) {
+            m.pending.clear();
+        }
+        view_ext = view.get();
+        if (std::any_of(media.begin(), media.end(), [](const auto & m) { return !m.pending.empty(); })) {
+            llama_batch_ext_set_fill(view_ext, [](void * data) {
+                auto & self = *static_cast<server_batch *>(data);
+                bool ok = true;
+                for (const auto & m : self.media) {
+                    ok = m.fill(self.view_ext) && ok;
+                }
+                return ok;
+            }, this);
+        }
+        return view_ext;
     }
 
     // render the sub-batch [off, off + n_tokens) into view, index i in view is index off + i here
@@ -1238,9 +1305,10 @@ struct server_slot {
 
 // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
 // returns 0 on success
-static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, size_t idx) {
+// in_background: only start the encoder, cache.job is then set
+static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, size_t idx, bool in_background = false) {
     if (cache.contains(idx)) {
-        return 0;
+        return !cache.job || in_background || cache.job->wait() ? 0 : -1;
     }
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
@@ -1271,13 +1339,20 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
     cache = {};
+    if (in_background) {
+        auto job = std::make_shared<server_mbatch_job>();
+        job->batch  = std::move(mbatch);
+        job->future = std::async(std::launch::async, [ptr = job->batch.get()] { return mtmd_batch_encode(ptr); });
+        cache = { job->batch, idx, idx_cur, job };
+        return 0;
+    }
     res = mtmd_batch_encode(mbatch.get());
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
     }
 
-    cache = { std::move(mbatch), idx, idx_cur };
+    cache = { std::move(mbatch), idx, idx_cur, nullptr };
     return 0;
 }
 
@@ -1567,6 +1642,9 @@ private:
     // write the checkpoint 4 tokens before the end of a prompt from the recurrent rollback snapshot, see create_checkpoint_tail()
     bool ckpt_tail_snap = false;
 
+    // the target takes batches with both tokens and embeddings, see can_mix_media()
+    bool mixed_media_arch = false;
+
     // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
     bool can_share_prompt = false;
 
@@ -1606,6 +1684,7 @@ private:
     // note: kept out of server_metrics, which is copied as-is into the task result
     int64_t  t_decode_start  = 0; // start of the last submitted decode
     int64_t  t_prompt_start  = 0; // start of the oldest queued prompt decode
+    int64_t  t_media_start   = 0; // start of the encoding of the media in the batch that is not submitted yet, 0 if none
     uint64_t n_prompt_queued = 0;
 
     json json_ui_settings = json::object();
@@ -2107,6 +2186,12 @@ private:
 
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
             SRV_TRC("%s", "speculative decoding will use checkpoints\n");
+        }
+
+        {
+            char arch[64] = {};
+            llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+            mixed_media_arch = llama_arch_supports_mixed_batch(llama_arch_from_string(arch));
         }
 
         // LLAMA_CKPT_TAIL_SNAP=0: decode the last 4 prompt tokens in their own batch for their checkpoint, as upstream
@@ -5652,7 +5737,8 @@ private:
                         if (
                             cur_token_idx >= slot.task->n_tokens() ||
                             input_tokens[cur_token_idx] != LLAMA_TOKEN_NULL || // encountered a text token
-                            cur_token_idx == slot.n_tokens_split
+                            cur_token_idx == slot.n_tokens_split ||
+                            can_mix_media(slot, cur_token_idx) // added below
                         ) {
                             break;
                         }
@@ -5706,6 +5792,12 @@ private:
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
+                            if (can_mix_media(slot, slot.prompt.n_tokens())) {
+                                if (!add_media_mixed(slot, n_tokens_prev)) {
+                                    return;
+                                }
+                                continue;
+                            }
                             break; // end of text chunk
                         }
 
@@ -5917,6 +6009,60 @@ private:
         return !llama_get_memory(ctx_tgt) || !llama_get_causal_attn(ctx_tgt);
     }
 
+    // LLAMA_SERVER_MIXED_MEDIA=1: an image goes into the batch of the text around it instead of a decode of its own, so
+    //   a prompt with an image needs one decode instead of three or four
+    // 2: that decode also builds its graph while the image is encoded
+    static int mixed_media_level() {
+        static const int level = [] {
+            const char * env = getenv("LLAMA_SERVER_MIXED_MEDIA");
+            return env != nullptr ? atoi(env) : 0;
+        }();
+        return level;
+    }
+
+    bool can_mix_media(const server_slot & slot, size_t idx) const {
+        if (mixed_media_level() <= 0 || !mixed_media_arch || slot.spec || slot.task->type != SERVER_TASK_TYPE_COMPLETION || !slot.can_split() ||
+                slot.n_tokens_split >= 0 || slot.task->n_tokens_shared > 0 || lora_all_alora(slot.lora)) {
+            return false;
+        }
+        const auto & chunk = slot.task->tokens.find_chunk(idx);
+        const int32_t n_room = std::min(llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt));
+        return mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE &&
+            !mtmd_decode_use_non_causal(slot.mctx, chunk.get()) &&
+            batch.size() + (int32_t) mtmd_input_chunk_get_n_tokens(chunk.get()) <= n_room;
+    }
+
+    // add the mtmd chunk at the current position of the prompt to the batch, see can_mix_media()
+    // returns false on error, the slot is then released
+    bool add_media_mixed(server_slot & slot, int32_t n_tokens_prev) {
+        const auto idx = slot.prompt.n_tokens();
+        const auto & chunk = slot.task->tokens.find_chunk(idx);
+
+        if (t_media_start == 0) {
+            t_media_start = ggml_time_us();
+        }
+        int32_t res = 0;
+        if (mixed_media_level() >= 2) {
+            res = encode_mtmd_chunk(slot, slot.mbatch, idx, true);
+        } else if (!slot.mbatch.contains(idx)) {
+            // encode on the worker thread, so we can still handle metrics tasks
+            queue_tasks.yield_to_queue([&]() {
+                res = encode_mtmd_chunk(slot, slot.mbatch, idx);
+            });
+        }
+        if (res != 0 || !batch.add_media(slot.id, { slot.mbatch, chunk.get(), slot.prompt.tokens.pos_next(), mtmd_decode_use_mrope(slot.mctx) }, false)) {
+            SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
+            // the batch must not keep the entries of a released slot
+            batch.truncate(n_tokens_prev);
+            t_media_start = 0;
+            send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
+            slot.release();
+            return false;
+        }
+        slot.prompt.tokens.push_back_placeholder(chunk.get());
+        return true;
+    }
+
     // add the rest of the prompt to the batch, the mtmd chunks are added as embeddings next to the text tokens
     // the caller makes sure that it fits in the batch
     // returns false on error, the slot is then released
@@ -6088,7 +6234,7 @@ private:
         int ret = 0;
         bool spec_ok = true;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get_view());
             if (ret == 0 && spec) {
                 spec_ok = common_speculative_process(spec.get(), batch.view);
             }
@@ -6505,8 +6651,9 @@ private:
             return;
         }
         if (n_prompt_queued == 0) {
-            t_prompt_start = t_decode_start;
+            t_prompt_start = t_media_start > 0 ? t_media_start : t_decode_start;
         }
+        t_media_start = 0;
         n_prompt_queued += n_tokens;
     }
 

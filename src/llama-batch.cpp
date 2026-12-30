@@ -1369,6 +1369,8 @@ void llama_batch_ext::clear() {
     span_types.clear();
     n_embd = 0;
     embd_tensor = nullptr;
+    fill      = nullptr;
+    fill_data = nullptr;
 }
 
 int32_t llama_batch_ext::add_token(llama_seq_id seq_id) {
@@ -1611,11 +1613,38 @@ int32_t llama_batch_ext_add_embd(llama_batch_ext * batch, llama_seq_id seq_id, l
     return idx;
 }
 
+static bool embd_rows_valid(const llama_batch_ext * batch, const ggml_tensor * src, int32_t offset, int32_t n_tokens) {
+    return src && src->data && src->type == GGML_TYPE_F32 && ggml_is_matrix(src) &&
+        src->ne[0] == (int64_t) batch->n_embd_inp && src->nb[1] == batch->n_embd_inp*sizeof(float) && ggml_is_contiguous(src) &&
+        offset >= 0 && n_tokens > 0 && (int64_t) offset + n_tokens <= src->ne[1];
+}
+
 int32_t llama_batch_ext_add_embd_tensor(llama_batch_ext * batch, llama_seq_id seq_id, const ggml_tensor * src, int32_t offset, int32_t n_tokens) {
-    if (!src || !src->data || src->type != GGML_TYPE_F32 || !ggml_is_matrix(src) ||
-            src->ne[0] != (int64_t) batch->n_embd_inp || src->nb[1] != batch->n_embd_inp*sizeof(float) || !ggml_is_contiguous(src) ||
-            (batch->n_embd && batch->n_embd != batch->n_embd_inp) ||
-            offset < 0 || n_tokens <= 0 || (int64_t) offset + n_tokens > src->ne[1]) {
+    if (!embd_rows_valid(batch, src, offset, n_tokens)) {
+        return -2;
+    }
+    const int32_t first = llama_batch_ext_add_embd_later(batch, seq_id, n_tokens);
+    if (first >= 0) {
+        copy_embd_rows(src, offset, batch->embd_tensor, first, n_tokens);
+    }
+    return first;
+}
+
+bool llama_batch_ext_set_embd_rows(llama_batch_ext * batch, int32_t first, const ggml_tensor * src, int32_t offset, int32_t n_tokens) {
+    if (!embd_rows_valid(batch, src, offset, n_tokens) || !batch->embd_tensor || first < 0 || (size_t) first + n_tokens > batch->tokens.size()) {
+        return false;
+    }
+    copy_embd_rows(src, offset, batch->embd_tensor, first, n_tokens);
+    return true;
+}
+
+void llama_batch_ext_set_fill(llama_batch_ext * batch, llama_batch_ext_fill fill, void * user_data) {
+    batch->fill      = fill;
+    batch->fill_data = user_data;
+}
+
+int32_t llama_batch_ext_add_embd_later(llama_batch_ext * batch, llama_seq_id seq_id, int32_t n_tokens) {
+    if (n_tokens <= 0 || (batch->n_embd && batch->n_embd != batch->n_embd_inp)) {
         return -2;
     }
     if (seq_id < 0 || seq_id >= batch->n_seq_max) {
@@ -1628,7 +1657,7 @@ int32_t llama_batch_ext_add_embd_tensor(llama_batch_ext * batch, llama_seq_id se
 
     if (!batch->embd_buf) {
         ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
-        ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, src->ne[0], batch->n_tokens_max);
+        ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, batch->n_embd_inp, batch->n_tokens_max);
         auto * dev = batch->embd_dev;
         auto * buft = dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_META
                 ? ggml_backend_dev_buffer_type(dev) : ggml_backend_cpu_buffer_type();
@@ -1654,7 +1683,6 @@ int32_t llama_batch_ext_add_embd_tensor(llama_batch_ext * batch, llama_seq_id se
         batch->embd_tensor = dst;
         batch->n_embd = batch->n_embd_inp;
     }
-    copy_embd_rows(src, offset, batch->embd_tensor, first, n_tokens);
     for (int32_t i = 0; i < n_tokens; ++i) {
         const int32_t idx = batch->add_token(seq_id);
         batch->tokens[idx].has_embd = true;
