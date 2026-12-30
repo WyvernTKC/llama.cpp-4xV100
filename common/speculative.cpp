@@ -2969,8 +2969,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
-            batch.clear();
-
             // pair each token with the tgt embedding shifted right by one position, and
             // the first token of each sequence with the pending embedding from a previous run
             // assumes that the tokens in the batch are sequential for each sequence
@@ -2980,7 +2978,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // on the devices the rows of the target batch are only named, and the target need not be done yet
             const float * h_tgt = states_dev ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
 
-            for (int k = 0; k < n_tokens; ++k) {
+            auto add_row = [&](int k) {
                 const auto & t = batch_in.tokens[k];
 
                 const llama_seq_id seq_id = t.seq_id;
@@ -3005,6 +3003,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 } else {
                     batch.set_embd_state(idx, { h_tgt + (size_t) (k - 1) * n_embd, 1, (size_t) n_embd });
                 }
+            };
+
+            // the MTP graphs take token ids or embeddings, so an image between text makes several batches
+            std::vector<int> run_beg;
+            for (int k = 0; k < n_tokens; ++k) {
+                if (k == 0 || (batch_in.tokens[k].id == LLAMA_TOKEN_NULL) != (batch_in.tokens[k - 1].id == LLAMA_TOKEN_NULL)) {
+                    run_beg.push_back(k);
+                }
+            }
+            run_beg.push_back(n_tokens);
+            const size_t n_runs = run_beg.size() - 1;
+
+            auto fill_run = [&](size_t i_run) {
+                batch.clear();
+                for (int k = run_beg[i_run]; k < run_beg[i_run + 1]; ++k) {
+                    add_row(k);
+                }
+            };
+            if (n_runs == 1) {
+                fill_run(0);
             }
 
             auto * mem_dft = llama_get_memory(ctx_dft);
@@ -3022,11 +3040,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
 
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-                if (rc != 0) {
-                    SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
-                            head, (int) rc, (int) batch_in.tokens[0].pos[0]);
-                    ok = false;
+                for (size_t i_run = 0; i_run < n_runs && ok; ++i_run) {
+                    if (n_runs > 1) {
+                        fill_run(i_run);
+                    }
+                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                    if (rc != 0) {
+                        SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
+                                head, (int) rc, (int) batch_in.tokens[run_beg[i_run]].pos[0]);
+                        ok = false;
+                    }
+                }
+                if (!ok) {
                     break;
                 }
             }

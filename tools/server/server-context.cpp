@@ -1642,7 +1642,7 @@ private:
     // write the checkpoint 4 tokens before the end of a prompt from the recurrent rollback snapshot, see create_checkpoint_tail()
     bool ckpt_tail_snap = false;
 
-    // the target takes batches with both tokens and embeddings, see can_mix_media()
+    // the target takes batches with both tokens and embeddings and the drafter can follow them, see can_mix_media()
     bool mixed_media_arch = false;
 
     // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
@@ -2191,7 +2191,12 @@ private:
         {
             char arch[64] = {};
             llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
-            mixed_media_arch = llama_arch_supports_mixed_batch(llama_arch_from_string(arch));
+            // of the drafters only MTP follows such a batch, the n-gram types do not read it
+            const auto & types = params_base.speculative.types;
+            const bool spec_mixed = std::all_of(types.begin(), types.end(), [](common_speculative_type t) {
+                return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t >= COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
+            });
+            mixed_media_arch = spec_mixed && llama_arch_supports_mixed_batch(llama_arch_from_string(arch));
         }
 
         // LLAMA_CKPT_TAIL_SNAP=0: decode the last 4 prompt tokens in their own batch for their checkpoint, as upstream
@@ -6021,7 +6026,7 @@ private:
     }
 
     bool can_mix_media(const server_slot & slot, size_t idx) const {
-        if (mixed_media_level() <= 0 || !mixed_media_arch || slot.spec || slot.task->type != SERVER_TASK_TYPE_COMPLETION || !slot.can_split() ||
+        if (mixed_media_level() <= 0 || !mixed_media_arch || slot.task->type != SERVER_TASK_TYPE_COMPLETION || !slot.can_split() ||
                 slot.n_tokens_split >= 0 || slot.task->n_tokens_shared > 0 || lora_all_alora(slot.lora)) {
             return false;
         }
