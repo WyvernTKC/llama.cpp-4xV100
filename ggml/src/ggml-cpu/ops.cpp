@@ -12306,6 +12306,11 @@ void ggml_compute_forward_page_top_k(
 
     const float * pm = (const float *) pmask->data;
 
+    // chunk lists: src[4], if set, keeps the lists for later graphs, one row per head. With -2 as the last extra chunk the
+    //   kept lists are the result and nothing is picked
+    const ggml_tensor * kept = chunks ? dst->src[4] : nullptr;
+    const bool use_kept = kept && ((const int32_t *) dst->src[3]->data)[ggml_nelements(dst->src[3]) - 1] == -2;
+
     // chunk lists: the extra chunks, ascending, -1 skipped
     std::vector<int32_t> extra;
     if (chunks) {
@@ -12331,6 +12336,14 @@ void ggml_compute_forward_page_top_k(
     std::vector<int32_t> idx(n_page);
 
     for (int64_t k = params->ith; k < n_kv_h; k += params->nth) {
+        int32_t * kept_row = kept ? (int32_t *) ((char *) kept->data + k*n_gqa*kept->nb[1]) : nullptr;
+        if (use_kept) {
+            for (int64_t h = k*n_gqa; h < (k + 1)*n_gqa; ++h) {
+                int32_t * out = (int32_t *) ((char *) dst->data + h*dst->nb[1]);
+                std::fill(std::copy(kept_row, kept_row + 1 + kept_row[0], out), out + dst->ne[0], -1);
+            }
+            continue;
+        }
         std::fill(g.begin(), g.end(), -INFINITY);
         for (int64_t h = k*n_gqa; h < (k + 1)*n_gqa; ++h) {
             const float * qh = (const float *) ((const char *) q->data + h*q->nb[1]);
@@ -12382,6 +12395,10 @@ void ggml_compute_forward_page_top_k(
                 }
             }
             std::sort(list.begin(), list.end());
+            if (kept) {
+                kept_row[0] = (int32_t) list.size();
+                std::copy(list.begin(), list.end(), kept_row + 1);
+            }
         }
         for (int64_t h = k*n_gqa; h < (k + 1)*n_gqa; ++h) {
             int32_t * out = (int32_t *) ((char *) dst->data + h*dst->nb[1]);

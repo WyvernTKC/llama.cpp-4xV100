@@ -487,6 +487,7 @@ public:
     ggml_tensor * sp_chunks_ex = nullptr; // I32 [8] FUSED=3: the 32-cell chunks of page 0 and the window, ascending, -1 padded
     ggml_tensor * sp_upd       = nullptr; // I32 [n_batch/64 + 2] pages whose statistics are refreshed
     ggml_tensor * sp_upd64     = nullptr; // I64 same
+    bool          sp_keep      = false; // the chunk lists are kept for the next tokens, see llama_sparse_pages_reuse()
     int           sp_budget    = 0;
     int           sp_score     = 0;
     int           sp_fused     = 3;
@@ -1630,6 +1631,7 @@ struct llm_graph_context {
                     ggml_tensor * k,
                     ggml_tensor * kq_mask,
                     ggml_tensor * ps,
+                    ggml_tensor * pl,
                           float   kq_scale,
                             int   il,
                     ggml_tensor ** chunk_list) const;

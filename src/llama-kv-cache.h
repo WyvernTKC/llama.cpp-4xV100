@@ -236,6 +236,8 @@ public:
 
     // page statistics of layer il, nullptr when not allocated
     ggml_tensor * get_ps(int32_t il) const;
+    // the last chunk lists of layer il, nullptr when not allocated
+    ggml_tensor * get_pl(int32_t il) const;
 
     // page-sparse decode indexes pages by cell, so it needs the used cells to hold sequence 0 alone in position order
     //   (appended by ubatches, removed from the tail); sparse_track checks a ubatch before it is applied, the other
@@ -245,6 +247,9 @@ public:
     bool sparse_ordered() const { return sp_ordered; }
     bool sparse_dirty()   const { return sp_dirty; }
     void sparse_set_dirty(bool dirty) { sp_dirty = dirty; }
+    // true if the token at this cell can take the kept chunk lists: it follows the token that last used them, the window is
+    //   the same and fewer than n_max tokens used them. Call once per single-token graph with page selection
+    bool sparse_reuse_picks(int64_t cell, int32_t n_top, int32_t n_max);
     void sparse_track(const slot_info & sinfo, const llama_ubatch & ubatch);
 
     // store k_cur and v_cur in the cache based on the provided head location
@@ -370,6 +375,7 @@ private:
 
         // page statistics for page-sparse decode (LLAMA_SPARSE_DECODE_STATS): [mean, var, max, min] of K per page of 64 cells
         ggml_tensor * ps = nullptr; // [4*n_embd_head_k, n_head_kv, kv_size/64]
+        ggml_tensor * pl = nullptr; // [2*(kv_size/64) + 1, n_head] I32, see get_pl()
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -380,6 +386,8 @@ private:
     // page-sparse decode, see sparse_ordered()
     bool sp_ordered = true;
     bool sp_dirty   = false;
+    // the token that last used the kept chunk lists, see sparse_reuse_picks()
+    struct { int64_t cell = -1; int32_t n_top = 0; int32_t age = 0; } sp_picks;
     // every used cell i holds position i, in all planes of M-RoPE. Tracked like sp_ordered, for any sequences
     bool cells_linear = true;
     void sparse_rescan();
@@ -563,6 +571,7 @@ public:
 
     // page statistics of layer il, nullptr when not allocated
     ggml_tensor * get_ps(int32_t il) const;
+    ggml_tensor * get_pl(int32_t il) const;
 
     // page-sparse decode, see llama_kv_cache::sparse_ordered(); refreshed/stale: the graph being set up refreshes
     //   every page / could not refresh the pages of its cells
@@ -571,6 +580,7 @@ public:
     bool sparse_dirty() const;
     void sparse_refreshed() const;
     void sparse_stale() const;
+    bool sparse_reuse_picks(int32_t n_top, int32_t n_max) const;
     // the first cell of the current ubatch and one past its last
     std::pair<uint32_t, uint32_t> sparse_cells() const;
 

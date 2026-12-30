@@ -1153,6 +1153,13 @@ static int llama_sparse_pages_fused() {
     return f;
 }
 
+// LLAMA_SPARSE_DECODE_REUSE=<n>: FUSED=3 picks the pages for every n-th token, the tokens between take the same pages
+//   (default 1). Set it before the context is created.
+static int llama_sparse_pages_reuse() {
+    const char * e = getenv("LLAMA_SPARSE_DECODE_REUSE");
+    return e ? std::max(1, atoi(e)) : 1;
+}
+
 static int llama_sparse_pages_score() {
     const char * e = getenv("LLAMA_SPARSE_DECODE_SCORE");
     if (!e || strcmp(e, "mv") == 0) {
@@ -1252,6 +1259,11 @@ void llm_graph_input_attn_kv::set_input_sparse(const llama_ubatch * ubatch) {
             for (int64_t c = std::max<int64_t>(2, 2*win_blk); c <= pos/32; ++c) {
                 GGML_ASSERT(j < (int64_t) ex.size());
                 ex[j++] = (int32_t) c;
+            }
+            // -2 at the end: the lists of the last token are kept
+            if (sp_keep && mctx->sparse_reuse_picks((sp_budget - 80)/64, llama_sparse_pages_reuse())) {
+                GGML_ASSERT(j < (int64_t) ex.size());
+                ex.back() = -2;
             }
             ggml_backend_tensor_set(sp_chunks_ex, ex.data(), 0, ggml_nbytes(sp_chunks_ex));
         }
@@ -4524,7 +4536,7 @@ ggml_tensor * llm_graph_context::build_attn(
     //   of the ubatch, not the longer one the graph may be built for (see can_reuse_sparse)
     if (inp->sp_budget > 0 && ps && !mask_in && !kv_rows && cparams.flash_attn && !cparams.training && q->ne[2] == 1 && mask->type == GGML_TYPE_F16 &&
             k->ne[3] == 1 && k->ne[2] % 64 == 0 && mctx_cur->get_n_kv_used() >= llama_sparse_pages_min_ctx()) {
-        std::tie(mask, n_kv_max) = build_sparse_pages(inp, q, k, mask, ps, kq_scale, il, &chunk_list);
+        std::tie(mask, n_kv_max) = build_sparse_pages(inp, q, k, mask, ps, mctx_cur->get_pl(il), kq_scale, il, &chunk_list);
     }
 
     ggml_tensor * cur = build_attn_mha(q, k, v, mask, kv_rows, kq_b, nullptr, sinks, v_mla, n_kv_max, kq_scale, il,
@@ -4876,6 +4888,7 @@ std::pair<ggml_tensor *, int64_t> llm_graph_context::build_sparse_pages(
         ggml_tensor * k,
         ggml_tensor * kq_mask,
         ggml_tensor * ps,
+        ggml_tensor * pl,
               float   kq_scale,
                 int   il,
         ggml_tensor ** chunk_list) const {
@@ -4925,6 +4938,10 @@ std::pair<ggml_tensor *, int64_t> llm_graph_context::build_sparse_pages(
 
         ggml_tensor * list = ggml_page_top_k_chunks(ctx0, q2, stats, inp->sp_page_mask, inp->sp_chunks_ex, n_top, kq_scale);
         ggml_page_top_k_set_score(list, st_score);
+        if (pl) {
+            list->src[4] = pl; // the op writes its lists there too, or takes them from there (the -2 of set_input_sparse)
+            inp->sp_keep = true;
+        }
         cb(list, "sp_chunks", il);
 
         *chunk_list = ggml_reshape_3d(ctx0, list, list->ne[0], n_head, 1);

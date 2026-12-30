@@ -1353,13 +1353,14 @@ struct test_page_top_k : public test_case {
     const float   mval;     // their mask value: -inf, or -1e30 as llama-graph sets it
     const bool    chunks;   // ggml_page_top_k_chunks with the extra chunks of extra_chunks()
     const bool    mv;       // GGML_PAGE_SCORE_MV on the [mean, var] half of the statistics, else quest on [max, min]
+    const bool    kept;     // the output takes the lists that a pick before it kept, its own q must not matter
 
     ggml_tensor * qkv_t = nullptr;
     ggml_tensor * ps_t  = nullptr;
     ggml_tensor * pm_t  = nullptr;
 
     std::string vars() override {
-        return VARS_TO_STR10(type, d, n_kv_h, n_gqa, n_page, n_top, n_masked, mval, chunks, mv);
+        return VARS_TO_STR11(type, d, n_kv_h, n_gqa, n_page, n_top, n_masked, mval, chunks, mv, kept);
     }
 
     // page 0, single chunks of three pages that may or may not be picked, the masked last pages as a window, -1 padding
@@ -1525,8 +1526,9 @@ struct test_page_top_k : public test_case {
     }
 
     test_page_top_k(ggml_type type = GGML_TYPE_F16, int64_t d = 128, int64_t n_kv_h = 4, int64_t n_gqa = 8, int64_t n_page = 2048,
-            int64_t n_top = 430, int64_t n_masked = 3, float mval = -INFINITY, bool chunks = false, bool mv = false)
-        : type(type), d(d), n_kv_h(n_kv_h), n_gqa(n_gqa), n_page(n_page), n_top(n_top), n_masked(n_masked), mval(mval), chunks(chunks), mv(mv) {
+            int64_t n_top = 430, int64_t n_masked = 3, float mval = -INFINITY, bool chunks = false, bool mv = false, bool kept = false)
+        : type(type), d(d), n_kv_h(n_kv_h), n_gqa(n_gqa), n_page(n_page), n_top(n_top), n_masked(n_masked), mval(mval), chunks(chunks), mv(mv), kept(kept) {
+        GGML_ASSERT(!kept || chunks);
         GGML_ASSERT(!chunks || (n_masked >= 3 && n_top <= n_page - n_masked && n_page >= 40));
     }
 
@@ -1556,6 +1558,19 @@ struct test_page_top_k : public test_case {
         if (mv) {
             ggml_page_top_k_set_score(out, GGML_PAGE_SCORE_MV);
         }
+        if (kept) {
+            ggml_tensor * lists = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2*n_page + 1 + extra_chunks().size(), n_kv_h*n_gqa);
+            ggml_set_name(lists, "lists");
+            ggml_tensor * first = out;
+            first->src[4] = lists;
+            ggml_tensor * ex = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, extra_chunks().size());
+            ggml_set_name(ex, "extra_kept");
+            ggml_tensor * q2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, n_kv_h*n_gqa);
+            ggml_set_name(q2, "q2");
+            out = ggml_page_top_k_chunks(ctx, q2, stats, pm_t, ex, n_top, 1.0f/sqrtf((float) d));
+            out->src[4] = lists;
+            out->src[5] = first; // not read by the op, runs the first pick before it
+        }
         ggml_set_name(out, "out");
 
         return out;
@@ -1569,9 +1584,15 @@ struct test_page_top_k : public test_case {
                     m[p == 0 ? 0 : n_page - p] = mval;
                 }
                 ggml_backend_tensor_set(t, m.data(), 0, n_page*sizeof(float));
-            } else if (strcmp(t->name, "extra") == 0) {
-                const std::vector<int32_t> e = extra_chunks();
+            } else if (strcmp(t->name, "extra") == 0 || strcmp(t->name, "extra_kept") == 0) {
+                std::vector<int32_t> e = extra_chunks();
+                if (strcmp(t->name, "extra_kept") == 0) {
+                    e.back() = -2;
+                }
                 ggml_backend_tensor_set(t, e.data(), 0, e.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "lists") == 0) {
+                const std::vector<int32_t> none(ggml_nelements(t), 0);
+                ggml_backend_tensor_set(t, none.data(), 0, ggml_nbytes(t));
             } else if (strcmp(t->name, "qkv") == 0) {
                 init_tensor_uniform(t, -4.0f, 4.0f);
             } else {
@@ -3890,6 +3911,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_page_top_k(type, 256, 2, 8, 2048, 127, 3, -1e30f, true, true));
         test_cases.emplace_back(new test_page_top_k(type, 128, 2, 24, 2048, 430, 3, -1e30f, true, true));
         test_cases.emplace_back(new test_page_top_k(type, 128, 2, 8, 12000, 3000, 4, -INFINITY, true, true));
+        // lists kept from the pick before
+        test_cases.emplace_back(new test_page_top_k(type, 256, 2, 8, 2048, 64, 3, -1e30f, true, true, true));
+        test_cases.emplace_back(new test_page_top_k(type, 256, 1, 4, 1500, 64, 3, -1e30f, true, true, true));
+        test_cases.emplace_back(new test_page_top_k(type, 128, 4, 8, 2048, 700, 3, -1e30f, true, false, true));
         test_cases.emplace_back(new test_page_top_k(type, 64, 1, 40, 41, 1, 3, -INFINITY, true, true));
     }
 

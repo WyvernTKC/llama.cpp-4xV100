@@ -14,6 +14,7 @@
 #define PAGE_TOP_K_SELECT_SIZE  1024
 #define PAGE_TOP_K_LSE_PAD(n)   (((n) + 3) & ~3)
 #define PAGE_TOP_K_MAX_EXTRA    256
+#define PAGE_TOP_K_KEEP         (-2)  // as the last extra chunk: take the lists kept from the last pick
 
 template <typename TS>
 static __device__ __forceinline__ float2 page_top_k_load2(const TS * x);
@@ -33,8 +34,8 @@ __device__ __forceinline__ float2 page_top_k_load2<float>(const float * x) {
 template <typename TS, bool mv>
 static __global__ void page_top_k_score_kernel(
         const float * q, const TS * stats, const float * pmask, float * sc, float2 * part,
-        const int d, const int n_gqa, const int n_page,
-        const int64_t sq1, const int64_t ss1, const int64_t ss2, const float scale) {
+        const int d, const int n_gqa, const int n_page, const int n_pb,
+        const int64_t sq1, const int64_t ss1, const int64_t ss2, const float scale, const int32_t * keep) {
     ggml_cuda_pdl_lc();
 
     extern __shared__ float qs[]; // [PAGE_TOP_K_GQA_CHUNK, d]
@@ -43,9 +44,14 @@ static __global__ void page_top_k_score_kernel(
     const int k    = blockIdx.y;
     const int warp = threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
-    const int p1   = min(n_page, (int) (blockIdx.x + 1)*PAGE_TOP_K_SCORE_PAGES);
+    const int p0   = (int) blockIdx.x*n_pb;
+    const int p1   = min(n_page, p0 + n_pb);
 
     ggml_cuda_pdl_sync();
+
+    if (keep && *keep == PAGE_TOP_K_KEEP) {
+        return;
+    }
 
     for (int g0 = 0; g0 < n_gqa; g0 += PAGE_TOP_K_GQA_CHUNK) {
         const int ng = min(PAGE_TOP_K_GQA_CHUNK, n_gqa - g0);
@@ -58,7 +64,7 @@ static __global__ void page_top_k_score_kernel(
         }
         __syncthreads();
 
-        for (int p = blockIdx.x*PAGE_TOP_K_SCORE_PAGES + warp; p < p1; p += PAGE_TOP_K_SCORE_WARPS) {
+        for (int p = p0 + warp; p < p1; p += PAGE_TOP_K_SCORE_WARPS) {
             const TS * st = stats + p*ss1 + k*ss2;
 
             float acc[PAGE_TOP_K_GQA_CHUNK];
@@ -91,7 +97,7 @@ static __global__ void page_top_k_score_kernel(
                     const float s = warp_reduce_sum(acc[g]);
                     if (lane == 0) {
                         sc[((int64_t) k*n_gqa + g0 + g)*n_page + p] = s + pm;
-                        sb[g][p - blockIdx.x*PAGE_TOP_K_SCORE_PAGES] = s + pm;
+                        sb[g][p - p0] = s + pm;
                     }
                 }
             }
@@ -99,7 +105,7 @@ static __global__ void page_top_k_score_kernel(
 
         // per head of this pass: max and sum of exp over the block's pages
         __syncthreads();
-        const int np = p1 - (int) blockIdx.x*PAGE_TOP_K_SCORE_PAGES;
+        const int np = p1 - p0;
         for (int g = warp; g < ng; g += PAGE_TOP_K_SCORE_WARPS) {
             const float v = lane < np ? sb[g][lane] : -INFINITY;
             const float m = warp_reduce_max(v);
@@ -160,7 +166,7 @@ static __device__ __forceinline__ int page_top_k_block_scan(int x, int * red, in
 static __global__ void __launch_bounds__(PAGE_TOP_K_SELECT_SIZE) page_top_k_select_kernel(
         const float * sc, const float2 * part, const int n_bx, float * gs_global, int32_t * dst, const int n_gqa, const int n_page,
         const int n_top, const int64_t sd1,
-        const int32_t * extra, const int n_extra_in, const bool chunks) {
+        const int32_t * extra, const int n_extra_in, const bool chunks, int32_t * kept, const int64_t sk1) {
     ggml_cuda_pdl_lc();
 
     extern __shared__ float smem[]; // lse [n_gqa padded to 4], then the group scores [n_page] unless gs_global
@@ -188,6 +194,19 @@ static __global__ void __launch_bounds__(PAGE_TOP_K_SELECT_SIZE) page_top_k_sele
     const float * sk = sc + (int64_t) k*n_gqa*n_page;
 
     ggml_cuda_pdl_sync();
+
+    if (kept && extra[n_extra_in - 1] == PAGE_TOP_K_KEEP) {
+        // the heads of a KV head have the same list
+        const int32_t * src = kept + (int64_t) k*n_gqa*sk1;
+        const int n = src[0];
+        for (int i = tid; i <= n; i += nt) {
+            const int32_t c = src[i];
+            for (int g = 0; g < n_gqa; ++g) {
+                dst[(int64_t) (k*n_gqa + g)*sd1 + i] = c;
+            }
+        }
+        return;
+    }
 
     // per-head log-sum-exp from the score blocks' partial max and sum of exp, one warp per head
     for (int g = warp; g < n_gqa; g += nw) {
@@ -380,6 +399,10 @@ static __global__ void __launch_bounds__(PAGE_TOP_K_SELECT_SIZE) page_top_k_sele
                 row[o]     = 2*p;
                 row[o + 1] = 2*p + 1;
             }
+            if (kept) {
+                kept[(int64_t) k*n_gqa*sk1 + o]     = 2*p;
+                kept[(int64_t) k*n_gqa*sk1 + o + 1] = 2*p + 1;
+            }
             pos++;
         }
     }
@@ -388,9 +411,15 @@ static __global__ void __launch_bounds__(PAGE_TOP_K_SELECT_SIZE) page_top_k_sele
         for (int g = 0; g < n_gqa; ++g) {
             dst[(int64_t) (k*n_gqa + g)*sd1 + o] = ex[tid];
         }
+        if (kept) {
+            kept[(int64_t) k*n_gqa*sk1 + o] = ex[tid];
+        }
     }
     for (int g = tid; g < n_gqa; g += nt) {
         dst[(int64_t) (k*n_gqa + g)*sd1] = 2*n_top + n_kept;
+    }
+    if (kept && tid == 0) {
+        kept[(int64_t) k*n_gqa*sk1] = 2*n_top + n_kept;
     }
 }
 
@@ -421,13 +450,29 @@ static void page_top_k_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const bool chunks = ggml_get_op_params_i32(dst, 2) != 0;
     const bool mv     = ggml_get_op_params_i32(dst, 3) == GGML_PAGE_SCORE_MV;
     const ggml_tensor * extra = chunks ? dst->src[3] : nullptr;
+    // the lists of the last pick, i32 [at least n, at least n_head]
+    const ggml_tensor * kept  = chunks ? dst->src[4] : nullptr;
+    GGML_ASSERT(!kept || (kept->type == GGML_TYPE_I32 && kept->ne[0] >= 2*(int64_t) n_top + ggml_nelements(extra) + 1 && kept->ne[1] >= n_head));
 
     const bool gs_smem = PAGE_TOP_K_LSE_PAD(n_gqa) + n_page <= PAGE_TOP_K_SMEM_FLOATS;
 
     ggml_cuda_pool_alloc<float> sc(ctx.pool(), (size_t) n_kv_h*n_gqa*n_page);
     ggml_cuda_pool_alloc<float> gs(ctx.pool(), gs_smem ? 1 : (size_t) n_kv_h*n_page);
 
-    const int n_bx = (n_page + PAGE_TOP_K_SCORE_PAGES - 1)/PAGE_TOP_K_SCORE_PAGES;
+    // the pass over the pages of a warp is a chain of dependent loads: with few pages one per warp keeps all SMs busy,
+    //   from about four blocks per SM on more blocks only add their loads of q
+    static const int n_pb_env = [] {
+        const char * env = getenv("GGML_CUDA_PAGE_TOP_K_PAGES");
+        return env ? std::max(1, std::min(PAGE_TOP_K_SCORE_PAGES, atoi(env))) : 0;
+    }();
+    int n_pb = PAGE_TOP_K_SCORE_WARPS;
+    while (n_pb < PAGE_TOP_K_SCORE_PAGES && (int64_t) n_page*n_kv_h > (int64_t) n_pb*320) {
+        n_pb *= 2;
+    }
+    if (n_pb_env > 0) {
+        n_pb = n_pb_env;
+    }
+    const int n_bx = (n_page + n_pb - 1)/n_pb;
     ggml_cuda_pool_alloc<float2> part(ctx.pool(), (size_t) n_kv_h*n_gqa*n_bx);
 
     const dim3 score_grid(n_bx, n_kv_h, 1);
@@ -436,15 +481,16 @@ static void page_top_k_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     auto * score_kernel = mv ? &page_top_k_score_kernel<TS, true> : &page_top_k_score_kernel<TS, false>;
     ggml_cuda_kernel_launch(score_kernel, score_params,
             (const float *) q->data, (const TS *) stats->data, (const float *) pmask->data, sc.get(), part.get(),
-            d, n_gqa, n_page, (int64_t) (q->nb[1]/sizeof(float)), (int64_t) (stats->nb[1]/sizeof(TS)), (int64_t) (stats->nb[2]/sizeof(TS)),
-            scale);
+            d, n_gqa, n_page, n_pb, (int64_t) (q->nb[1]/sizeof(float)), (int64_t) (stats->nb[1]/sizeof(TS)), (int64_t) (stats->nb[2]/sizeof(TS)),
+            scale, kept ? (const int32_t *) extra->data + ggml_nelements(extra) - 1 : nullptr);
 
     const ggml_cuda_kernel_launch_params select_params(dim3(n_kv_h, 1, 1), dim3(PAGE_TOP_K_SELECT_SIZE, 1, 1),
             (size_t) (PAGE_TOP_K_LSE_PAD(n_gqa) + (gs_smem ? n_page : 0))*sizeof(float), ctx.stream());
     ggml_cuda_kernel_launch(page_top_k_select_kernel, select_params,
             (const float *) sc.get(), (const float2 *) part.get(), n_bx, gs_smem ? nullptr : gs.get(), (int32_t *) dst->data, n_gqa, n_page, n_top,
             (int64_t) (dst->nb[1]/sizeof(int32_t)),
-            extra ? (const int32_t *) extra->data : nullptr, extra ? (int) ggml_nelements(extra) : 0, chunks);
+            extra ? (const int32_t *) extra->data : nullptr, extra ? (int) ggml_nelements(extra) : 0, chunks,
+            kept ? (int32_t *) kept->data : nullptr, kept ? (int64_t) (kept->nb[1]/sizeof(int32_t)) : (int64_t) 0);
 }
 
 void ggml_cuda_op_page_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

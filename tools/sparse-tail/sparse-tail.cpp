@@ -34,6 +34,7 @@ struct tail_config {
     std::string score;
     int         budget = 0;
     std::string fused;
+    std::string reuse = "1"; // score:budget:f3:r<n> sets LLAMA_SPARSE_DECODE_REUSE
 };
 
 struct dump_state {
@@ -176,6 +177,7 @@ int main(int argc, char ** argv) {
             tc.score  = p[0];
             tc.budget = std::stoi(p[1]);
             if (p.size() > 2) {
+                if (p.size() > 3) { tc.reuse = p[3].substr(1); }
                 if (p[2] != "f0" && p[2] != "f1" && p[2] != "f2" && p[2] != "f3") { fprintf(stderr, "bad config %s\n", c.c_str()); return 1; }
                 tc.fused = p[2].substr(1);
             }
@@ -254,6 +256,7 @@ int main(int argc, char ** argv) {
         if (c.budget > 0) {
             setenv("LLAMA_SPARSE_DECODE", std::to_string(c.budget).c_str(), 1);
             setenv("LLAMA_SPARSE_DECODE_SCORE", c.score.c_str(), 1);
+            setenv("LLAMA_SPARSE_DECODE_REUSE", c.reuse.c_str(), 1);
             if (!c.fused.empty()) {
                 setenv("LLAMA_SPARSE_DECODE_FUSED", c.fused.c_str(), 1);
             }
@@ -323,6 +326,7 @@ int main(int argc, char ** argv) {
             if (c.budget > 0) {
                 setenv("LLAMA_SPARSE_DECODE", std::to_string(c.budget).c_str(), 1);
                 setenv("LLAMA_SPARSE_DECODE_SCORE", c.score.c_str(), 1);
+                setenv("LLAMA_SPARSE_DECODE_REUSE", c.reuse.c_str(), 1);
                 if (!c.fused.empty()) {
                     setenv("LLAMA_SPARSE_DECODE_FUSED", c.fused.c_str(), 1);
                 }
@@ -395,6 +399,7 @@ int main(int argc, char ** argv) {
             if (c.budget > 0) {
                 setenv("LLAMA_SPARSE_DECODE", std::to_string(c.budget).c_str(), 1);
                 setenv("LLAMA_SPARSE_DECODE_SCORE", c.score.c_str(), 1);
+                setenv("LLAMA_SPARSE_DECODE_REUSE", c.reuse.c_str(), 1);
                 if (!c.fused.empty()) {
                     setenv("LLAMA_SPARSE_DECODE_FUSED", c.fused.c_str(), 1);
                 }
@@ -502,6 +507,7 @@ int main(int argc, char ** argv) {
             if (c.budget > 0) {
                 setenv("LLAMA_SPARSE_DECODE", std::to_string(c.budget).c_str(), 1);
                 setenv("LLAMA_SPARSE_DECODE_SCORE", c.score.c_str(), 1);
+                setenv("LLAMA_SPARSE_DECODE_REUSE", c.reuse.c_str(), 1);
                 if (!c.fused.empty()) {
                     setenv("LLAMA_SPARSE_DECODE_FUSED", c.fused.c_str(), 1);
                 }

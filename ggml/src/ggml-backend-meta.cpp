@@ -3555,9 +3555,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_derive_split_state
             // page selection: q [d, n_head] split by head (dim 1), the stats view [2d, n_page, n_kv_h] split by kv head
             //   (dim 2), or mirrored and cut to the kv heads of the device's q heads by
             //   ggml_backend_meta_buffer_init_tensor_impl; the page mask and the extra chunks replicated. One row per q head.
+            //   The kept lists (src[4]) are whole on every device, which keeps the lists of its own heads in the first rows.
             case GGML_OP_PAGE_TOP_K: {
                 GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
                 GGML_ASSERT(tensor->src[3] == nullptr || src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                GGML_ASSERT(tensor->src[4] == nullptr || src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
                 if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
                     GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
                     split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};

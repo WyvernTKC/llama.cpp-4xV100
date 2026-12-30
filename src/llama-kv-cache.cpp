@@ -125,7 +125,7 @@ llama_kv_cache::llama_kv_cache(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t((2u*(1 + n_stream) + 1)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t((2u*(1 + n_stream) + 2)*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -285,10 +285,18 @@ llama_kv_cache::llama_kv_cache(
             ps = ggml_new_tensor_3d(ctx, type_ps, 4*hparams.n_embd_head_k(il), hparams.n_head_kv(il), kv_size/64);
             ggml_format_name(ps, "cache_%sps_l%d", name_tag, il);
         }
+        // the last chunk list per q head, for LLAMA_SPARSE_DECODE_REUSE. Whole on every device of -sm tensor: a device
+        //   keeps the lists of its own heads in the first rows
+        ggml_tensor * pl = nullptr;
+        if (ps && getenv("LLAMA_SPARSE_DECODE_REUSE")) {
+            pl = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2*(kv_size/64) + 1, hparams.n_head(il));
+            ggml_format_name(pl, "cache_%spl_l%d", name_tag, il);
+        }
 
         map_layer_ids[il] = layers.size();
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream });
+        layers.back().pl = pl;
         layers.back().ps = ps; // by name: a field added before it must not take its place
     }
 
@@ -681,6 +689,7 @@ void llama_kv_cache::clear(bool data) {
     // an empty cache: every page gets its statistics again as it fills
     sp_ordered = n_stream == 1;
     sp_dirty   = false;
+    sp_picks   = {};
 
     cells_linear = n_stream == 1;
     kpool_n_keys = 0;
@@ -1018,7 +1027,18 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
     sparse_rescan();
 }
 
+bool llama_kv_cache::sparse_reuse_picks(int64_t cell, int32_t n_top, int32_t n_max) {
+    auto & l = sp_picks;
+    // the window of recent cells is part of the lists: they hold until it takes a new chunk of 32 cells or drops a page
+    const bool same = l.cell >= 0 && cell == l.cell + 1 && cell/32 == l.cell/32 && (cell - 63)/64 == (l.cell - 63)/64 && n_top == l.n_top;
+    l.age   = same && l.age + 1 < n_max ? l.age + 1 : 0;
+    l.cell  = cell;
+    l.n_top = n_top;
+    return l.age > 0;
+}
+
 void llama_kv_cache::sparse_rescan() {
+    sp_picks = {};
     kpool_n_keys = 0;
     kpool_n_next = -1;
     cells_linear = n_stream == 1;
@@ -1055,6 +1075,9 @@ void llama_kv_cache::sparse_rescan() {
 }
 
 void llama_kv_cache::sparse_track(const slot_info & sinfo, const llama_ubatch & ubatch) {
+    if (ubatch.n_tokens != 1) {
+        sp_picks = {};
+    }
     // cells that were removed leave no trace: an empty cache is linear again
     cells_linear = n_stream == 1 && sinfo.n_stream() == 1 && sinfo.size() == ubatch.n_tokens &&
         (hparams.n_pos_per_embd() == 1 || ubatch.is_pos_2d()) && (cells_linear || v_cells[0].get_used() == 0);
@@ -1889,6 +1912,10 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
 ggml_tensor * llama_kv_cache::get_ps(int32_t il) const {
     return layers[map_layer_ids.at(il)].ps;
+}
+
+ggml_tensor * llama_kv_cache::get_pl(int32_t il) const {
+    return layers[map_layer_ids.at(il)].pl;
 }
 
 bool llama_kv_cache::sparse_has_stats() const {
@@ -4420,6 +4447,14 @@ ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) cons
 
 ggml_tensor * llama_kv_cache_context::get_ps(int32_t il) const {
     return kv->get_ps(il);
+}
+
+ggml_tensor * llama_kv_cache_context::get_pl(int32_t il) const {
+    return kv->get_pl(il);
+}
+
+bool llama_kv_cache_context::sparse_reuse_picks(int32_t n_top, int32_t n_max) const {
+    return kv->sparse_reuse_picks(sparse_cells().first, n_top, n_max);
 }
 
 bool llama_kv_cache_context::sparse_has_stats() const {
