@@ -2322,13 +2322,13 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         // the re-allocation may cause the split inputs to be moved to a different address
         // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
         //
-        // Except a meta backend at prefill. Nothing it has queued reads a buffer the re-allocation can move: its
-        //   non-weight inputs from host memory are copied after a wait for the devices (it has no events), its
-        //   async copies are weights only, and a device buffer that has to grow is freed with cudaFree, which
-        //   waits for the device. The wait only held the host while it could have built the next ubatch, with
-        //   the GPUs idle afterwards: at the second ubatch of every long prompt, whose KQ mask outgrows the layout
-        //   of the first, it was ~450 ms on Ornith at ubatch 4096. Decode keeps the wait. GGML_SCHED_REALLOC_SYNC=1
-        //   waits always.
+        // Except a meta backend at prefill. Nothing it has queued reads a tensor the re-allocation can move: its
+        //   non-weight inputs from host memory are copied after a wait for the devices (it has no events) and its
+        //   async copies are weights only. A buffer that has to grow is freed after a wait for all devices: cudaFree
+        //   waits for the device of the buffer only, but the others read it too (peer access in the allreduce).
+        //   Waiting always held the host while it could have built the next ubatch, with the GPUs idle afterwards: at
+        //   the second ubatch of every long prompt, whose KQ mask outgrows the layout of the first, it was ~450 ms on
+        //   Ornith at ubatch 4096. Decode keeps the wait. GGML_SCHED_REALLOC_SYNC=1 waits always.
         static const bool realloc_sync = getenv("GGML_SCHED_REALLOC_SYNC") != nullptr;
         const bool skip_meta = !realloc_sync && ggml_backend_sched_meta_prefill(sched);
         for (int i = 0; i < sched->n_backends; i++) {
@@ -2337,10 +2337,21 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             }
             ggml_backend_synchronize(sched->backends[i]);
         }
+        void (*wait)(void *) = [](void * user_data) {
+            auto * sched = (ggml_backend_sched_t) user_data;
+            for (int i = 0; i < sched->n_backends; i++) {
+                if (ggml_backend_is_meta(sched->backends[i])) {
+                    ggml_backend_synchronize(sched->backends[i]);
+                }
+            }
+        };
+        ggml_gallocr_set_free_callback(sched->galloc, skip_meta ? wait : nullptr, sched);
 
         const size_t size_prev = shared ? ggml_backend_sched_get_buffers_size(sched) : 0;
 
-        if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+        const bool reserved = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+        ggml_gallocr_set_free_callback(sched->galloc, nullptr, nullptr);
+        if (!reserved) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
         }

@@ -510,6 +510,8 @@ struct ggml_gallocr {
     struct ggml_gallocr_buf_pool * pool;
     struct vbuffer ** buffers; // [n_buffers], pool->buffers
     uint64_t alloc_gen; // pool->gen at the last ggml_gallocr_alloc_graph, UINT64_MAX if none
+    void (*free_callback)(void * user_data); // see ggml_gallocr_set_free_callback
+    void * free_callback_user_data;
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
 
@@ -617,6 +619,11 @@ bool ggml_gallocr_edges_changed(ggml_gallocr_t galloc) {
 
 bool ggml_gallocr_buf_pool_shared(ggml_gallocr_t galloc) {
     return galloc->pool->n_users > 1;
+}
+
+void ggml_gallocr_set_free_callback(ggml_gallocr_t galloc, void (*fn)(void * user_data), void * user_data) {
+    galloc->free_callback           = fn;
+    galloc->free_callback_user_data = user_data;
 }
 
 bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc) {
@@ -1076,6 +1083,9 @@ static bool ggml_gallocr_reserve_n_impl(
                 for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
                     prev_sizes[c] = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
                 }
+            }
+            if (galloc->free_callback != NULL && galloc->buffers[i] != NULL) {
+                galloc->free_callback(galloc->free_callback_user_data);
             }
             ggml_vbuffer_free(galloc->buffers[i]);
             galloc->buffers[i] = NULL;
