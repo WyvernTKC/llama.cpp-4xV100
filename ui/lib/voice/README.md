@@ -2,8 +2,9 @@
 
 Llama Voice, the voice input of Llama Chat, as a package: it records the microphone, shows its level as it goes, and
 turns speech into text through llama-server, live while the user speaks and once more over the whole recording when
-they stop. It also writes dictated text into a text field around what the user types. It has no UI and no
-dependencies; Llama UI (`@ggml-org/llama-ui/voice`) draws the voice parts. It lives in llama.cpp at `ui/lib/voice`.
+they stop. It also writes dictated text into a text field around what the user types, and holds spoken conversations
+with models that answer with speech. It has no UI and no dependencies; Llama UI (`@ggml-org/llama-ui/voice`) draws the
+voice parts. It lives in llama.cpp at `ui/lib/voice`.
 
 ## Use
 
@@ -37,8 +38,28 @@ textarea.oninput = dictation.edited;
 await dictation.finish(await session.stop());
 ```
 
+Hold a spoken conversation with a model that hears streamed audio and answers with speech (`voice_conversation` in
+llama-server's `GET /props`):
+
+```ts
+import { VoiceConversation } from "@ggml-org/llama-voice";
+
+const conversation = new VoiceConversation({
+  context: server,
+  voice: "female", // one of `voices` in GET /props, or left out
+  onReply: ({ id, text, spoken }) => show(id, text, spoken),
+  onEnd: (error) => console.error(error),
+});
+
+await conversation.start(); // asks for the microphone, from a click
+
+// later
+conversation.close();
+```
+
 In a Svelte app, `VoiceRecorder` from `@ggml-org/llama-voice/svelte` holds the same session as runes: `levels`,
-`liveText`, `quiet` and `status` for a component to show.
+`liveText`, `quiet` and `status` for a component to show. `LiveConversation` does the same for a conversation: `state`,
+`replies`, `levels`, `muted` and `error`.
 
 ## What is in it
 
@@ -48,6 +69,10 @@ In a Svelte app, `VoiceRecorder` from `@ggml-org/llama-voice/svelte` holds the s
   raises quiet speech for transcription and says when it stays too quiet.
 - **Transcription:** llama-server's realtime socket (`/v1/realtime`), with `/v1/audio/transcriptions` piece by piece
   when the socket is not there, and `transcribeClip` for a finished recording.
+- **Conversation:** `VoiceConversation` streams the microphone to `/v1/realtime`, with echo cancellation, and plays the
+  replies without gaps (`PcmPlayer`). A two-way model takes turns by itself; for any other a `TurnDetector` finds the
+  user's turns and asks for the answer at the pause. Talking over a reply, or `interrupt()`, stops it. The socket client
+  alone is `RealtimeConversation`.
 - **Dictation:** `createDictation` and the `DictationSpan` under it.
 - **Support:** whether the browser can record, and why not, in words for the user (`VOICE_MICROPHONE_MESSAGE`, in
   English).

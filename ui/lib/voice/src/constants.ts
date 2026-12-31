@@ -49,6 +49,16 @@ export const VOICE_MICROPHONE_CONSTRAINTS: MediaTrackConstraints = {
 };
 
 /**
+ * Microphone constraints of a voice conversation: replies play while the microphone is
+ * open, and without echo cancellation the model hears itself through the speakers.
+ */
+export const VOICE_CONVERSATION_CONSTRAINTS: MediaTrackConstraints = {
+	autoGainControl: true,
+	echoCancellation: true,
+	noiseSuppression: true
+};
+
+/**
  * How live text is cut into pieces for a model that transcribes per commit: at a pause
  * after speech, or at the next quiet moment once a piece is this long. Short pieces keep
  * the text close behind the speaker; the cut always falls between words.
@@ -98,12 +108,19 @@ export const VOICE_REALTIME_QUERY = {
 /** Realtime events this client sends and reads, see tools/server/README.md. */
 export const VOICE_REALTIME_EVENTS = {
 	APPEND: 'input_audio_buffer.append',
+	AUDIO_DELTA: 'response.output_audio.delta',
 	COMMIT: 'input_audio_buffer.commit',
 	COMPLETED: 'conversation.item.input_audio_transcription.completed',
 	DELTA: 'conversation.item.input_audio_transcription.delta',
 	ERROR: 'error',
+	RESPONSE_CANCEL: 'response.cancel',
+	RESPONSE_CREATE: 'response.create',
+	RESPONSE_CREATED: 'response.created',
+	RESPONSE_DONE: 'response.done',
 	SESSION_CREATED: 'session.created',
-	SESSION_UPDATE: 'session.update'
+	SESSION_UPDATE: 'session.update',
+	SESSION_UPDATED: 'session.updated',
+	TEXT_DELTA: 'response.output_text.delta'
 } as const;
 
 /**
@@ -130,6 +147,12 @@ export const VOICE_UNFINISHED_ESCAPE_PATTERN = /\\(?:u[0-9a-f]{0,3})?$/i;
 /** The session type that transcribes; a conversation session is switched to it. */
 export const VOICE_REALTIME_SESSION_TRANSCRIPTION = 'transcription';
 
+/** The session type that holds a conversation. */
+export const VOICE_REALTIME_SESSION_CONVERSATION = 'realtime';
+
+/** What a conversation asks the replies to be: speech, and the text it says. */
+export const VOICE_REALTIME_OUTPUT_MODALITIES = ['text', 'audio'] as const;
+
 /** What the server says when the model has no streaming audio encoder. */
 export const VOICE_REALTIME_UNSUPPORTED_PATTERN = /does not support realtime transcription/i;
 
@@ -154,6 +177,31 @@ export const VOICE_SPEECH = {
 	MIN_DB: -54,
 	/** Up to this far above the floor a level is quiet: the room, or a breath between words */
 	QUIET_ABOVE_FLOOR_DB: 5
+} as const;
+
+/**
+ * How a conversation follows the speaker's turns (turns.ts): when one starts and ends, and
+ * how much of the audio before its start is sent along.
+ */
+export const VOICE_TURN = {
+	/** Quiet after speech that ends the turn: long enough to think between two sentences */
+	END_MS: 900,
+	/** Speech that starts a turn over a reply: longer, as some of the reply may leak into the microphone */
+	INTERRUPT_MS: 300,
+	/** Audio before the start that belongs to the turn: the speech that started it and a soft onset */
+	PRE_ROLL_MS: 600,
+	/** Quiet that makes speech too short to start a turn count as noise */
+	RESTART_MS: 200,
+	/** Speech that starts a turn */
+	START_MS: 200
+} as const;
+
+/** Playback of streamed speech (player.ts). */
+export const VOICE_PLAYER = {
+	/** How long stopped speech fades out, so it does not click */
+	FADE_MS: 20,
+	/** Wait before the first piece plays, which later ones may be late by: up to 170 ms was seen on one machine */
+	LEAD_MS: 300
 } as const;
 
 /**
@@ -203,6 +251,11 @@ export const VOICE_ERROR_MESSAGE = {
 	captureAlreadyStarted: 'Voice capture already started',
 	captureCancelled: 'Voice capture cancelled',
 	captureNotStarted: 'No voice capture to stop',
+	conversationClosed: 'The voice conversation was closed.',
+	conversationEnded: 'The server ended the voice conversation.',
+	conversationFailed: 'The voice conversation failed.',
+	conversationStarted: 'Voice conversation already started',
+	conversationUnsupported: 'The model does not answer with speech.',
 	noTranscript: 'The server returned no transcript.',
 	realtimeClosed: 'The realtime session was closed.',
 	realtimeClosedEarly: 'The realtime socket closed before the transcript completed.',

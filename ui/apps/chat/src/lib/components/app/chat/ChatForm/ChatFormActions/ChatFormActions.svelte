@@ -6,6 +6,7 @@
 		ChatFormActionRecord,
 		ChatFormActionsAdd,
 		ChatFormActionSubmit,
+		ChatFormActionVoiceConversation,
 		ChatFormContextGauge,
 		ModelsSelector
 	} from '#lib/components/app/index.ts';
@@ -48,9 +49,12 @@
 		showAddButton?: boolean;
 		showDictateButton?: boolean;
 		showModelSelector?: boolean;
+		showVoiceConversationButton?: boolean;
 		/** Draws the context gauge and model selector here; off when the form shows them below. */
 		showModelControls?: boolean;
 		uploadedFiles?: ChatUploadedFile[];
+		/** Why no voice conversation can start here, shown on its button. */
+		voiceConversationWarning?: string | null;
 		/** The chat's working directory, which the + menu names. */
 		workingDirectory?: string | null;
 		onDictateClick?: () => void;
@@ -64,6 +68,7 @@
 		/** Called as the + menu opens. */
 		onAddMenuOpen?: () => void;
 		onToolsClick?: () => void;
+		onVoiceConversationClick?: () => void;
 		onWorkingDirectoryChange?: (directory: string | null) => void;
 		onWorkingDirectoryClick?: () => void;
 	}
@@ -88,13 +93,16 @@
 		onSystemModeExit,
 		onSystemPromptClick,
 		onToolsClick,
+		onVoiceConversationClick,
 		onWorkingDirectoryChange,
 		onWorkingDirectoryClick,
 		showAddButton = true,
 		showDictateButton = false,
 		showModelControls = true,
 		showModelSelector = true,
+		showVoiceConversationButton = false,
 		uploadedFiles = [],
+		voiceConversationWarning = null,
 		workingDirectory = null
 	}: Props = $props();
 
@@ -273,6 +281,15 @@
 			{isDictating}
 			{isTranscribing}
 			{onDictateClick}
+		/>
+	{/if}
+
+	<!-- a conversation takes a slot of its own on the server: not while a reply is being made -->
+	{#if showVoiceConversationButton && !canSend && !isLoading}
+		<ChatFormActionVoiceConversation
+			disabled={disabled || isDictating || isRecording}
+			{onVoiceConversationClick}
+			warning={voiceConversationWarning}
 		/>
 	{/if}
 

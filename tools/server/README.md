@@ -1110,6 +1110,7 @@ By default, it is read-only. To make POST request to change global properties, y
 - `chat_template` - the model's original Jinja2 prompt template
 - `chat_template_caps` - capabilities of the chat template (see `common/jinja/caps.h` for more info), `reasoning_effort_levels` lists the `reasoning_effort` values the template renders distinctly, from lowest to highest, and `reasoning_effort_rejected` the ones it raises on, which are answered with a 400
 - `modalities` - the list of supported modalities
+- `voice_conversation` - whether the model can hold a [spoken conversation](#realtime-conversation) over `/v1/realtime`: it hears streamed audio and answers with speech
 - `is_sleeping` - sleeping status, see [Sleeping on idle](#sleeping-on-idle)
 
 ### POST `/props`: Change server global properties.

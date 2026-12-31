@@ -6,7 +6,10 @@ import { DEFAULT_MCP_CONFIG } from './mcp.constants';
 import { SETTINGS_KEYS } from './settings-keys.constants';
 import { PDF_RENDERING } from './supported-file-types.constants';
 import { TITLE_GENERATION } from './title-generation.constants';
-import { VOICE_TRANSCRIPTION_MODEL_AUTO } from './voice.constants';
+import {
+	VOICE_CONVERSATION_VOICE_DEFAULT,
+	VOICE_TRANSCRIPTION_MODEL_AUTO
+} from './voice.constants';
 import { FILE_GLOB_SEARCH_PICKERS } from './working-directory.constants';
 import { TOOL_CALL_SHOWN_ARG_DEFAULT } from '@ggml-org/llama-harness';
 import { VOICE_MICROPHONE_AUTO } from '@ggml-org/llama-voice';
@@ -460,6 +463,14 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				label: 'Transcription language',
 				placeholder: 'Automatic',
 				type: SettingsFieldType.INPUT
+			},
+			{
+				defaultValue: VOICE_CONVERSATION_VOICE_DEFAULT,
+				help: 'The voice the model answers with in a voice conversation. A model without a voice of that name uses its default.',
+				key: SETTINGS_KEYS.VOICE_CONVERSATION_VOICE,
+				label: 'Conversation voice',
+				standaloneField: false,
+				type: SettingsFieldType.SELECT
 			}
 		],
 		slug: SETTINGS_SECTION_SLUGS.VOICE,

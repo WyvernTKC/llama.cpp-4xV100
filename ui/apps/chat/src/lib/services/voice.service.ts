@@ -2,6 +2,7 @@ import {
 	resolveMicrophone,
 	VOICE_MICROPHONE_AUTO,
 	type VoiceCaptureOptions,
+	type VoiceConversationOptions,
 	type VoiceServerContext,
 	type VoiceSessionOptions,
 	VoiceTranscriptionError
@@ -51,6 +52,25 @@ export type VoiceSessionWiring = Pick<VoiceSessionOptions, 'realtime' | 'transcr
  */
 export class VoiceService {
 	/**
+	 * Where a voice conversation records from, and which model and voice it is held with. The
+	 * microphone's processing is the engine's own: a conversation needs echo cancellation,
+	 * whatever the Voice settings say for recordings.
+	 */
+	static async conversationOptions(
+		config: SettingsConfigType,
+		request: Pick<VoiceSessionRequest, 'isRouter' | 'model'> & { voice?: string }
+	): Promise<Pick<VoiceConversationOptions, 'capture' | 'context' | 'model' | 'voice'>> {
+		const deviceId = await VoiceService.microphone(config);
+
+		return {
+			capture: deviceId ? { deviceId } : {},
+			context: VoiceService.serverContext().context,
+			model: request.isRouter && request.model ? request.model : undefined,
+			voice: request.voice || undefined
+		};
+	}
+
+	/**
 	 * Why a transcription failed, where the app can say more than the server did, else null.
 	 * A model that only transcribes live (Voxtral Realtime) has no HTTP route, and the
 	 * realtime socket is left out for a server with an API key (see serverContext), so
@@ -68,6 +88,13 @@ export class VoiceService {
 	/** The transcription language from the Voice settings, undefined to let the model tell. */
 	static language(config: SettingsConfigType): string | undefined {
 		return String(config[SETTINGS_KEYS.VOICE_TRANSCRIPTION_LANGUAGE] ?? '').trim() || undefined;
+	}
+
+	/** The device id of the microphone picked in the Voice settings, undefined for the system's. */
+	static microphone(config: SettingsConfigType): Promise<string | undefined> {
+		return resolveMicrophone(
+			String(config[SETTINGS_KEYS.VOICE_MICROPHONE] ?? VOICE_MICROPHONE_AUTO)
+		);
 	}
 
 	/**
@@ -113,9 +140,7 @@ export class VoiceService {
 		request: VoiceSessionRequest
 	): Promise<VoiceSessionWiring> {
 		const { context, realtime } = VoiceService.serverContext();
-		const deviceId = await resolveMicrophone(
-			String(config[SETTINGS_KEYS.VOICE_MICROPHONE] ?? VOICE_MICROPHONE_AUTO)
-		);
+		const deviceId = await VoiceService.microphone(config);
 		const constraints = request.constraints ?? VoiceService.processing(config);
 
 		return {

@@ -16,7 +16,17 @@ export enum VoiceRecorderStatus {
 	STOPPING = 'stopping'
 }
 
-/** Where a RealtimeTranscriber's socket is. */
+/** Where a VoiceConversation is. */
+export enum VoiceConversationState {
+	CLOSED = 'closed',
+	CONNECTING = 'connecting',
+	IDLE = 'idle',
+	LISTENING = 'listening',
+	SPEAKING = 'speaking',
+	THINKING = 'thinking'
+}
+
+/** Where a RealtimeTranscriber's or a RealtimeConversation's socket is. */
 export enum RealtimeState {
 	CLOSED = 'closed',
 	CONNECTING = 'connecting',

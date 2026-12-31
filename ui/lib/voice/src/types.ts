@@ -1,4 +1,5 @@
 import type { VoiceCapture } from './capture.js';
+import type { VoiceConversationState } from './enums.js';
 
 /** Voice engine types. */
 
@@ -40,6 +41,8 @@ export interface VoiceCaptureOptions {
 	stream?: MediaStream;
 	/** Raise quiet speech (gain.ts): the streamed chunks as they go, the clip as a whole */
 	boost?: boolean;
+	/** Keep the audio for the clip of stop() (default true); off for a capture that only streams */
+	keep?: boolean;
 }
 
 /**
@@ -126,4 +129,63 @@ export interface VoiceSession {
 	stop(): Promise<VoiceSessionResult>;
 	/** Drops the recording and closes everything */
 	cancel(): void;
+}
+
+/** What a realtime conversation settled on with the server. */
+export interface RealtimeConversationSession {
+	/** Rate of the PCM16 chunks of the replies */
+	outputRate: number;
+	/** The model listens while it speaks and takes turns by itself; otherwise the client ends each turn */
+	twoWay: boolean;
+}
+
+export interface RealtimeConversationOptions {
+	/** Model id, sent as `?model=` (the router routes on it) */
+	model?: string;
+	/** Sent as `?autoload=`; false keeps a router from loading the model */
+	autoload?: boolean;
+	/** Rate of the PCM16 chunks given to `append` */
+	sampleRate: number;
+	/** One of the server's `voices`; left out, the model's default */
+	voice?: string;
+	connectTimeoutMs?: number;
+	/** The next PCM16 mono chunk of the reply */
+	onAudio?: (samples: Int16Array) => void;
+	/** The session ended without close(), with the server's reason when it gave one */
+	onClose?: (error: Error) => void;
+	/** The server refused something; the session goes on */
+	onError?: (error: Error) => void;
+	onResponseEnd?: () => void;
+	onResponseStart?: () => void;
+	/** New text of the reply, sent ahead of the audio that says it */
+	onText?: (delta: string) => void;
+}
+
+/** What the model says in one turn of a voice conversation. */
+export interface VoiceReply {
+	id: number;
+	/** Characters of `text` heard so far */
+	spoken: number;
+	text: string;
+}
+
+export interface VoiceConversationOptions {
+	/** Capture options, or a capture made by the caller */
+	capture?: VoiceCaptureOptions | VoiceCapture;
+	context: VoiceServerContext;
+	/** Model id, required by a router server */
+	model?: string;
+	autoload?: boolean;
+	/** One of the server's `voices`; left out, the model's default */
+	voice?: string;
+	/** The conversation ended by itself, e.g. as the context is full */
+	onEnd?: (error: Error) => void;
+	/** The server refused something; the conversation goes on */
+	onError?: (error: Error) => void;
+	onLevels?: VoiceLevelsListener;
+	/** A reply that is new, or whose text or spoken part grew */
+	onReply?: (reply: VoiceReply) => void;
+	onState?: (state: VoiceConversationState) => void;
+	/** The user started or stopped talking */
+	onUserSpeaking?: (speaking: boolean) => void;
 }

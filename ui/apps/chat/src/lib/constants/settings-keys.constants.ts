@@ -87,6 +87,7 @@ export const SETTINGS_KEYS = {
 	// Voice
 	VOICE_AUTO_GAIN: 'voiceAutoGain',
 	VOICE_BOOST: 'voiceBoost',
+	VOICE_CONVERSATION_VOICE: 'voiceConversationVoice',
 	VOICE_ECHO_CANCELLATION: 'voiceEchoCancellation',
 	VOICE_INPUT_MODE: 'voiceInputMode',
 	VOICE_MICROPHONE: 'voiceMicrophone',

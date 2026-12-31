@@ -1,7 +1,7 @@
 import { STORAGE_APP_NAME } from './storage.constants';
 import { VOICE_WAVEFORM_DEFAULT_LABEL } from '@ggml-org/llama-ui/constants';
 import { VoiceRecordingBarStatus } from '@ggml-org/llama-ui/voice';
-import { VOICE_ERROR_MESSAGE } from '@ggml-org/llama-voice';
+import { VOICE_ERROR_MESSAGE, VoiceConversationState } from '@ggml-org/llama-voice';
 import { ChatFormVoiceState } from '#lib/enums/voice.enums.ts';
 
 /** What the chat form's microphone says it will do, or why it can't, on its button. */
@@ -43,6 +43,42 @@ export const VOICE_DICTATION_SWITCH_TEXT = {
 	CONFIRM: 'Switch to it',
 	TITLE: 'Switch to this model?'
 } as const;
+
+/** What a voice conversation says around the replies. */
+export const VOICE_CONVERSATION_TEXT = {
+	BEHIND_KEY: 'A browser cannot hold a voice conversation with a server that needs an API key.',
+	DEFAULT_VOICE: 'Default voice',
+	DESCRIPTION: 'Speak, and the model answers aloud. The conversation is not saved to the chat.',
+	EMPTY: 'What the model says appears here.',
+	END: 'End',
+	END_TURN: 'Answer now',
+	INTERRUPT: 'Stop the reply',
+	MICROPHONE: 'Your microphone',
+	MUTE: 'Mute the microphone',
+	MUTED: 'Microphone muted',
+	RESTART: 'Start again',
+	TITLE: 'Voice conversation',
+	UNMUTE: 'Unmute the microphone',
+	VOICE: 'Voice',
+	/** Heading of the voices: the model takes one only before the first word. */
+	VOICE_RESTARTS: 'A new voice starts the conversation over'
+} as const;
+
+/** What the conversation is doing, as its status line says it. */
+export const VOICE_CONVERSATION_STATUS: Record<VoiceConversationState, string> = {
+	[VoiceConversationState.CLOSED]: 'Ended',
+	[VoiceConversationState.CONNECTING]: 'Connecting...',
+	[VoiceConversationState.IDLE]: 'Connecting...',
+	[VoiceConversationState.LISTENING]: 'Listening',
+	[VoiceConversationState.SPEAKING]: 'Speaking',
+	[VoiceConversationState.THINKING]: 'Thinking...'
+};
+
+/** The Conversation voice setting's choice that leaves the voice to the model. */
+export const VOICE_CONVERSATION_VOICE_DEFAULT = '';
+
+/** What a model calls its default voice where it lists that one too. */
+export const VOICE_MODEL_DEFAULT_VOICE = 'default';
 
 /** The status of a server that has no such route for the model, e.g. a live-only model asked over HTTP. */
 export const VOICE_NOT_SUPPORTED_STATUS = 501;

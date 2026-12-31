@@ -69,6 +69,7 @@ export class VoiceCapture {
 	private handlePageHide = () => this.cancel();
 	private readonly history: LevelHistory;
 	private levelListeners = new Set<VoiceLevelsListener>();
+	private muted = false;
 	private readonly options: VoiceCaptureOptions;
 	private partial: number[] = [];
 	private pcmListeners = new Set<VoicePcmListener>();
@@ -144,6 +145,13 @@ export class VoiceCapture {
 		return () => this.quietListeners.delete(listener);
 	}
 
+	/** Turns the sound of the microphone off or on; while it is off, the chunks and levels are silence. */
+	setMuted(muted: boolean): void {
+		this.muted = muted;
+
+		if (this.graph) muteStream(this.graph.stream, muted);
+	}
+
 	/**
 	 * Asks for the microphone and starts capturing.
 	 * @throws VoiceCaptureError with a message for the user when the microphone does not start
@@ -217,6 +225,9 @@ export class VoiceCapture {
 			mute.connect(context.destination);
 
 			this.graph = { analyser, context, mute, source, stream, tap };
+
+			if (this.muted) muteStream(stream, true);
+
 			started = true;
 			this.currentState = VoiceCaptureState.RECORDING;
 			this.watchLevels(analyser);
@@ -287,7 +298,9 @@ export class VoiceCapture {
 		const streamed = this.gain?.process(samples, boost) ?? samples;
 
 		this.partial = [];
-		this.chunks.push(chunk);
+
+		if (this.options.keep !== false) this.chunks.push(chunk);
+
 		this.recordedSamples += chunk.length;
 		this.followQuiet(this.gain?.tooQuiet ?? false);
 
@@ -406,6 +419,10 @@ function releaseDevice(stream: MediaStream | null, context: AudioContext | null)
 	stopStream(stream);
 
 	if (context) idleCaptureContext(context);
+}
+
+function muteStream(stream: MediaStream, muted: boolean): void {
+	for (const track of stream.getAudioTracks()) track.enabled = !muted;
 }
 
 const PROCESSING = ['echoCancellation', 'noiseSuppression', 'autoGainControl'] as const;

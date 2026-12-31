@@ -36,12 +36,15 @@ interface RealtimeServerEvent {
 
 /**
  * URL of the realtime socket for a server: the same target as its HTTP routes, with
- * ws(s) for http(s), `intent=transcription`, and the model for a router.
+ * ws(s) for http(s), the model for a router, and `intent=transcription` unless it is to
+ * hold a conversation.
  * No API key goes in it: llama-server only reads the key from headers.
  */
 export function realtimeUrl(
 	context: VoiceServerContext,
-	options: Pick<RealtimeTranscriberOptions, 'autoload' | 'model'> = {}
+	options: Pick<RealtimeTranscriberOptions, 'autoload' | 'model'> & {
+		conversation?: boolean;
+	} = {}
 ): string {
 	const url = new URL(
 		context.resolveUrl(VOICE_API_PATHS.REALTIME),
@@ -52,7 +55,10 @@ export function realtimeUrl(
 		url.protocol === VOICE_SOCKET_PROTOCOL.HTTPS
 			? VOICE_SOCKET_PROTOCOL.WSS
 			: VOICE_SOCKET_PROTOCOL.WS;
-	url.searchParams.set(VOICE_REALTIME_QUERY.INTENT, VOICE_REALTIME_QUERY.INTENT_TRANSCRIPTION);
+
+	if (!options.conversation) {
+		url.searchParams.set(VOICE_REALTIME_QUERY.INTENT, VOICE_REALTIME_QUERY.INTENT_TRANSCRIPTION);
+	}
 
 	if (options.model) url.searchParams.set(VOICE_REALTIME_QUERY.MODEL, options.model);
 

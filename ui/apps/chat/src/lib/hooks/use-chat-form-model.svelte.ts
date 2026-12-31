@@ -57,6 +57,9 @@ export function useChatFormModel() {
 	let modelPropsVersion = $state(0); // Used to trigger reactivity after fetch
 
 	$effect(() => {
+		// cached props expire: whenever the cache changes, these are fetched again if they did
+		void modelsStore.props.cacheVersion;
+
 		if (activeModelId) {
 			const cached = modelsStore.props.getModelProps(activeModelId);
 

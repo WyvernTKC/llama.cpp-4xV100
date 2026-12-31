@@ -295,6 +295,10 @@ export interface ApiLlamaCppServerProps {
 		audio: boolean;
 		video: boolean;
 	};
+	/** The model hears streamed audio and answers with speech, over `/v1/realtime` */
+	voice_conversation?: boolean;
+	/** Voices the model can speak with, left out when it has no named ones */
+	voices?: string[];
 	chat_template: string;
 	chat_template_caps?: {
 		/** reasoning_effort values the chat template renders distinctly, from lowest to highest */

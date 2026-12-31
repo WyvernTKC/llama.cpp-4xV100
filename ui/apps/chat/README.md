@@ -97,7 +97,7 @@ The app imports the library as `@ggml-org/llama-ui/ui/<name>` and compiles its s
 | Routes         | `src/routes`              | `/`, `/chat/[id]`, `/models`, `/mcp-servers`, `/settings`, `/search`                                      |
 | App components | `src/lib/components/app`  | Chat, navigation, models, settings and dialogs, grouped by area                                           |
 | UI components  | `ui/lib/ui`               | shadcn-svelte on bits-ui, from Llama UI                                                                   |
-| Voice          | `ui/lib/voice`            | Microphone capture, transcription and dictation, from Llama Voice (`@ggml-org/llama-voice`)               |
+| Voice          | `ui/lib/voice`            | Microphone capture, transcription, dictation, conversations, from Llama Voice (`@ggml-org/llama-voice`)   |
 | Hugging Face   | `ui/lib/huggingface`      | A Hugging Face account: sign-in and sharing conversations as agent traces (`@ggml-org/llama-huggingface`) |
 | MCP client     | `ui/lib/mcp`              | The MCP client: transports, tools, prompts, resources and OAuth sign-in (`@ggml-org/llama-mcp`)           |
 | Hooks          | `src/lib/hooks`           | View logic between components and stores: scroll, drag and drop, pickers, keyboard                        |

@@ -181,6 +181,18 @@ export { default as ChatFormActionVoiceMenu } from './ChatForm/ChatFormActions/C
 export { default as ChatFormActionDictate } from './ChatForm/ChatFormActions/ChatFormActionDictate.svelte';
 
 /**
+ * Voice conversation button: opens DialogVoiceConversation. Only for models that hear streamed
+ * audio and answer with speech; where the page can't hold a conversation, the button says why.
+ */
+export { default as ChatFormActionVoiceConversation } from './ChatForm/ChatFormActions/ChatFormActionVoiceConversation.svelte';
+
+/**
+ * The inside of DialogVoiceConversation: what the model says, brightening as it is heard, the
+ * microphone's waveform and the controls. Takes everything in and reports the presses.
+ */
+export { default as ChatVoiceConversation } from './ChatVoiceConversation/ChatVoiceConversation.svelte';
+
+/**
  * The actions row while the chat form records: cancel, the live waveform and the
  * elapsed time, and stop, with a voice message's streaming text under the waveform
  * and a waiting state while dictated text is transcribed after recording.

@@ -17,6 +17,7 @@ export {
 	VOICE_SAMPLE_RATE,
 	VOICE_WAV_MIME
 } from './constants.js';
+export { VoiceConversation } from './conversation.js';
 export {
 	type BeginDictationOptions,
 	createDictation,
@@ -26,7 +27,12 @@ export {
 	type DictationTarget
 } from './dictation.js';
 export { DictationSpan } from './dictation-span.js';
-export { RealtimeUnsupportedReason, VoiceCaptureState, VoiceRecorderStatus } from './enums.js';
+export {
+	RealtimeUnsupportedReason,
+	VoiceCaptureState,
+	VoiceConversationState,
+	VoiceRecorderStatus
+} from './enums.js';
 export {
 	RealtimeError,
 	RealtimeUnsupportedError,
@@ -47,7 +53,9 @@ export {
 export { PauseDetector, type PauseDetectorOptions } from './pauses.js';
 export { base64ToBytes } from './pcm.js';
 export { computePeaks, computePeaksFromAudio } from './peaks.js';
+export { PcmPlayer, type PcmPlayerOptions } from './player.js';
 export { RealtimeTranscriber } from './realtime.js';
+export { RealtimeConversation } from './realtime-conversation.js';
 export { startVoiceSession } from './session.js';
 export { SpeechDetector, type SpeechDetectorOptions } from './speech-detector.js';
 export {
@@ -57,6 +65,7 @@ export {
 } from './support.js';
 export { transcribeClip } from './transcribe.js';
 export { cleanTranscript } from './transcript.js';
+export { TurnDetector } from './turns.js';
 export type * from './types.js';
 export { encodeWav } from './wav.js';
 export { MicrophoneWarmup } from './warm-microphone.js';

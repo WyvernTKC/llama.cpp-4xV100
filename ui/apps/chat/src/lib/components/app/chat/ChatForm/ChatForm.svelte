@@ -15,6 +15,7 @@
 		ChatFormSystemMessageAttachment,
 		ChatFormSystemMessageChip,
 		ChatFormToolsPopover,
+		DialogVoiceConversation,
 		ModelsSelector
 	} from '#lib/components/app/index.ts';
 	import {
@@ -37,7 +38,8 @@
 		SPEECH_RECOGNITION_SILENT_ERRORS,
 		SYSTEM_MESSAGE_PLACEHOLDER,
 		TRANSCRIPTION_SAMPLE_RATE,
-		UI_DATA_ATTRS
+		UI_DATA_ATTRS,
+		VOICE_CONVERSATION_TEXT
 	} from '#lib/constants/index.ts';
 	import {
 		FileExtensionText,
@@ -50,7 +52,7 @@
 	import { type ComposerHandle, extensions } from '#lib/extensions/index.ts';
 	import { useChatFormExpansion } from '#lib/hooks/use-chat-form-expansion.svelte.ts';
 	import { useChatFormPickers } from '#lib/hooks/use-chat-form-pickers.svelte.ts';
-	import { TranscriptionService } from '#lib/services/index.ts';
+	import { TranscriptionService, VoiceService } from '#lib/services/index.ts';
 	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import {
 		backgroundTasksStore,
@@ -63,7 +65,8 @@
 		settingsStore,
 		speechStore,
 		toolsStore,
-		uiStore
+		uiStore,
+		voiceStore
 	} from '#lib/stores/index.ts';
 	import type { FileMentionEntry } from '#lib/types/index.ts';
 	import {
@@ -191,6 +194,12 @@
 	let dictated = false;
 	// bumped when the input is sent, so a transcript that comes back later is dropped
 	let dictationRun = 0;
+
+	let isVoiceConversationOpen = $state(false);
+	let voiceConversationWarning = $derived(
+		micUnavailableReason ??
+			(VoiceService.serverContext().realtime ? null : VOICE_CONVERSATION_TEXT.BEHIND_KEY)
+	);
 
 	// Invisible anchor the pickers' popovers float above: the line being written, or on a
 	// phone the form's top edge
@@ -915,6 +924,11 @@
 		}
 	}
 
+	function handleVoiceConversationClick() {
+		if (voiceConversationWarning) toast.error(voiceConversationWarning);
+		else isVoiceConversationOpen = true;
+	}
+
 	async function handleMicClick() {
 		// a phone shows no tooltip on a tap, so the reason comes as a toast
 		if (micUnavailableReason) {
@@ -1175,6 +1189,7 @@
 						onSystemPromptClick={() =>
 							onSystemPromptClick?.({ files: uploadedFiles, message: value })}
 						onToolsClick={() => (isToolsPanelOpen = true)}
+						onVoiceConversationClick={handleVoiceConversationClick}
 						onWorkingDirectoryChange={handleWorkingDirectoryChange}
 						onWorkingDirectoryClick={isWorkingDirectoryInAddMenu
 							? pickers.handleWorkingDirectoryOpen
@@ -1185,7 +1200,9 @@
 							: speechRecognitionSupported}
 						showModelControls={modelControlsInForm}
 						showModelSelector={isModelSelectorShown}
+						showVoiceConversationButton={voiceStore.canConverse && !systemMode}
 						{uploadedFiles}
+						{voiceConversationWarning}
 						workingDirectory={cwd}
 					/>
 				</div>
@@ -1196,6 +1213,8 @@
 	{#if deviceStore.isMobile}
 		<ContextGaugeDrawer />
 	{/if}
+
+	<DialogVoiceConversation bind:open={isVoiceConversationOpen} />
 
 	<!-- iOS Safari tints its bottom toolbar from a solid fixed element at the screen's bottom
 	     edge: this strip carries the sheet's fill while it rests -->

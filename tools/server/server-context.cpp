@@ -7330,6 +7330,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
             {"video",  meta.has_inp_video},
             {"audio",  meta.has_inp_audio},
         } },
+        { "voice_conversation",          meta.has_audio_stream && meta.has_cap_tts && meta.has_cap_chat },
         { "media_marker",                get_media_marker() },
         { "endpoint_slots",              params.endpoint_slots },
         { "endpoint_props",              params.endpoint_props },

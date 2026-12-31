@@ -71,6 +71,13 @@ export function pcm16ToBase64(samples: Int16Array): string {
 	return bytesToBase64(new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength));
 }
 
+/** Base64 of little-endian PCM16 to samples. */
+export function base64ToPcm16(base64: string): Int16Array {
+	const bytes = base64ToBytes(base64);
+
+	return new Int16Array(bytes.buffer, 0, bytes.length >> 1);
+}
+
 /** Streaming resampler: feed blocks of any size, get the samples ready so far. */
 export interface Resampler {
 	process(input: Float32Array): Float32Array;

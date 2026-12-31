@@ -10,7 +10,9 @@
 
 import {
 	SETTINGS_KEYS,
+	VOICE_CONVERSATION_VOICE_DEFAULT,
 	VOICE_DICTATION_MODEL_LABEL,
+	VOICE_MODEL_DEFAULT_VOICE,
 	VOICE_TRANSCRIPTION_MODEL_AUTO
 } from '#lib/constants/index.ts';
 import { VoiceInputMode, VoiceModelRole } from '#lib/enums/index.ts';
@@ -34,7 +36,38 @@ class VoiceStore {
 			serverStore.isRouterMode && modelsStore.models.some((option) => this.hasAudio(option.model))
 		);
 	});
+	/** Props of the conversation's model, null while they are not known. */
+	private readonly modelProps = $derived.by(() => {
+		void modelsStore.props.cacheVersion;
+
+		const model = modelsStore.activeModelId;
+
+		if (!serverStore.isRouterMode) return serverStore.props;
+
+		return model ? modelsStore.props.getModelProps(model) : null;
+	});
+
+	/** The conversation's model hears streamed audio and answers with speech, as its props say. */
+	readonly canConverse = $derived(this.modelProps?.voice_conversation === true);
+
+	/**
+	 * The voices the conversation's model can speak with beside its default, which some models
+	 * list by that name; empty when it has no other.
+	 */
+	readonly conversationVoices = $derived(
+		(this.modelProps?.voices ?? []).filter(
+			(voice: string) => voice !== VOICE_MODEL_DEFAULT_VOICE
+		)
+	);
+
 	private readonly config = $derived(settingsStore.config);
+
+	/** The voice picked for conversations, or the default when the model has none of that name. */
+	readonly conversationVoice = $derived.by(() => {
+		const picked = String(this.config[SETTINGS_KEYS.VOICE_CONVERSATION_VOICE] ?? '');
+
+		return this.conversationVoices.includes(picked) ? picked : VOICE_CONVERSATION_VOICE_DEFAULT;
+	});
 
 	private readonly transcriptionSetting = $derived(
 		String(this.config[SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL] ?? VOICE_TRANSCRIPTION_MODEL_AUTO)
@@ -153,6 +186,11 @@ class VoiceStore {
 	/** What kind of model with audio input a model is, null when it cannot hear. */
 	roleOf(model: string): VoiceModelRole | null {
 		return voiceModelRole(model, this.hasAudio(model));
+	}
+
+	/** Picks the voice of conversations; the default leaves it to the model. */
+	setConversationVoice(voice: string): void {
+		settingsStore.updateConfig(SETTINGS_KEYS.VOICE_CONVERSATION_VOICE, voice);
 	}
 
 	/**
