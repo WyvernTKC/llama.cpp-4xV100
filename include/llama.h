@@ -970,6 +970,7 @@ extern "C" {
 // Keeps the tensor data on device buffers (i.e. not accessible in host memory, but faster save/load).
 // Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag,
 // unless they were taken into a different device storage slot - see LLAMA_STATE_SEQ_FLAGS_DEV_SLOT below.
+// llama_state_seq_get_data_ext returns 0 if a device has no memory for the state; the storage slot is empty then.
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
 
 // llama_state_seq_get_data_ext only: queue the copies behind the work already submitted instead of waiting for it, so the

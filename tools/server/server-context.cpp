@@ -3795,6 +3795,7 @@ private:
 
         bool want_dev  = on_device;
         bool want_host = true;
+        bool has_host  = false; // a host entry at this position exists
 
         if (on_device) {
             int64_t last_host = -1;
@@ -3822,6 +3823,7 @@ private:
                         want_dev = false;
                     } else {
                         want_host = false;
+                        has_host  = true;
                     }
 
                     SLT_TRC(slot, "reused restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
@@ -3841,7 +3843,7 @@ private:
                     [&](const common_prompt_checkpoint & c) { return is_dev(c) == dev; });
         };
 
-        // fill a freshly emplaced entry from the live sequence state
+        // fill a freshly emplaced entry from the live sequence state, returns false if there is no device memory for it
         auto fill = [&](common_prompt_checkpoint & cur) {
             const int64_t t_start = ggml_time_us();
 
@@ -3855,8 +3857,10 @@ private:
             // the copies go behind the batch the device is still running, so the next batch is built meanwhile;
             // the bytes are complete once the next llama_decode returns, those of the draft after the llama_synchronize()
             // that follows it
-            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ASYNC);
-            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ASYNC);
+            if (!cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ASYNC) ||
+                !cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ASYNC)) {
+                return false;
+            }
             ckpt_dft_queued = ctx_dft != nullptr;
             // stash the draft's speculative state with the checkpoint
             common_speculative_get_state(spec.get(), slot.id, cur.data_spec, LLAMA_STATE_SEQ_FLAGS_ASYNC);
@@ -3865,6 +3869,8 @@ private:
                     "created %s context checkpoint (%zu host / %zu device) (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, %.2f ms)\n",
                     cur.dev_slot >= 0 ? "device" : "host", n_in_tier(false), n_in_tier(true),
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024, (ggml_time_us() - t_start) / 1000.0);
+
+            return true;
         };
 
         // erase the entries of one tier that sit at the position we are about to write
@@ -3879,9 +3885,7 @@ private:
             }
         };
 
-        // the host entry goes first so that a device entry at the same position is found first by the
-        // reverse search on restore
-        if (want_host) {
+        auto create_host = [&]() {
             const size_t n_max = (size_t) params_base.n_ctx_checkpoints;
 
             // evict host checkpoints within min-step of a previous one, unless they were created by the
@@ -3918,6 +3922,13 @@ private:
             supersede(/*dev =*/ false);
 
             fill(slot.prompt.checkpoints.emplace_back());
+            has_host = true;
+        };
+
+        // the host entry goes first so that a device entry at the same position is found first by the
+        // reverse search on restore
+        if (want_host) {
+            create_host();
         }
 
         if (want_dev) {
@@ -3942,10 +3953,25 @@ private:
             } else {
                 auto & cur = slot.prompt.checkpoints.emplace_back();
 
-                cur.dev_slot = slot.ckpt_dev_free.back();
+                const int dev_slot = slot.ckpt_dev_free.back();
+
+                cur.dev_slot = dev_slot;
                 slot.ckpt_dev_free.pop_back();
 
-                fill(cur);
+                if (!fill(cur)) {
+                    SLT_WRN(slot, "no device memory for the context checkpoint at n_tokens = %" PRId64 ", keeping it in host memory\n", n_tokens_new);
+
+                    // the target or the draft may have saved its part already
+                    slot.ckpt_erase(std::prev(slot.prompt.checkpoints.end()));
+                    llama_state_seq_free_dev(ctx_tgt, slot.id, dev_slot);
+                    if (ctx_dft) {
+                        llama_state_seq_free_dev(ctx_dft, slot.id, dev_slot);
+                    }
+
+                    if (!has_host) {
+                        create_host();
+                    }
+                }
             }
         }
     }

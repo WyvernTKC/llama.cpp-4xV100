@@ -4978,7 +4978,8 @@ public:
     llama_io_write_device(uint8_t * p, size_t len, llama_memory_buffers & mbufs, llama_context * lctx = nullptr) : ptr(p), buf_size(len), mbufs(mbufs), lctx(lctx)  {
     }
 
-    ~llama_io_write_device() {
+    // on failure nothing is copied, and mbufs is incomplete
+    bool commit() override {
         llama_memory_buffers mbufs_new;
 
         // the copies go behind the work on the tensors' backends, or they wait for that work
@@ -5056,6 +5057,10 @@ public:
                     mbuf_cur = std::move(mbuf);
 
                     mbuf_cur.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft));
+                    if (!mbuf_cur.buf) {
+                        LLAMA_LOG_WARN("%s: failed to allocate '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
+                        return false;
+                    }
 
                     LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
                 } else {
@@ -5076,9 +5081,13 @@ public:
                     mbuf_cur.buf = std::move(buf);
                 }
             }
+        }
+
+        // start the copies only when all buffers are there
+        for (const auto & [buft, backends_buft] : backends_new) {
+            const auto & mbuf_cur = mbufs.at(buft);
 
             if (async) {
-                const auto & backends_buft = backends_new[buft];
                 for (size_t i = 0; i < mbuf_cur.org.size(); ++i) {
                     ggml_backend_tensor_copy_async(backends_buft[i], backends_buft[i], mbuf_cur.org[i], mbuf_cur.cpy[i]);
                 }
@@ -5088,6 +5097,8 @@ public:
                 ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), mbuf_cur.org.size());
             }
         }
+
+        return true;
     }
 
     void write(const void * src, size_t size) override {
@@ -5101,7 +5112,7 @@ public:
     }
 
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        // save the write for later during destruction
+        // save the write for commit()
         winfos.push_back({tensor, ptr, size, offset, lctx != nullptr ? lctx->state_async_backend(tensor) : nullptr});
     }
 
@@ -5348,6 +5359,9 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
 static constexpr uint32_t io_magic = 0xaf143cd8;
 
 void llama_context::state_seq_free_dev(llama_seq_id seq_id, uint32_t dev_slot) {
+    // the copies of an async save can still be queued
+    synchronize();
+
     mem_storage.erase({ seq_id, dev_slot });
 }
 
@@ -5779,10 +5793,11 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
     llama_context * lctx_async = flags & LLAMA_STATE_SEQ_FLAGS_ASYNC ? this : nullptr;
 
-    std::unique_ptr<llama_io_write_i> io;
-    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
-        const uint32_t dev_slot = flags >> LLAMA_STATE_SEQ_FLAGS_DEV_SLOT_SHIFT;
+    const bool     on_device = flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+    const uint32_t dev_slot  = flags >> LLAMA_STATE_SEQ_FLAGS_DEV_SLOT_SHIFT;
 
+    std::unique_ptr<llama_io_write_i> io;
+    if (on_device) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[{ seq_id, dev_slot }], lctx_async);
     } else {
         io = std::make_unique<llama_io_write_host>(dst, size, lctx_async, this);
@@ -5792,11 +5807,20 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
         io->write(&io_magic, sizeof(io_magic));
         io->write(&seq_id, sizeof(seq_id));
 
-        return state_seq_write_data(*io, seq_id, flags);
+        const size_t res = state_seq_write_data(*io, seq_id, flags);
+        if (io->commit()) {
+            return res;
+        }
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
-        return 0;
     }
+
+    if (on_device) {
+        // a restore must not find an incomplete state
+        state_seq_free_dev(seq_id, dev_slot);
+    }
+
+    return 0;
 }
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {

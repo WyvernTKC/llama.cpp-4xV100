@@ -409,6 +409,80 @@ struct case_state_async : ctx_test {
     }
 };
 
+// - save to one device slot, then to another one while the first, the second, ... device allocation fails
+// - a failed save returns 0 and leaves nothing to restore, the save after it and the other slot are complete
+struct case_state_dev_alloc_fail : ctx_test {
+    const char * name() const override { return "cp_d_oom"; }
+
+    const char * description() const override {
+        return "a device save without memory for it fails and leaves no state in its slot";
+    }
+
+    case_result run(model_run & mr) const override {
+        auto ctx = mr.ctx();
+        if (!ctx) {
+            return case_result::fail();
+        }
+
+        if (llama_get_memory(ctx.get()) == nullptr) {
+            return case_result::skip("the model has no memory");
+        }
+
+        if (!decode_seq(ctx.get(), mr.tokens, 0, (llama_pos) mr.tokens.size(), 0, false)) {
+            TLOG_ERR("%s: failed to decode the prompt\n", __func__);
+            return case_result::fail();
+        }
+
+        const uint32_t flags_other = LLAMA_STATE_SEQ_FLAGS_ON_DEVICE | LLAMA_STATE_SEQ_FLAGS_DEV_SLOT(1);
+
+        std::vector<uint8_t> blob_ref;
+        std::vector<uint8_t> blob_other;
+        if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, blob_ref) ||
+            !get_seq_state(ctx.get(), 0, flags_other, blob_other)) {
+            return case_result::fail();
+        }
+
+        const auto restores_ref = [&](uint32_t flags, const std::vector<uint8_t> & blob) {
+            std::vector<uint8_t> blob_host;
+            return seq_rm(ctx.get(), 0) && set_seq_state(ctx.get(), 0, flags, blob) &&
+                get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, blob_host) && blobs_equal(blob_ref, blob_host);
+        };
+
+        for (const uint32_t flags_async : { LLAMA_STATE_SEQ_FLAGS_NONE, LLAMA_STATE_SEQ_FLAGS_ASYNC }) {
+            const uint32_t dev_slot = 2;
+            const uint32_t flags    = LLAMA_STATE_SEQ_FLAGS_ON_DEVICE | LLAMA_STATE_SEQ_FLAGS_DEV_SLOT(dev_slot) | flags_async;
+
+            std::vector<uint8_t> blob(llama_state_seq_get_size_ext(ctx.get(), 0, flags));
+
+            int n_ok = 0;
+            while (true) {
+                alloc_fail_scope scope(n_ok);
+
+                const size_t n_saved = llama_state_seq_get_data_ext(ctx.get(), blob.data(), blob.size(), 0, flags);
+                if (!scope.failed()) {
+                    CTX_REQUIRE(n_saved == blob.size(), "the save failed with enough memory");
+                    break;
+                }
+
+                CTX_REQUIRE(n_saved == 0, "the save did not fail without memory");
+                CTX_REQUIRE(llama_state_seq_set_data_ext(ctx.get(), blob.data(), blob.size(), 0, flags) == 0,
+                        "a state was restored after its save failed");
+                n_ok++;
+            }
+            TLOG_INF("%s: the save needs %d device allocation(s)\n", __func__, n_ok);
+
+            CTX_REQUIRE(n_ok > 0, "the save did not allocate");
+            CTX_REQUIRE(restores_ref(flags, blob), "the save after the failed ones is not complete");
+
+            llama_state_seq_free_dev(ctx.get(), 0, dev_slot);
+        }
+
+        CTX_REQUIRE(restores_ref(flags_other, blob_other), "the failed saves changed another slot");
+
+        return case_result::pass();
+    }
+};
+
 // the partial state holds what seq_rm cannot roll back: recurrent states and SWA windows
 struct case_state_partial_size : ctx_test {
     const char * name() const override { return "ps"; }
@@ -940,6 +1014,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_seq_cp_scatter>(true));
     cases.push_back(std::make_unique<case_state_roundtrip>());
     cases.push_back(std::make_unique<case_state_async>());
+    cases.push_back(std::make_unique<case_state_dev_alloc_fail>());
     cases.push_back(std::make_unique<case_state_partial_size>());
     cases.push_back(std::make_unique<case_state_restore_failure>());
     cases.push_back(std::make_unique<case_state_rotation>());

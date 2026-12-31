@@ -2,6 +2,7 @@
 
 #include "test-log.h"
 
+#include "../../ggml/src/ggml-backend-impl.h"
 #include "../../src/llama-ext.h" // llama_memory_get_buffers, llama_memory_get_tensors, llama_arch_from_string
 
 #include "common.h"
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <regex>
 #include <stdexcept>
 
@@ -292,6 +294,52 @@ bool corrupt_state(std::vector<uint8_t> & data) {
 
     std::fill(data.begin() + 4096, data.end() - data.size()/4, 0xff);
     return true;
+}
+
+//
+// out of memory
+//
+
+using alloc_buffer_t = decltype(ggml_backend_buffer_type_i::alloc_buffer);
+
+static std::map<ggml_backend_buffer_type_t, alloc_buffer_t> alloc_buffer_org;
+
+static thread_local int  alloc_n_ok   = -1; // -1: no limit
+static thread_local bool alloc_failed = false;
+
+static ggml_backend_buffer_t alloc_buffer_limited(ggml_backend_buffer_type_t buft, size_t size) {
+    if (alloc_n_ok == 0) {
+        alloc_failed = true;
+        return nullptr;
+    }
+    if (alloc_n_ok > 0) {
+        alloc_n_ok--;
+    }
+
+    return alloc_buffer_org.at(buft)(buft, size);
+}
+
+void alloc_fail_init() {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(ggml_backend_dev_get(i));
+
+        if (alloc_buffer_org.emplace(buft, buft->iface.alloc_buffer).second) {
+            buft->iface.alloc_buffer = alloc_buffer_limited;
+        }
+    }
+}
+
+alloc_fail_scope::alloc_fail_scope(int n_ok) {
+    alloc_n_ok   = n_ok;
+    alloc_failed = false;
+}
+
+alloc_fail_scope::~alloc_fail_scope() {
+    alloc_n_ok = -1;
+}
+
+bool alloc_fail_scope::failed() const {
+    return alloc_failed;
 }
 
 //

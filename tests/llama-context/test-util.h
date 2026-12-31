@@ -102,6 +102,24 @@ bool blobs_equal(const std::vector<uint8_t> & a, const std::vector<uint8_t> & b)
 bool corrupt_state(std::vector<uint8_t> & data);
 
 //
+// out of memory
+//
+
+// let alloc_fail_scope reach the buffer types of all devices, call it before other threads use them
+void alloc_fail_init();
+
+// in this scope the device allocations of this thread fail after the first n_ok
+struct alloc_fail_scope {
+    explicit alloc_fail_scope(int n_ok);
+    ~alloc_fail_scope();
+
+    alloc_fail_scope(const alloc_fail_scope &) = delete;
+    alloc_fail_scope & operator=(const alloc_fail_scope &) = delete;
+
+    bool failed() const;
+};
+
+//
 // context
 //
 

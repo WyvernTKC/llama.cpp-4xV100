@@ -32,6 +32,9 @@ public:
     virtual void write_tensor_2d(size_t size, const std::vector<llama_io_tensor_2d> & parts);
     virtual bool layout_only() const { return false; }
 
+    // finish the tensor writes that were saved for later, returns false if that is not possible
+    virtual bool commit() { return true; }
+
     // bytes written so far
     virtual size_t n_bytes() = 0;
 

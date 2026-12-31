@@ -386,6 +386,8 @@ int main(int argc, char ** argv) {
 
     llama_backend_init();
 
+    alloc_fail_init();
+
     // run the full suite for a single model
     if (models_dir.empty()) {
         const int32_t n_threads = params.cpuparams.n_threads;
