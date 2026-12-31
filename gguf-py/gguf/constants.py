@@ -8211,6 +8211,8 @@ class VisionProjectorType:
     MINICPMV4_6    = "minicpmv4_6"
     MINICPMV4_7    = "minicpmv4_7"
     MINICPMO5_5    = "minicpmo5_5"
+    MINICPMO5_5_A  = "minicpmo5_5_a"
+    MINICPMO5_5_GEN = "minicpmo5_5_gen" # audio generation: speech LM + flow-matching DiT + causal HiFT
     MINICPM_OCR_1_0 = "minicpm_ocr_1_0"
     GRANITE_SPEECH = "granite_speech"  # audio
     NEMOTRON_TRANSCRIBE = "nemotron_transcribe"  # audio

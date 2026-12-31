@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import json
-from typing import Callable, Iterable, TYPE_CHECKING
+import re
+import wave
+from typing import Any, Callable, Iterable, TYPE_CHECKING
 
+import numpy as np
 import torch
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from torch import Tensor
 
 from .base import MmprojModel, ModelBase, TextModel, gguf, logger
@@ -228,7 +232,10 @@ class MiniCPMV4_6VisionModel(MmprojModel):
         assert self.hparams_vision is not None
 
         # projector type string is consumed by projector_type_from_string() in tools/mtmd/mtmd-impl.h
-        self.gguf_writer.add_clip_projector_type(self.projector_type)
+        if self.has_audio_encoder:
+            self.gguf_writer.add_clip_vision_projector_type(self.projector_type)
+        else:
+            self.gguf_writer.add_clip_projector_type(self.projector_type)
 
         self.gguf_writer.add_vision_projector_scale_factor(
             2 if self.downsample_mode == "4x" else 4)
@@ -424,8 +431,13 @@ class MiniCPMO5_5TextModel(Qwen3_5TextModel):
 
 @ModelBase.register("MiniCPMO")
 @ModelBase.example("openbmb/MiniCPM-o-5_5")
-class MiniCPMO5_5VisionModel(MiniCPMV4_6VisionModel):
+class MiniCPMO5_5MmprojModel(MiniCPMV4_6VisionModel):
+    # vision: see above; audio: a Whisper encoder with chunked attention, a two layer projector and mean pooling
+    # speech: a Llama speech LM over S3 codes, the CosyVoice2 flow encoder with a DiT estimator, a causal HiFT vocoder;
+    #   the S3 tokenizer and CAMPPlus read the reference voice
+    # ref: get_audio_embedding() and MiniCPMTTS in modeling_minicpmo.py
     projector_type = gguf.VisionProjectorType.MINICPMO5_5
+    has_audio_encoder = True
     default_scale_resolution = 448
     # rows of v.tok_embd_sep, the order must match mtmd_suffix_rows() in tools/mtmd/mtmd-impl.h
     tok_embd_sep = ["</image>", "<slice>", "</slice>", "\n"]
@@ -438,6 +450,160 @@ class MiniCPMO5_5VisionModel(MiniCPMV4_6VisionModel):
             "image_mean", self.preprocessor_config.get("norm_mean", [0.5, 0.5, 0.5]))
         self.preprocessor_config.setdefault(
             "image_std", self.preprocessor_config.get("norm_std", [0.5, 0.5, 0.5]))
+        assert self.hparams_audio is not None
+        assert not self.hparams_audio.get("scale_embedding") and self.hparams_audio["activation_function"] == "gelu"
+        self._gen_wn: dict[str, dict[str, Tensor]] = {}
+        self._gen_qkv: dict[str, dict[str, Tensor]] = {}
+        # a folder without the vocoder files gives an mmproj without speech output
+        self.dir_t2w = next((d for d in (self.dir_model / "assets" / "token2wav_causal_vocoder", self.dir_model / "token2wav")
+                             if (d / "flow.pt").is_file()), None)
+        if self.dir_t2w is None:
+            logger.warning("no token2wav files found, the mmproj will not have speech output")
+
+    def get_audio_config(self) -> dict[str, Any] | None:
+        ac = dict(self.global_config["audio_config"])
+        ac["hidden_size"] = ac["d_model"]
+        ac["intermediate_size"] = ac["encoder_ffn_dim"]
+        ac["num_attention_heads"] = ac["encoder_attention_heads"]
+        ac["num_hidden_layers"] = ac["encoder_layers"]
+        return ac
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        assert self.hparams_audio is not None
+        self.gguf_writer.add_clip_audio_projector_type(gguf.VisionProjectorType.MINICPMO5_5_A)
+        self.gguf_writer.add_audio_num_mel_bins(self.hparams_audio["num_mel_bins"])
+        self.gguf_writer.add_audio_attention_layernorm_eps(1e-5)  # nn.LayerNorm default
+        self.gguf_writer.add_audio_stack_factor(self.global_config["audio_pool_step"])
+        # an encoder frame is 20 ms
+        self.gguf_writer.add_audio_window_size(int(self.global_config["audio_chunk_length"] * 50))
+
+        if self.dir_t2w is None:
+            return
+        tc = self.global_config["tts_config"]
+        assert tc["num_vq"] == 1 and tc["normalize_projected_hidden"] and tc["attention_type"] == "full_attention", tc
+        self.gguf_writer.add_clip_has_gen_audio_encoder(True)
+        self.gguf_writer.add_clip_gen_audio_projector_type(gguf.VisionProjectorType.MINICPMO5_5_GEN)
+        self.gguf_writer.add_gen_audio_projection_dim(self.n_embd_text)
+        self.gguf_writer.add_gen_audio_embedding_length(tc["hidden_size"])
+        self.gguf_writer.add_gen_audio_feed_forward_length(tc["intermediate_size"])
+        self.gguf_writer.add_gen_audio_block_count(tc["num_hidden_layers"])
+        self.gguf_writer.add_gen_audio_head_count(tc["num_attention_heads"])
+        self.gguf_writer.add_gen_audio_attention_layernorm_eps(1e-6)  # LlamaConfig default
+        self.gguf_writer.add_gen_audio_default_voice("default")
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        if new_name.startswith("a.conv1d.") and new_name.endswith(".weight"):
+            return gguf.GGMLQuantizationType.F16
+        # read on the host
+        if new_name.startswith(("a.gen.hift.m_source.", "voice.")):
+            return gguf.GGMLQuantizationType.F32
+        # the conv ops have no BF16 kernels
+        if new_name.startswith(("a.gen.", "a.spk.", "a.s3tok.")):
+            return gguf.GGMLQuantizationType.F16 if n_dims >= 2 and new_name.endswith(".weight") else gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    @staticmethod
+    def _onnx_weights(path: Path) -> Iterable[tuple[str, Tensor]]:
+        # the exporter renames some weights to onnx::<op>_<n>, the path of the node that reads them still has the module name
+        import onnx
+        graph = onnx.load(str(path)).graph
+        init = {t.name: t for t in graph.initializer}
+        for node in graph.node:
+            module = node.name.strip("/").rsplit("/", 1)[0]
+            # nn.Sequential children repeat their parent: layer1/layer1.0, mlp/mlp.0
+            module = re.sub(r"(^|/)([^/]+)/\2\.", r"\1\2.", module).replace("/", ".")
+            for i, inp in enumerate(node.input):
+                if inp not in init:
+                    continue
+                data = torch.from_numpy(onnx.numpy_helper.to_array(init.pop(inp)).copy())
+                if not inp.startswith("onnx::"):
+                    yield inp, data
+                elif node.op_type == "MatMul":
+                    yield module + ".weight", data.T.contiguous()
+                else:
+                    yield module + (".bias" if i == 2 or node.op_type == "Add" else ".weight"), data
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        yield from super().generate_extra_tensors()
+        if self.dir_t2w is None:
+            return
+        for k, v in torch.load(self.dir_t2w / "flow.pt", map_location="cpu", weights_only=True).items():
+            for src, dst in (("encoder.", "a.gen.fenc."), ("decoder.estimator.", "a.gen.dit."), ("", "a.gen.flow.")):
+                if k.startswith(src):
+                    yield "gen:" + dst + k[len(src):], v
+                    break
+        for k, v in torch.load(self.dir_t2w / "hift.pt", map_location="cpu", weights_only=True).items():
+            yield "gen:a.gen.hift." + k, v
+
+        # CAMPPlus: the export folded these batch norms into the conv before them, an identity norm with the bias replaces them
+        for k, v in self._onnx_weights(self.dir_t2w / "campplus.onnx"):
+            base = k[:-len(".bias")]
+            fused = next((bn for pat, bn in (
+                (r"(.*\.|)conv([12])$",         r"\1bn\2"),
+                (r"(.*)\.shortcut\.0$",         r"\1.shortcut.1"),
+                (r"xvector\.tdnn\.linear$",     r"xvector.tdnn.nonlinear.batchnorm"),
+                (r"(.*tdnnd\d+)\.linear1$",     r"\1.nonlinear2.batchnorm"),
+                (r"xvector\.transit3\.linear$", r"xvector.out_nonlinear.batchnorm"),
+            ) if k.endswith(".bias") and (m := re.match(pat, base)) for bn in (m.expand(bn),)), None)
+            if fused is None:
+                yield "gen:a.spk." + k, v
+                continue
+            one = torch.ones_like(v)
+            yield f"gen:a.spk.{fused}.running_mean", torch.zeros_like(v)
+            yield f"gen:a.spk.{fused}.running_var", one - 1e-5  # the graph adds the eps back
+            yield f"gen:a.spk.{fused}.weight", one
+            yield f"gen:a.spk.{fused}.bias", v
+
+        # S3 tokenizer, under the names of the chatterbox checkpoint
+        for k, v in self._onnx_weights(self.dir_t2w / "speech_tokenizer_v2_25hz.onnx"):
+            k = re.sub(r"^blocks\.", "encoder.blocks.", re.sub(r"^conv([12])\.", r"encoder.conv\1.", k))
+            k = re.sub(r"^quantizer\.project_in", "quantizer._codebook.project_down", k)
+            yield "gen:a.s3tok." + k, v
+
+        # reference voices, mono 16 kHz
+        for voice, names in (("default", ("ref_audio_en.wav",)), ("chinese", ("ref_audio_zh.wav",))):
+            path = next((p for d in ("assets", "samples") for n in names if (p := self.dir_model / d / n).is_file()), None)
+            if path is None:
+                logger.warning(f"no clip for the voice {voice}")
+                continue
+            with wave.open(str(path)) as w:
+                assert w.getsampwidth() == 2, path
+                rate, n_ch = w.getframerate(), w.getnchannels()
+                pcm = np.frombuffer(w.readframes(w.getnframes()), np.int16).reshape(-1, n_ch).mean(axis=1) / 32768
+            if rate != 16000:
+                n_out = len(pcm) * 16000 // rate
+                pcm = np.fft.irfft(np.fft.rfft(pcm)[:n_out // 2 + 1], n_out) * n_out / len(pcm)
+            yield f"gen:voice.{voice}.pcm", torch.from_numpy(pcm.astype(np.float32))
+
+    def _modify_gen(self, data_torch: Tensor, name: str) -> Iterable[tuple[str, Tensor]]:
+        # torch weight_norm: weight = g * v / |v| over the dims after the first
+        if ".parametrizations.weight.original" in name:
+            base = name.split(".parametrizations.")[0]
+            wn = self._gen_wn.setdefault(base, {})
+            wn[name[-1]] = data_torch
+            if len(wn) == 2:
+                del self._gen_wn[base]
+                g, v = wn["0"].float(), wn["1"].float()
+                yield f"{base}.weight", g * v / v.norm(dim=tuple(range(1, v.dim())), keepdim=True)
+            return
+        # one matmul for q, k and v
+        if m := re.match(r"(a\.gen\.dit\.blocks\.\d+\.attn\.|a\.gen\.lm\.blk\.\d+\.attn_)(?:to_)?([qkv])\.(weight|bias)$", name):
+            qkv = self._gen_qkv.setdefault(f"{m[1]}qkv.{m[3]}", {})
+            qkv[m[2]] = data_torch
+            if len(qkv) == 3:
+                del self._gen_qkv[f"{m[1]}qkv.{m[3]}"]
+                yield f"{m[1]}qkv.{m[3]}", torch.cat([qkv[c] for c in "qkv"])
+            return
+        # a window of frames [channels, kernel] is one contiguous row for the graph
+        if re.match(r"a\.gen\.dit\.blocks\.\d+\.conv\.block\.[16]\.weight$", name):
+            data_torch = data_torch.permute(0, 2, 1).contiguous()
+        yield name, data_torch
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        if left := sorted(self._gen_wn) + sorted(self._gen_qkv):
+            raise ValueError(f"Unprocessed tensors: {left}")
 
     def get_downsample_mode(self) -> str:
         return self.preprocessor_config.get(
@@ -449,8 +615,11 @@ class MiniCPMO5_5VisionModel(MiniCPMV4_6VisionModel):
         # keep the text tok_embd, the separator rows are taken from it in modify_tensors
         if name == cls.text_embed_name:
             return item
-        # keep only the vision tower and the final merger
-        if not name.startswith(("vpm.", "resampler.")):
+        # the speaker projector and the projector norms are not used with tts_config.disable_spk_emb and l2_norm
+        if name.startswith(("tts.projector_spk", "tts.projector_semantic_norm.", "tts.model.embed_tokens.")):
+            return None
+        # keep only the vision tower, the final merger, the audio encoder and the speech LM
+        if not name.startswith(("vpm.", "resampler.", "apm.", "audio_projection_layer.", "tts.", "gen:")):
             return None
         return item
 
@@ -476,4 +645,39 @@ class MiniCPMO5_5VisionModel(MiniCPMV4_6VisionModel):
             # the tile separators are text tokens; clip appends their embeddings so that one chunk holds the whole image
             yield self.format_tensor_name(gguf.MODEL_TENSOR.V_TOK_EMBD_SEP, suffix=""), data_torch[self._sep_token_ids()]
             return
+        if name.startswith("gen:"):
+            yield from self._modify_gen(data_torch, name[len("gen:"):])
+            return
+        if name.startswith("tts."):
+            if self.dir_t2w is None:
+                return
+            name = name[len("tts."):]
+            for src, dst in (
+                ("emb_text.",                    "token_embd."),
+                ("emb_code.0.",                  "code_embd."),
+                ("head_code.0.",                 "output."),
+                ("projector_semantic.linear",    "proj"),
+                ("model.norm.",                  "output_norm."),
+                ("model.layers.",                "blk."),
+                (".input_layernorm.",            ".ln1."),
+                (".post_attention_layernorm.",   ".ln2."),
+                (".self_attn.o_proj.",           ".attn_out."),
+                (".self_attn.q_proj.",           ".attn_q."),
+                (".self_attn.k_proj.",           ".attn_k."),
+                (".self_attn.v_proj.",           ".attn_v."),
+                (".mlp.gate_proj.",              ".ffn_gate."),
+                (".mlp.up_proj.",                ".ffn_up."),
+                (".mlp.down_proj.",              ".ffn_down."),
+            ):
+                name = name.replace(src, dst)
+            yield from self._modify_gen(data_torch, "a.gen.lm." + name)
+            return
+        if name.startswith("audio_projection_layer.linear"):
+            idx, suffix = name[len("audio_projection_layer.linear"):].split(".")
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.A_MMPROJ, int(idx), suffix=f".{suffix}"), data_torch
+            return
+        if name.startswith("apm."):
+            name = "audio_tower." + name[len("apm."):]
+            if name in ("audio_tower.conv1.bias", "audio_tower.conv2.bias"):
+                data_torch = data_torch.unsqueeze(-1)
         yield from super().modify_tensors(data_torch, name, bid)
