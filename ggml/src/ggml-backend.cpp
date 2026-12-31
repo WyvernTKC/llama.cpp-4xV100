@@ -12,6 +12,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-unit-major.h"
 #include "ggml-alloc.h"
+#include "ggml-alloc-impl.h"
 #include "ggml-impl.h"
 
 #include <assert.h>
@@ -2363,7 +2364,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         if (shared && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
             ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
         }
-        if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+        if (!ggml_gallocr_alloc_graph_reserved(sched->galloc, &sched->graph)) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             return false;
         }

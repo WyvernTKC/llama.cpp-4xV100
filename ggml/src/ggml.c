@@ -2050,10 +2050,62 @@ struct ggml_tensor * ggml_set_name(struct ggml_tensor * tensor, const char * nam
     return tensor;
 }
 
+// a format of plain text, %s and %d
+static bool ggml_name_format_is_simple(const char * fmt) {
+    for (const char * c = fmt; *c != '\0'; c++) {
+        if (*c == '%') {
+            c++;
+            if (*c != 's' && *c != 'd') {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 struct ggml_tensor * ggml_format_name(struct ggml_tensor * tensor, const char * fmt, ...) {
     va_list args;
     va_start(args, fmt);
-    vsnprintf(tensor->name, sizeof(tensor->name), fmt, args);
+    if (!ggml_name_format_is_simple(fmt)) {
+        vsnprintf(tensor->name, sizeof(tensor->name), fmt, args);
+        va_end(args);
+        return tensor;
+    }
+
+    // every node of a graph gets a name or two like "%s-%d" or "%s (view)", vsnprintf was a third of the time to build one
+    const size_t n_max = sizeof(tensor->name) - 1;
+    size_t n = 0;
+    for (const char * c = fmt; *c != '\0'; c++) {
+        if (*c != '%') {
+            if (n < n_max) {
+                tensor->name[n++] = *c;
+            }
+            continue;
+        }
+        c++;
+        if (*c == 's') {
+            const char * s = va_arg(args, const char *);
+            for (s = s ? s : "(null)"; n < n_max && *s != '\0'; s++) {
+                tensor->name[n++] = *s;
+            }
+        } else {
+            const int v = va_arg(args, int);
+            unsigned int u = v < 0 ? 0u - (unsigned int) v : (unsigned int) v;
+            char digits[16];
+            int  n_digits = 0;
+            do {
+                digits[n_digits++] = (char) ('0' + u % 10);
+                u /= 10;
+            } while (u != 0);
+            if (v < 0) {
+                digits[n_digits++] = '-';
+            }
+            while (n_digits > 0 && n < n_max) {
+                tensor->name[n++] = digits[--n_digits];
+            }
+        }
+    }
+    tensor->name[n] = '\0';
     va_end(args);
     return tensor;
 }

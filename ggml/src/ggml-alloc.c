@@ -1,4 +1,5 @@
 #include "ggml-alloc.h"
+#include "ggml-alloc-impl.h"
 #include "ggml-backend-impl.h"
 #include "ggml.h"
 #include "ggml-impl.h"
@@ -479,6 +480,9 @@ struct hash_node {
     struct buffer_address addr;
     int first; // place in the graph where the tensor is first seen
     bool allocated;
+    // the size of the tensor in a buffer type, asked for several times in a plan (a meta buffer type derives it)
+    ggml_backend_buffer_type_t size_buft;
+    size_t size;
 };
 
 struct tensor_alloc {
@@ -681,16 +685,26 @@ static bool ggml_gallocr_is_allocated(ggml_gallocr_t galloc, struct ggml_tensor 
         || ggml_gallocr_is_own(galloc, t); // tensor will be allocated by galloc
 }
 
+// the size of a tensor of the graph that is being planned
+static size_t ggml_gallocr_tensor_size(ggml_gallocr_t galloc, ggml_backend_buffer_type_t buft, struct ggml_tensor * t) {
+    struct hash_node * hn = ggml_gallocr_hash_get(galloc, t);
+    if (hn->size_buft != buft) {
+        hn->size_buft = buft;
+        hn->size      = ggml_backend_buft_get_alloc_size(buft, t);
+    }
+    return hn->size;
+}
+
 // an empty tensor still takes space: a chunk of only empty tensors would get a zero-size buffer with a NULL base
-static size_t ggml_gallocr_alloc_size(ggml_backend_buffer_type_t buft, const struct ggml_tensor * t) {
-    return MAX(ggml_backend_buft_get_alloc_size(buft, t), 1);
+static size_t ggml_gallocr_alloc_size(ggml_gallocr_t galloc, ggml_backend_buffer_type_t buft, struct ggml_tensor * t) {
+    return MAX(ggml_gallocr_tensor_size(galloc, buft, t), 1);
 }
 
 // a buffer type can size two tensors of the same layout differently: the meta backend sizes a graph input by its largest
 // per-device slice, a node by the whole tensor
 static bool ggml_gallocr_fits(ggml_gallocr_t galloc, struct ggml_tensor * node, struct ggml_tensor * parent) {
     ggml_backend_buffer_type_t buft = galloc->bufts[ggml_gallocr_hash_get(galloc, parent)->buffer_id];
-    return ggml_gallocr_alloc_size(buft, node) <= ggml_gallocr_alloc_size(buft, parent);
+    return ggml_gallocr_alloc_size(galloc, buft, node) <= ggml_gallocr_alloc_size(galloc, buft, parent);
 }
 
 // free the extra space at the end if the new tensor is smaller
@@ -698,8 +712,8 @@ static void ggml_gallocr_free_extra_space(ggml_gallocr_t galloc, struct ggml_ten
     struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
     struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
 
-    size_t parent_size = ggml_gallocr_alloc_size(galloc->bufts[p_hn->buffer_id], parent);
-    size_t node_size = ggml_gallocr_alloc_size(galloc->bufts[hn->buffer_id], node);
+    size_t parent_size = ggml_gallocr_alloc_size(galloc, galloc->bufts[p_hn->buffer_id], parent);
+    size_t node_size = ggml_gallocr_alloc_size(galloc, galloc->bufts[hn->buffer_id], node);
 
     GGML_ASSERT(parent_size >= node_size);
 
@@ -780,7 +794,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
         // allocate tensor from the buffer
         struct ggml_dyn_tallocr * alloc = galloc->buf_tallocs[buffer_id];
         ggml_backend_buffer_type_t buft = galloc->bufts[buffer_id];
-        size_t size = ggml_gallocr_alloc_size(buft, node);
+        size_t size = ggml_gallocr_alloc_size(galloc, buft, node);
         hn->buffer_id = buffer_id;
         hn->addr = ggml_dyn_tallocr_alloc(alloc, size, node);
     }
@@ -797,7 +811,7 @@ static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * n
     int buffer_id = hn->buffer_id;
     struct ggml_dyn_tallocr * alloc = galloc->buf_tallocs[buffer_id];
     ggml_backend_buffer_type_t buft = galloc->bufts[buffer_id];
-    size_t size = ggml_gallocr_alloc_size(buft, node);
+    size_t size = ggml_gallocr_alloc_size(galloc, buft, node);
 
     AT_PRINTF("%s: freeing %s at {chunk=%d, offset=%zu} (%zu bytes) - n_free_blocks = %d\n",
         __func__, node->name, hn->addr.chunk, hn->addr.offset, size, alloc->chunks[hn->addr.chunk]->n_free_blocks);
@@ -1002,7 +1016,7 @@ static bool ggml_gallocr_reserve_n_impl(
             struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
             node_alloc->dst.buffer_id = hn->buffer_id;
             node_alloc->dst.addr = hn->addr;
-            node_alloc->dst.size_max  = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
+            node_alloc->dst.size_max  = ggml_gallocr_tensor_size(galloc, galloc->bufts[hn->buffer_id], node);
         }
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             struct ggml_tensor * src = node->src[j];
@@ -1014,7 +1028,7 @@ static bool ggml_gallocr_reserve_n_impl(
                 struct hash_node * hn = ggml_gallocr_hash_get(galloc, src);
                 node_alloc->src[j].buffer_id = hn->buffer_id;
                 node_alloc->src[j].addr = hn->addr;
-                node_alloc->src[j].size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], src);
+                node_alloc->src[j].size_max = ggml_gallocr_tensor_size(galloc, galloc->bufts[hn->buffer_id], src);
             }
         }
     }
@@ -1034,7 +1048,7 @@ static bool ggml_gallocr_reserve_n_impl(
         } else {
             galloc->leaf_allocs[i].leaf.buffer_id = hn->buffer_id;
             galloc->leaf_allocs[i].leaf.addr = hn->addr;
-            galloc->leaf_allocs[i].leaf.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
+            galloc->leaf_allocs[i].leaf.size_max = ggml_gallocr_tensor_size(galloc, galloc->bufts[hn->buffer_id], leaf);
         }
     }
 
@@ -1240,6 +1254,15 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
 #endif
             return false;
         }
+    }
+    return ggml_gallocr_alloc_graph_reserved(galloc, graph);
+}
+
+bool ggml_gallocr_alloc_graph_reserved(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    galloc->edges_changed = false;
+    GGML_ASSERT(galloc->n_nodes == graph->n_nodes && galloc->n_leafs == graph->n_leafs);
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        GGML_ASSERT(galloc->buffers[i] != NULL);
     }
 
     // reset buffers
