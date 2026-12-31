@@ -1175,6 +1175,10 @@ extern "C" {
     // TODO: rename to avoid confusion with llama_get_embeddings()
     LLAMA_API void llama_set_embeddings(struct llama_context * ctx, bool embeddings);
 
+    // With embeddings on, every token of a batch is an output. If masked is true, only the tokens marked as outputs are
+    // Unlike llama_set_embeddings(), a change does not reserve the graphs again
+    LLAMA_API void llama_set_embeddings_masked(struct llama_context * ctx, bool masked);
+
     // Set whether to use causal attention or not
     // If set to true, the model will only attend to the past tokens
     LLAMA_API void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn);

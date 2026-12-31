@@ -2136,6 +2136,13 @@ void llama_context::set_embeddings(bool value) {
     cparams.embeddings = value;
 }
 
+void llama_context::set_embeddings_masked(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    // the reserved graphs output all tokens, a graph with fewer outputs fits in them
+    cparams.embeddings_masked = value;
+}
+
 void llama_context::set_embeddings_nextn(bool value, bool masked) {
     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
 
@@ -3028,7 +3035,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const int64_t n_vocab = vocab.n_tokens();
 
     // when computing embeddings, all tokens are output
-    const bool output_all   = cparams.embeddings;
+    const bool output_all   = cparams.embeddings && !cparams.embeddings_masked;
     // non-causal attention needs the whole sequence in one ubatch
     const bool embd_all     = output_all || !cparams.causal_attn;
     const bool has_samplers = !sampling.samplers.empty();
@@ -6699,6 +6706,10 @@ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void *
 
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {
     ctx->set_embeddings(embeddings);
+}
+
+void llama_set_embeddings_masked(llama_context * ctx, bool masked) {
+    ctx->set_embeddings_masked(masked);
 }
 
 void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {

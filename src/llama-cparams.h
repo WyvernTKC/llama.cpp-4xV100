@@ -73,6 +73,7 @@ struct llama_cparams {
     std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+    bool embeddings_masked = false; // embeddings: only the tokens marked as outputs are outputs, not all
     bool embeddings_layer_inp_block = false; // hyper-connection models: extract the mixed stream that enters the layer's first block
 
     enum llama_context_type ctx_type;
