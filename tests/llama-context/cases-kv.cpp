@@ -390,20 +390,16 @@ struct case_state_async : ctx_test {
             return case_result::fail();
         }
 
-        CTX_REQUIRE(blobs_equal(blob_ref, blob_host),   "the async host save differs from the save after a wait");
-        CTX_REQUIRE(blobs_equal(blob_ref, blob_host_2), "the second async host save differs from the save after a wait");
+        // compare the restored states, not the saves: an async save can have another layout than a save after a wait
+        const auto restores_ref = [&](uint32_t flags, const std::vector<uint8_t> & blob) {
+            std::vector<uint8_t> blob_again;
+            return seq_rm(ctx.get(), 0) && set_seq_state(ctx.get(), 0, flags, blob) &&
+                get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, blob_again) && blobs_equal(blob_ref, blob_again);
+        };
 
-        if (!seq_rm(ctx.get(), 0) || !set_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE, blob_dev)) {
-            TLOG_ERR("%s: failed to restore the async device save\n", __func__);
-            return case_result::fail();
-        }
-
-        std::vector<uint8_t> blob_dev_host;
-        if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, blob_dev_host)) {
-            return case_result::fail();
-        }
-
-        CTX_REQUIRE(blobs_equal(blob_ref, blob_dev_host), "the async device save differs from the save after a wait");
+        CTX_REQUIRE(restores_ref(LLAMA_STATE_SEQ_FLAGS_NONE,      blob_host),   "the async host save differs from the save after a wait");
+        CTX_REQUIRE(restores_ref(LLAMA_STATE_SEQ_FLAGS_NONE,      blob_host_2), "the second async host save differs from the save after a wait");
+        CTX_REQUIRE(restores_ref(LLAMA_STATE_SEQ_FLAGS_ON_DEVICE, blob_dev),    "the async device save differs from the save after a wait");
 
         return case_result::pass();
     }
