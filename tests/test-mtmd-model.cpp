@@ -3731,10 +3731,10 @@ static void g6_tensor_data(mmproj_writer & w, const std::string & name, const st
     gguf_add_tensor(w.gguf.get(), t);
 }
 
-// chatterbox s3gen: flow encoder (512 wide, 8 heads of 64), cfm estimator, hift vocoder, s3 tokenizer (20 heads of 64)
+// CosyVoice2 parts of chatterbox and minicpmo: flow encoder (512 wide, 8 heads of 64), hift vocoder, s3 tokenizer (20 heads of 64)
 // n_codes: speech tokens; the reference path needs all 3^8 fsq codes
-static void g6_chatterbox_gen(mmproj_writer & w, const enc_hparams & hp, int64_t n_codes, int n_s3tok_blk, bool meanflow, bool mixed) {
-    add_gen_audio_kv(w, PROJECTOR_TYPE_CHATTERBOX, hp, mixed);
+// causal: minicpmo, its convs keep their last frames for the next call
+static void g6_cosyvoice(mmproj_writer & w, int64_t n_codes, int n_s3tok_blk, bool causal) {
     const int64_t d = 512;
     auto lin = [&](const std::string & p, int64_t n_in, int64_t n_out, bool bias = true) {
         w.tensor(p + ".weight", {n_in, n_out});
@@ -3771,8 +3771,9 @@ static void g6_chatterbox_gen(mmproj_writer & w, const enc_hparams & hp, int64_t
     lin("a.gen.flow.spk_embed_affine_layer", 192, 80);
     lin("a.gen.fenc.embed.out.0", d, d);
     norm("a.gen.fenc.embed.out.1", d);
-    conv("a.gen.fenc.pre_lookahead_layer.conv1", 4, d, 32);
-    conv("a.gen.fenc.pre_lookahead_layer.conv2", 3, 32, d);
+    const int64_t n_pre = causal ? d : 32;
+    conv("a.gen.fenc.pre_lookahead_layer.conv1", 4, d, n_pre);
+    conv("a.gen.fenc.pre_lookahead_layer.conv2", 3, n_pre, d);
     enc_layer("a.gen.fenc.encoders.0");
     conv("a.gen.fenc.up_layer.conv", 5, d, 32);
     lin("a.gen.fenc.up_embed.out.0", 32, d);
@@ -3780,6 +3781,76 @@ static void g6_chatterbox_gen(mmproj_writer & w, const enc_hparams & hp, int64_t
     enc_layer("a.gen.fenc.up_encoders.0");
     norm("a.gen.fenc.after_norm", d);
     lin("a.gen.flow.encoder_proj", d, 80);
+
+    // hift: upsample x8, x5, x3 (120 stft frames per mel frame), the source stft is downsampled to each stage
+    const int64_t ups_k[3]  = { 16, 11, 7 };
+    const int64_t down_k[3] = { 30, 6, 1 };
+    const int64_t ch[4]     = { 32, 16, 8, 4 };
+    auto hres = [&](const std::string & p, int64_t n) {
+        for (int j = 0; j < 3; j++) {
+            w.norm(fmt("%s.activations1.%d.alpha", p.c_str(), j), n);
+            w.norm(fmt("%s.activations2.%d.alpha", p.c_str(), j), n);
+            conv(fmt("%s.convs1.%d", p.c_str(), j), 3, n, n);
+            conv(fmt("%s.convs2.%d", p.c_str(), j), 3, n, n);
+        }
+    };
+    conv("a.gen.hift.conv_pre", causal ? 5 : 7, 80, ch[0]);
+    for (int i = 0; i < 3; i++) {
+        // chatterbox: transposed convs, causal: convs after a repeat
+        w.tensor(fmt("a.gen.hift.ups.%d.weight", i), {ups_k[i], ch[causal ? i : i + 1], ch[causal ? i + 1 : i]});
+        w.tensor(fmt("a.gen.hift.ups.%d.bias", i), {ch[i + 1]});
+        conv(fmt("a.gen.hift.source_downs.%d", i), down_k[i], 18, ch[i + 1]);
+        hres(fmt("a.gen.hift.source_resblocks.%d", i), ch[i + 1]);
+        for (int j = 0; j < 3; j++) {
+            hres(fmt("a.gen.hift.resblocks.%d", 3 * i + j), ch[i + 1]);
+        }
+    }
+    conv("a.gen.hift.conv_post", 7, ch[3], 18);
+    conv("a.gen.hift.f0_predictor.condnet.0", causal ? 4 : 3, 80, 16);
+    for (int i = 2; i <= (causal ? 8 : 2); i += 2) {
+        conv(fmt("a.gen.hift.f0_predictor.condnet.%d", i), 3, 16, 16);
+    }
+    lin("a.gen.hift.f0_predictor.classifier", 16, 1);
+    w.tensor("a.gen.hift.m_source.l_linear.weight", {9});
+    w.tensor("a.gen.hift.m_source.l_linear.bias", {1});
+
+    // s3 tokenizer, 1280 wide
+    const int64_t ds = 1280;
+    conv("a.s3tok.encoder.conv1", 3, 128, 32);
+    conv("a.s3tok.encoder.conv2", 3, 32, ds);
+    for (int i = 0; i < n_s3tok_blk; i++) {
+        const std::string p = fmt("a.s3tok.encoder.blocks.%d", i);
+        norm(p + ".attn_ln", ds);
+        lin(p + ".attn.query", ds, ds);
+        lin(p + ".attn.key", ds, ds, false);
+        lin(p + ".attn.value", ds, ds);
+        w.tensor(p + ".attn.fsmn_block.weight", {5, 1, ds});
+        lin(p + ".attn.out", ds, ds);
+        norm(p + ".mlp_ln", ds);
+        lin(p + ".mlp.0", ds, 32);
+        lin(p + ".mlp.2", 32, ds);
+    }
+    lin("a.s3tok.quantizer._codebook.project_down", ds, 8);
+}
+
+static void g6_chatterbox_gen(mmproj_writer & w, const enc_hparams & hp, int64_t n_codes, int n_s3tok_blk, bool meanflow, bool mixed) {
+    add_gen_audio_kv(w, PROJECTOR_TYPE_CHATTERBOX, hp, mixed);
+    g6_cosyvoice(w, n_codes, n_s3tok_blk, false);
+    const int64_t d = 512;
+    auto lin = [&](const std::string & p, int64_t n_in, int64_t n_out, bool bias = true) {
+        w.tensor(p + ".weight", {n_in, n_out});
+        if (bias) {
+            w.tensor(p + ".bias", {n_out});
+        }
+    };
+    auto conv = [&](const std::string & p, int64_t k, int64_t n_in, int64_t n_out) {
+        w.tensor(p + ".weight", {k, n_in, n_out});
+        w.tensor(p + ".bias", {n_out});
+    };
+    auto norm = [&](const std::string & p, int64_t n) {
+        w.norm(p + ".weight", n);
+        w.tensor(p + ".bias", {n});
+    };
 
     // cfm estimator: down, mid, up with skip; the input is [noise, mu, spks, cond] = 4 x 80 channels
     const int64_t c  = 64;
@@ -3820,55 +3891,123 @@ static void g6_chatterbox_gen(mmproj_writer & w, const enc_hparams & hp, int64_t
     causal("a.gen.est.final_block", c);
     conv("a.gen.est.final_proj", 1, c, 80);
 
-    // hift: upsample x8, x5, x3 (120 stft frames per mel frame), the source stft is downsampled to each stage
-    const int64_t ups_k[3]  = { 16, 11, 7 };
-    const int64_t down_k[3] = { 30, 6, 1 };
-    const int64_t ch[4]     = { 32, 16, 8, 4 };
-    auto hres = [&](const std::string & p, int64_t n) {
-        for (int j = 0; j < 3; j++) {
-            w.norm(fmt("%s.activations1.%d.alpha", p.c_str(), j), n);
-            w.norm(fmt("%s.activations2.%d.alpha", p.c_str(), j), n);
-            conv(fmt("%s.convs1.%d", p.c_str(), j), 3, n, n);
-            conv(fmt("%s.convs2.%d", p.c_str(), j), 3, n, n);
-        }
-    };
-    conv("a.gen.hift.conv_pre", 7, 80, ch[0]);
-    for (int i = 0; i < 3; i++) {
-        w.tensor(fmt("a.gen.hift.ups.%d.weight", i), {ups_k[i], ch[i + 1], ch[i]});
-        w.tensor(fmt("a.gen.hift.ups.%d.bias", i), {ch[i + 1]});
-        conv(fmt("a.gen.hift.source_downs.%d", i), down_k[i], 18, ch[i + 1]);
-        hres(fmt("a.gen.hift.source_resblocks.%d", i), ch[i + 1]);
-        for (int j = 0; j < 3; j++) {
-            hres(fmt("a.gen.hift.resblocks.%d", 3 * i + j), ch[i + 1]);
-        }
-    }
-    conv("a.gen.hift.conv_post", 7, ch[3], 18);
-    conv("a.gen.hift.f0_predictor.condnet.0", 3, 80, 16);
-    conv("a.gen.hift.f0_predictor.condnet.2", 3, 16, 16);
-    lin("a.gen.hift.f0_predictor.classifier", 16, 1);
-    w.tensor("a.gen.hift.m_source.l_linear.weight", {9});
-    w.tensor("a.gen.hift.m_source.l_linear.bias", {1});
-
-    // s3 tokenizer, 1280 wide
-    const int64_t ds = 1280;
-    conv("a.s3tok.encoder.conv1", 3, 128, 32);
-    conv("a.s3tok.encoder.conv2", 3, 32, ds);
-    for (int i = 0; i < n_s3tok_blk; i++) {
-        const std::string p = fmt("a.s3tok.encoder.blocks.%d", i);
-        norm(p + ".attn_ln", ds);
-        lin(p + ".attn.query", ds, ds);
-        lin(p + ".attn.key", ds, ds, false);
-        lin(p + ".attn.value", ds, ds);
-        w.tensor(p + ".attn.fsmn_block.weight", {5, 1, ds});
-        lin(p + ".attn.out", ds, ds);
-        norm(p + ".mlp_ln", ds);
-        lin(p + ".mlp.0", ds, 32);
-        lin(p + ".mlp.2", 32, ds);
-    }
-    lin("a.s3tok.quantizer._codebook.project_down", ds, 8);
-
     // talker speech table, its width is the backbone width
     w.tensor(fmt(TN_A_GEN_CODE_OUT_EMBD, "weight"), {hp.n_proj, n_codes});
+}
+
+// CAMPPlus speaker encoder: 80 mel bins -> 192
+static void g6_campplus(mmproj_writer & w) {
+    auto bn = [&](const std::string & p, int64_t n) {
+        w.tensor(p + ".running_mean", {n});
+        w.norm(p + ".running_var", n);
+        w.norm(p + ".weight", n);
+        w.tensor(p + ".bias", {n});
+    };
+    auto res2d = [&](const std::string & p, bool shortcut) {
+        w.tensor(p + ".conv1.weight", {3, 3, 32, 32});
+        bn(p + ".bn1", 32);
+        w.tensor(p + ".conv2.weight", {3, 3, 32, 32});
+        bn(p + ".bn2", 32);
+        if (shortcut) {
+            w.tensor(p + ".shortcut.0.weight", {1, 1, 32, 32});
+            bn(p + ".shortcut.1", 32);
+        }
+    };
+    // fcm front: 32 channels, the frequency axis 80 -> 10 gives 320 rows
+    w.tensor("a.spk.head.conv1.weight", {3, 3, 1, 32});
+    bn("a.spk.head.bn1", 32);
+    res2d("a.spk.head.layer1.0", true);
+    res2d("a.spk.head.layer1.1", false);
+    res2d("a.spk.head.layer2.0", true);
+    res2d("a.spk.head.layer2.1", false);
+    w.tensor("a.spk.head.conv2.weight", {3, 3, 32, 32});
+    bn("a.spk.head.bn2", 32);
+    w.tensor("a.spk.xvector.tdnn.linear.weight", {5, 320, 128});
+    bn("a.spk.xvector.tdnn.nonlinear.batchnorm", 128);
+    // one cam layer per block (growth 32), the last transit gives the 512 channels of the stats pooling
+    const int64_t transit_out[3] = { 128, 128, 512 };
+    int64_t n_ch = 128;
+    for (int b = 1; b <= 3; b++) {
+        const std::string p = fmt("a.spk.xvector.block%d.tdnnd1", b);
+        bn(p + ".nonlinear1.batchnorm", n_ch);
+        w.tensor(p + ".linear1.weight", {1, n_ch, 64});
+        bn(p + ".nonlinear2.batchnorm", 64);
+        w.tensor(p + ".cam_layer.linear_local.weight", {3, 64, 32});
+        w.tensor(p + ".cam_layer.linear1.weight", {1, 64, 32});
+        w.tensor(p + ".cam_layer.linear1.bias", {32});
+        w.tensor(p + ".cam_layer.linear2.weight", {1, 32, 32});
+        w.tensor(p + ".cam_layer.linear2.bias", {32});
+        const std::string t = fmt("a.spk.xvector.transit%d", b);
+        bn(t + ".nonlinear.batchnorm", n_ch + 32);
+        w.tensor(t + ".linear.weight", {1, n_ch + 32, transit_out[b - 1]});
+        n_ch = transit_out[b - 1];
+    }
+    bn("a.spk.xvector.out_nonlinear.batchnorm", 512);
+    w.tensor("a.spk.xvector.dense.linear.weight", {1, 1024, 192});
+    bn("a.spk.xvector.dense.nonlinear.batchnorm", 192);
+}
+
+// minicpmo speech: a llama over the audio codes, the DiT estimator of the flow, a causal vocoder, and the voice encoders
+static void g6_minicpmo_gen(mmproj_writer & w, const enc_hparams & hp) {
+    add_gen_audio_kv(w, PROJECTOR_TYPE_MINICPMO5_5_GEN, hp);
+    const int64_t n_codes = 6561;
+    const int64_t n_embd  = hp.n_embd;
+    const int64_t n_ff    = hp.n_ff;
+    const int64_t d       = 512;
+    auto lin = [&](const std::string & p, int64_t n_in, int64_t n_out) {
+        w.tensor(p + ".weight", {n_in, n_out});
+        w.tensor(p + ".bias", {n_out});
+    };
+    auto norm = [&](const std::string & p, int64_t n) {
+        w.norm(p + ".weight", n);
+        w.tensor(p + ".bias", {n});
+    };
+    g6_cosyvoice(w, n_codes, 1, true);
+    g6_campplus(w);
+
+    w.tensor("a.gen.lm.token_embd.weight", {n_embd, 248102}); // up to its last special token
+    w.tensor("a.gen.lm.code_embd.weight",  {n_embd, n_codes + 1});
+    w.tensor("a.gen.lm.output.weight",     {n_embd, n_codes + 1});
+    w.norm("a.gen.lm.output_norm.weight", n_embd);
+    lin("a.gen.lm.proj1", hp.n_proj, n_embd);
+    lin("a.gen.lm.proj2", n_embd, n_embd);
+    for (int i = 0; i < (int) hp.n_layer; i++) {
+        const std::string p = fmt("a.gen.lm.blk.%d", i);
+        w.norm(p + ".ln1.weight", n_embd);
+        w.norm(p + ".ln2.weight", n_embd);
+        w.tensor(p + ".attn_qkv.weight", {n_embd, 3 * n_embd});
+        w.tensor(p + ".attn_out.weight", {n_embd, n_embd});
+        w.tensor(p + ".ffn_gate.weight", {n_embd, n_ff});
+        w.tensor(p + ".ffn_up.weight",   {n_embd, n_ff});
+        w.tensor(p + ".ffn_down.weight", {n_ff, n_embd});
+    }
+
+    lin("a.gen.dit.t_embedder.mlp.0", 256, d);
+    lin("a.gen.dit.t_embedder.mlp.2", d, d);
+    lin("a.gen.dit.in_proj", 320, d);
+    for (int i = 0; i < 2; i++) {
+        const std::string p = fmt("a.gen.dit.blocks.%d", i);
+        lin(p + ".attn.qkv", d, 3 * d);
+        lin(p + ".attn.proj", d, d);
+        norm(p + ".attn.q_norm", 64);
+        norm(p + ".attn.k_norm", 64);
+        for (const char * c : { ".conv.block.1", ".conv.block.6" }) {
+            w.tensor(p + c + ".weight", {d, 3, d});
+            w.tensor(p + c + ".bias", {d});
+        }
+        norm(p + ".conv.block.3", d);
+        lin(p + ".mlp.fc1", d, 64);
+        lin(p + ".mlp.fc2", 64, d);
+        lin(p + ".adaLN_modulation.1", d, 9 * d);
+    }
+    lin("a.gen.dit.final_layer.adaLN_modulation.1", d, 2 * d);
+    lin("a.gen.dit.final_layer.linear", d, 80);
+
+    std::vector<float> pcm(2 * 16000);
+    for (size_t i = 0; i < pcm.size(); i++) {
+        pcm[i] = 0.3f * sinf(2.0f * TEST_PI * 220.0f * i / 16000.0f) + 0.05f * g_normal_pool[i % NORMAL_POOL_SIZE];
+    }
+    g6_tensor_data(w, "voice.v0.pcm", {(int64_t) pcm.size()}, pcm);
 }
 
 static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & tm) {
@@ -4484,6 +4623,48 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
                     return true;
                 };
             } break;
+        case PROJECTOR_TYPE_MINICPMO5_5_GEN:
+            {
+                g6_minicpmo_gen(w, hp);
+                tm.gen = [](mtmd_context * ctx, std::vector<float> & out) {
+                    auto st = g6_gen_state(ctx);
+                    mtmd::bitmap voice(mtmd_gen_audio_get_voice(ctx, "v0"));
+                    if (!st || !voice.ptr || mtmd_gen_state_set_voice(ctx, st.get(), voice.ptr.get()) != 0) {
+                        return false;
+                    }
+                    // the speech LM samples its codes, so they are only counted
+                    std::vector<int32_t> text  = { 5, 6, 7 };
+                    std::vector<float>   feats = g6_normal(text.size() * 128, "mcpo.hidden");
+                    mtmd_gen_inp inp = mtmd_gen_inp_default(ctx);
+                    inp.type    = MTMD_GEN_PROCESS_TYPE_GEN_CODE;
+                    inp.codes   = text.data();
+                    inp.n_codes = text.size();
+                    inp.feats   = feats.data();
+                    inp.n_feats = feats.size();
+                    mtmd_gen_out o{};
+                    if (mtmd_gen_audio_process(ctx, st.get(), &inp, &o) != 0 || (o.n_codes == 0 && !o.is_eos)) {
+                        return false;
+                    }
+                    // two turns of three calls: the second one runs the kept graphs, with the history of the call before
+                    for (int turn = 0; turn < 2; turn++) {
+                        mtmd_gen_state_reset(st.get());
+                        for (int i = 0; i < 3; i++) {
+                            std::vector<int32_t> codes = g6_codes(i == 2 ? 12 : 28, 6561, 20 + i);
+                            inp = mtmd_gen_inp_default(ctx);
+                            inp.type    = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
+                            inp.codes   = codes.data();
+                            inp.n_codes = codes.size();
+                            inp.last    = i == 2;
+                            o = {};
+                            if (mtmd_gen_audio_process(ctx, st.get(), &inp, &o) != 0 || o.n_samples == 0) {
+                                return false;
+                            }
+                            out.insert(out.end(), o.audio, o.audio + o.n_samples);
+                        }
+                    }
+                    return true;
+                };
+            } break;
         case PROJECTOR_TYPE_CHATTERBOX_SPKENC:
             {
                 // CAMPPlus x-vector (a.spk.*), voice encoder lstm (a.ve.*, host) and speaker projection (a.cenc.*, host)
@@ -4492,54 +4673,7 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
                 enc_hparams ha = hp;
                 ha.n_layer = 0;
                 add_audio_kv(w, proj, ha, 80, true);
-                auto bn = [&](const std::string & p, int64_t n) {
-                    w.tensor(p + ".running_mean", {n});
-                    w.norm(p + ".running_var", n);
-                    w.norm(p + ".weight", n);
-                    w.tensor(p + ".bias", {n});
-                };
-                auto res2d = [&](const std::string & p, bool shortcut) {
-                    w.tensor(p + ".conv1.weight", {3, 3, 32, 32});
-                    bn(p + ".bn1", 32);
-                    w.tensor(p + ".conv2.weight", {3, 3, 32, 32});
-                    bn(p + ".bn2", 32);
-                    if (shortcut) {
-                        w.tensor(p + ".shortcut.0.weight", {1, 1, 32, 32});
-                        bn(p + ".shortcut.1", 32);
-                    }
-                };
-                // fcm front: 32 channels, the frequency axis 80 -> 10 gives 320 rows
-                w.tensor("a.spk.head.conv1.weight", {3, 3, 1, 32});
-                bn("a.spk.head.bn1", 32);
-                res2d("a.spk.head.layer1.0", true);
-                res2d("a.spk.head.layer1.1", false);
-                res2d("a.spk.head.layer2.0", true);
-                res2d("a.spk.head.layer2.1", false);
-                w.tensor("a.spk.head.conv2.weight", {3, 3, 32, 32});
-                bn("a.spk.head.bn2", 32);
-                w.tensor("a.spk.xvector.tdnn.linear.weight", {5, 320, 128});
-                bn("a.spk.xvector.tdnn.nonlinear.batchnorm", 128);
-                // one cam layer per block (growth 32), the last transit gives the 512 channels of the stats pooling
-                const int64_t transit_out[3] = { 128, 128, 512 };
-                int64_t n_ch = 128;
-                for (int b = 1; b <= 3; b++) {
-                    const std::string p = fmt("a.spk.xvector.block%d.tdnnd1", b);
-                    bn(p + ".nonlinear1.batchnorm", n_ch);
-                    w.tensor(p + ".linear1.weight", {1, n_ch, 64});
-                    bn(p + ".nonlinear2.batchnorm", 64);
-                    w.tensor(p + ".cam_layer.linear_local.weight", {3, 64, 32});
-                    w.tensor(p + ".cam_layer.linear1.weight", {1, 64, 32});
-                    w.tensor(p + ".cam_layer.linear1.bias", {32});
-                    w.tensor(p + ".cam_layer.linear2.weight", {1, 32, 32});
-                    w.tensor(p + ".cam_layer.linear2.bias", {32});
-                    const std::string t = fmt("a.spk.xvector.transit%d", b);
-                    bn(t + ".nonlinear.batchnorm", n_ch + 32);
-                    w.tensor(t + ".linear.weight", {1, n_ch + 32, transit_out[b - 1]});
-                    n_ch = transit_out[b - 1];
-                }
-                bn("a.spk.xvector.out_nonlinear.batchnorm", 512);
-                w.tensor("a.spk.xvector.dense.linear.weight", {1, 1024, 192});
-                bn("a.spk.xvector.dense.nonlinear.batchnorm", 192);
+                g6_campplus(w);
                 // voice encoder: 3-layer lstm (40 mel, 256 hidden)
                 for (int l = 0; l < 3; l++) {
                     w.tensor(fmt("a.ve.lstm.weight_ih_l%d", l), {l == 0 ? 40 : 256, 1024});
@@ -4624,6 +4758,28 @@ static bool make_mmproj(projector_type proj, mmproj_writer & w, test_model & tm)
                 w.norm(fmt(TN_MM_NORM_MID, "weight"), n_mid);
                 w.tensor(fmt(TN_MM_AUDIO_MLP, 2, "weight"), {n_mid, hp.n_proj});
                 tm.audio = true;
+            } break;
+        case PROJECTOR_TYPE_MINICPMO5_5_A:
+            {
+                // whisper encoder with attention over chunks of 1 s, a two layer projector, then a mean over 5 frames
+                const uint32_t n_mel = 80;
+                add_audio_kv(w, proj, hp, n_mel);
+                w.kv(KEY_A_PROJ_STACK_FACTOR, uint32_t(5));
+                w.kv(KEY_A_ATTN_WINDOW_SIZE, uint32_t(50));
+                w.tensor(fmt(TN_CONV1D, 1, "weight"), {3, n_mel, hp.n_embd});
+                w.tensor(fmt(TN_CONV1D, 1, "bias"),   {1, hp.n_embd});
+                w.tensor(fmt(TN_CONV1D, 2, "weight"), {3, hp.n_embd, hp.n_embd});
+                w.tensor(fmt(TN_CONV1D, 2, "bias"),   {1, hp.n_embd});
+                w.tensor(fmt(TN_POS_EMBD, "a"), {hp.n_embd, 1500});
+                vit_opts o;
+                o.k_bias = false;
+                add_vit(w, "a", hp.n_layer, hp.n_embd, hp.n_ff, o);
+                for (int i = 1; i <= 2; i++) {
+                    w.tensor(fmt(TN_MM_AUDIO_MLP, i, "weight"), {i == 1 ? hp.n_embd : hp.n_proj, hp.n_proj});
+                    w.tensor(fmt(TN_MM_AUDIO_MLP, i, "bias"),   {hp.n_proj});
+                }
+                tm.audio  = true;
+                tm.stream = true;
             } break;
         default:
             return make_mmproj_g1(proj, w, tm) || make_mmproj_g2(proj, w, tm) || make_mmproj_g3(proj, w, tm) ||

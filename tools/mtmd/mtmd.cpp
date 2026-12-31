@@ -1623,6 +1623,13 @@ struct mtmd_context {
                     aud_end = "<|audio_end|>";
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_qwen3a>(models.a.get());
                 } break;
+            case PROJECTOR_TYPE_MINICPMO5_5_A:
+                {
+                    // <|audio_start|> ... (embeddings of all 30 s pieces) ... <|audio_end|>
+                    aud_beg = "<|audio_start|>";
+                    aud_end = "<|audio_end|>";
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_minicpmo>(models.a.get());
+                } break;
             case PROJECTOR_TYPE_FISH_RT_A:
                 {
                     // see mtmd_fish_rt_encode() for the markers between the blocks
@@ -3478,6 +3485,10 @@ mtmd_gen_audio_info mtmd_gen_audio_get_info(const mtmd_context * ctx) {
             info.type = MTMD_GEN_AUDIO_TYPE_KOKORO;
             info.sample_rate = 24000;
             break;
+        case PROJECTOR_TYPE_MINICPMO5_5_GEN:
+            info.type = MTMD_GEN_AUDIO_TYPE_MINICPMO;
+            info.sample_rate = 24000;
+            break;
         case PROJECTOR_TYPE_TINY_VOCA:
             info.type = MTMD_GEN_AUDIO_TYPE_TINY_VOCA;
             info.sample_rate = 24000;
@@ -3931,6 +3942,9 @@ mtmd_bitmap * mtmd_gen_audio_get_voice(const mtmd_context * ctx, const char * na
     if (it == voices.end()) {
         return nullptr;
     }
+    if (!it->second.pcm.empty()) {
+        return mtmd_bitmap_init_from_audio(it->second.pcm.size(), it->second.pcm.data());
+    }
     return mtmd_bitmap::init_voice(it->first, it->second, ctx->ctx_gen_a->model.n_mmproj_embd());
 }
 
@@ -3949,6 +3963,16 @@ mtmd_gen_inp mtmd_gen_inp_default(const mtmd_context * ctx) {
             inp.top_p = 1.0f;
             inp.temp  = 0.9f; // TODO: handle this on graph
             break;
+        case PROJECTOR_TYPE_MINICPMO5_5_GEN:
+            {
+                // TTSSamplingParams (utils.py)
+                const mtmd_minicpmo_speech::sampling sp;
+                inp.top_k          = sp.top_k;
+                inp.top_p          = sp.top_p;
+                inp.temp           = sp.temp;
+                inp.penalty_repeat = sp.penalty;
+                inp.penalty_last_n = sp.penalty_last_n;
+            } break;
         case PROJECTOR_TYPE_LONGCAT_NEXT_GEN:
             // audio_generation_config of generation_config.json; the penalty covers all codes of the response
             inp.top_k          = 5;
@@ -4218,6 +4242,9 @@ struct mtmd_gen_state {
     // ace_music: the song of the state and the inverse STFT of its decoder
     mtmd_ace_song ace;
     std::unique_ptr<mtmd_ace_istft> ace_istft;
+    // minicpmo: the speech of the state, and the clip of its voice
+    std::unique_ptr<mtmd_minicpmo_speech> minicpmo;
+    std::string minicpmo_clip;
 
     ~mtmd_gen_state() {
         delete gen_state;
@@ -4245,6 +4272,10 @@ mtmd_gen_state * mtmd_gen_state_init(mtmd_context * ctx, mtmd_gen_state_params p
     if (ctx->ctx_gen_a->model.proj_type == PROJECTOR_TYPE_LFM3A_GEN) {
         const auto * hparams = &ctx->ctx_gen_a->model.hparams;
         st->istft = std::make_unique<mtmd_audio_streaming_istft>(hparams->audio_n_fft, hparams->audio_hop_len);
+    }
+    if (ctx->ctx_gen_a->model.proj_type == PROJECTOR_TYPE_MINICPMO5_5_GEN) {
+        st->minicpmo = std::make_unique<mtmd_minicpmo_speech>(st->sctx, st->gen_state);
+        st->minicpmo->n_threads = ctx->n_threads;
     }
     if (ctx->ctx_gen_a->model.proj_type == PROJECTOR_TYPE_VOXCPM2_GEN) {
         using g = mtmd_graph_voxcpm2_gen;
@@ -4274,6 +4305,10 @@ void mtmd_gen_state_free(mtmd_gen_state * state) {
 }
 
 void mtmd_gen_state_reset(mtmd_gen_state * state) {
+    if (state->minicpmo) {
+        state->minicpmo->reset(); // the slots keep the voice
+        return;
+    }
     state->gen_state->reset();
     state->ref_decoded = false;
     if (state->istft) {
@@ -5507,11 +5542,72 @@ int32_t mtmd_gen_state_set_ref(mtmd_context * ctx, mtmd_gen_state * state) {
     return 0;
 }
 
+int32_t mtmd_gen_state_set_voice(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_bitmap * clip) {
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    if (!state || state->sctx != ctx->ctx_gen_a.get() || !state->minicpmo || !clip || !clip->is_audio || clip->is_voice || clip->is_placeholder()) {
+        LOG_ERR("%s: invalid gen state or clip\n", __func__);
+        return 1;
+    }
+    const auto & buf = clip->get_ro_buf();
+    const std::string data((const char *) buf.data(), buf.size());
+    if (state->minicpmo->has_voice() && data == state->minicpmo_clip) {
+        state->minicpmo->reset();
+        return 0;
+    }
+    try {
+        state->minicpmo_clip.clear();
+        if (!state->minicpmo->encode_voice((const float *) data.data(), data.size() / sizeof(float), state->ref) ||
+            !state->minicpmo->set_voice(state->ref)) {
+            LOG_ERR("%s: failed to encode the voice\n", __func__);
+            return 1;
+        }
+        state->minicpmo_clip = data;
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        return 1;
+    }
+    return 0;
+}
+
+void mtmd_gen_state_set_seed(mtmd_gen_state * state, uint32_t seed) {
+    state->gen_state->rng.seed(seed == UINT32_MAX ? std::random_device{}() : seed);
+}
+
 const int32_t * mtmd_gen_state_get_ref_codes(const mtmd_gen_state * state, size_t * n_codes) {
     if (n_codes) {
         *n_codes = state ? state->ref.tokens.size() : 0;
     }
     return state && !state->ref.tokens.empty() ? state->ref.tokens.data() : nullptr;
+}
+
+static int32_t mtmd_gen_minicpmo(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
+    auto & speech = *state->minicpmo;
+    if (inp->type == MTMD_GEN_PROCESS_TYPE_GEN_WAV) {
+        state->out_audio.clear();
+        if (!(inp->realtime ? speech.add_unit(inp->codes, inp->n_codes, inp->last, state->out_audio)
+                            : speech.add_codes(inp->codes, inp->n_codes, inp->last, state->out_audio))) {
+            return 1;
+        }
+        out->audio     = state->out_audio.data();
+        out->n_samples = state->out_audio.size();
+        return 0;
+    }
+    if (inp->n_codes > 0 || inp->last || inp->realtime) {
+        if (inp->n_feats != inp->n_codes * (size_t) ctx->ctx_gen_a->model.n_mmproj_embd()) {
+            LOG_ERR("%s: each text token needs its hidden state\n", __func__);
+            return 1;
+        }
+        if (!speech.add_text(inp->codes, (int) inp->n_codes, inp->feats, inp->last, inp->realtime)) {
+            return 1;
+        }
+    }
+    const mtmd_minicpmo_speech::sampling sp = { inp->temp, inp->top_p, inp->top_k, inp->penalty_repeat, inp->penalty_last_n };
+    if (!speech.get_codes(mtmd_minicpmo_speech::n_flow_chunk, sp, state->out_codes, out->is_eos)) {
+        return 1;
+    }
+    out->codes   = state->out_codes.data();
+    out->n_codes = state->out_codes.size();
+    return 0;
 }
 
 static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
@@ -5538,6 +5634,10 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
     if (sctx->model.proj_type == PROJECTOR_TYPE_ACE_MUSIC_GEN) {
         return inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE ? mtmd_gen_cond_ace(ctx, state, inp, out)
                                                            : mtmd_gen_wav_ace(ctx, state, inp, out);
+    }
+
+    if (sctx->model.proj_type == PROJECTOR_TYPE_MINICPMO5_5_GEN) {
+        return mtmd_gen_minicpmo(ctx, state, inp, out);
     }
 
     if (sctx->model.proj_type == PROJECTOR_TYPE_VOXCPM2_GEN) {
@@ -6634,10 +6734,11 @@ struct mtmd_caps mtmd_get_cap_from_file(const char * fname) {
         cap.inp_audio  = tmp.has_audio;
         cap.inp_vision = tmp.has_vision;
         cap.gen_audio  = tmp.has_gen_audio;
+        cap.gen_audio_n_outputs = tmp.gen_audio_n_outputs;
         return cap;
     } catch (const std::exception & e) {
         LOG_ERR("%s: failed to get capabilities from file '%s': %s\n", __func__, fname, e.what());
-        return mtmd_caps{ false, false, false };
+        return mtmd_caps{ false, false, false, 0 };
     }
 }
 
@@ -7047,6 +7148,47 @@ struct mtmd_audio_stream_vibevoice_asr : mtmd_audio_stream {
     bool    encode(int64_t n);
 };
 
+// MiniCPM-o: chunks of 1 s, the encoder keeps the keys and values of the chunks before
+// a chat turn has the audio markers around each chunk; for a two-way conversation see cap_duplex.py
+struct mtmd_audio_stream_minicpmo : mtmd_audio_stream {
+    // the first chunk starts with silence, so that the frames of context after it are complete (FIRST_CHUNK_MS)
+    static constexpr int64_t n_chunk     = 16000;
+    static constexpr int64_t n_first_pad = 560;
+    static constexpr int64_t n_first     = n_chunk + 480;
+    static constexpr int     n_ctx_mel   = mtmd_audio_preprocessor_minicpmo::n_context;
+    // the log-mel is normalized over a window of the last 20 to 30 s, short ones have no lower limit
+    static constexpr size_t  n_win_max   = 30 * n_chunk;
+    static constexpr size_t  n_win_drop  = 10 * n_chunk;
+    static constexpr size_t  n_win_norm  = 5 * n_chunk;
+
+    mtmd_subctx_enc_state * enc_state = nullptr;
+    bool duplex = false;
+
+    std::vector<float> win;     // samples of the window
+    std::vector<float> win_mel; // its log-mel, frame-major
+    int64_t win_first = 0;      // first frame of the window
+
+    std::vector<float> beg_rows;
+    std::vector<float> end_rows;
+    std::vector<float> tok_embd;
+    std::vector<llama_token> tok_end;   // they end the reply of a unit
+    std::vector<llama_token> tok_close; // </ai_spoken_slot></unit>
+    std::vector<float> closing_rows;   // the end of the last unit, it goes in with the next one
+    bool in_unit = false;
+
+    ~mtmd_audio_stream_minicpmo() override {
+        delete enc_state;
+    }
+
+    bool    init(const mtmd_audio_stream_params & params) override;
+    int32_t flush(bool end) override;
+    int32_t step(llama_token last_token) override;
+
+    bool    add_tokens(const std::vector<llama_token> & tokens);
+    bool    encode(size_t n, int64_t n_core);
+    bool    next_chunk();
+};
+
 bool mtmd_support_audio_stream(const mtmd_context * ctx) {
     if (!ctx->ctx_a || !ctx->text_model) {
         return false;
@@ -7054,7 +7196,7 @@ bool mtmd_support_audio_stream(const mtmd_context * ctx) {
     const projector_type proj = ctx->ctx_a->model.proj_type;
     return proj == PROJECTOR_TYPE_VOXTRAL_RT || proj == PROJECTOR_TYPE_LFM3A || proj == PROJECTOR_TYPE_GEMMA4A ||
            proj == PROJECTOR_TYPE_HIGGS_AUDIO || proj == PROJECTOR_TYPE_VIBEVOICE_ASR || proj == PROJECTOR_TYPE_MOSHI ||
-           proj == PROJECTOR_TYPE_FISH_RT_A;
+           proj == PROJECTOR_TYPE_FISH_RT_A || proj == PROJECTOR_TYPE_MINICPMO5_5_A;
 }
 
 mtmd_audio_stream_params mtmd_audio_stream_params_default(void) {
@@ -7062,6 +7204,7 @@ mtmd_audio_stream_params mtmd_audio_stream_params_default(void) {
     params.step_ms  = 320;
     params.prompt   = nullptr;
     params.n_prompt = 0;
+    params.duplex   = false;
     return params;
 }
 
@@ -7081,6 +7224,7 @@ mtmd_audio_stream * mtmd_audio_stream_init(mtmd_context * ctx, mtmd_audio_stream
         case PROJECTOR_TYPE_HIGGS_AUDIO:   s = std::make_unique<mtmd_audio_stream_higgs_audio>();   break;
         case PROJECTOR_TYPE_VIBEVOICE_ASR: s = std::make_unique<mtmd_audio_stream_vibevoice_asr>(); break;
         case PROJECTOR_TYPE_MOSHI:         s = std::make_unique<mtmd_audio_stream_moshi>();         break;
+        case PROJECTOR_TYPE_MINICPMO5_5_A: s = std::make_unique<mtmd_audio_stream_minicpmo>();      break;
         default:                        GGML_ABORT("unsupported projector");
     }
     s->ctx      = ctx;
@@ -7722,6 +7866,241 @@ int32_t mtmd_audio_stream_lfm3a::step_live(llama_token last_token) {
     n_seq_rows    += n_feed;
     n_rows        += n_feed;
     return (int32_t) (out.size() / n_embd);
+}
+
+//
+// MiniCPM-o
+//
+
+bool mtmd_audio_stream_minicpmo::init(const mtmd_audio_stream_params & params) {
+    const mtmd_hparams * hparams = &sctx->model.hparams;
+    if (params.n_prompt > 0) {
+        LOG_ERR("%s: MiniCPM-o takes no prompt, its audio is a chat turn\n", __func__);
+        return false;
+    }
+    if (hparams->audio_sample_rate != n_chunk || hparams->audio_n_fft != hparams->audio_window_len) {
+        LOG_ERR("%s: unexpected audio parameters\n", __func__);
+        return false;
+    }
+    duplex          = params.duplex;
+    frames_per_tok  = 2 * hparams->proj_stack_factor;
+    samples_per_tok = frames_per_tok * hop;
+    n_step_mel      = (int) (n_chunk / hop);
+
+    enc_state = sctx->enc_state_init(0);
+    if (!enc_state) {
+        return false;
+    }
+    if (!duplex) {
+        return mtmd_audio_stream_marker_rows(ctx, ctx->aud_beg, beg_rows) && mtmd_audio_stream_marker_rows(ctx, ctx->aud_end, end_rows);
+    }
+
+    const llama_vocab * vocab = llama_model_get_vocab(ctx->text_model);
+    for (const char * piece : { "<|listen|>", "<|chunk_eos|>", "<|chunk_tts_eos|>", "</ai_spoken_slot>", "</unit>" }) {
+        llama_token tok[2];
+        if (llama_tokenize(vocab, piece, (int32_t) strlen(piece), tok, 2, false, true) != 1) {
+            LOG_ERR("%s: the vocab lacks the token %s\n", __func__, piece);
+            return false;
+        }
+        (piece[1] == '|' ? tok_end : tok_close).push_back(tok[0]);
+    }
+    return mtmd_audio_stream_marker_rows(ctx, "<unit><user_audio_slot>", beg_rows) &&
+           mtmd_audio_stream_marker_rows(ctx, "</user_audio_slot><ai_spoken_slot>", end_rows);
+}
+
+// moves n samples into the window and encodes the next n_core mel frames, see StreamingMelProcessorExact in processing_minicpmo.py
+bool mtmd_audio_stream_minicpmo::encode(size_t n, int64_t n_core) {
+    const mtmd_audio_mel_config & cfg = ctx->audio_preproc->mel_config;
+    const int64_t half = cfg.hann_window_size / 2;
+
+    // the frames that did not reach past the end of the window stay
+    const int64_t n_old = (int64_t) win.size();
+    int64_t n_keep = n_old >= half ? (n_old - half) / hop + 1 : 0;
+    win.insert(win.end(), buf.begin(), buf.begin() + n);
+    buf.erase(buf.begin(), buf.begin() + n);
+    int64_t n_redo = 0; // frames at the start that see the new edge
+    if (win.size() >= n_win_max) {
+        const int64_t n_drop = (int64_t) n_win_drop / hop;
+        win.erase(win.begin(), win.begin() + n_win_drop);
+        win_mel.erase(win_mel.begin(), win_mel.begin() + (size_t) n_drop * n_mel);
+        win_first += n_drop;
+        n_keep    -= n_drop;
+        n_redo     = (half + hop - 1) / hop;
+    }
+    const int64_t n_win = (int64_t) win.size() / hop;
+    win_mel.resize((size_t) n_win * n_mel);
+
+    auto compute = [&](int64_t first, int64_t end) {
+        if (end <= first) {
+            return true;
+        }
+        // centered frames, the edges are mirrored
+        const int64_t len = (int64_t) win.size();
+        std::vector<float> samples((size_t) ((end - first - 1) * hop + 2 * half));
+        for (size_t i = 0; i < samples.size(); i++) {
+            int64_t j = first * hop - half + (int64_t) i;
+            j = j < 0 ? -j : j >= len ? 2 * (len - 1) - j : j;
+            samples[i] = win[(size_t) j];
+        }
+        std::vector<float> frames((size_t) (end - first) * n_mel);
+        if (!mtmd_audio_log_mel(cfg, samples.data(), cfg.cache->hann_window.data(), end - first, frames.data())) {
+            LOG_ERR("%s: unable to compute the mel spectrogram\n", __func__);
+            return false;
+        }
+        for (int64_t t = first; t < end; t++) {
+            for (int m = 0; m < n_mel; m++) {
+                win_mel[(size_t) t * n_mel + m] = frames[(size_t) m * (end - first) + (t - first)];
+            }
+        }
+        return true;
+    };
+    if (!compute(0, n_redo) || !compute(n_keep, n_win)) {
+        return false;
+    }
+
+    const float   floor = win.size() < n_win_norm ? -10.0f : *std::max_element(win_mel.begin(), win_mel.end()) - 8.0f;
+    const int64_t n_pre = n_frames == 0 ? 0 : n_ctx_mel;
+    const int64_t first = n_frames - n_pre - win_first;
+    const int64_t n_cur = n_pre + n_core + n_ctx_mel;
+    GGML_ASSERT(first >= 0 && first + n_cur <= n_win);
+    std::vector<float> data((size_t) n_mel * n_cur);
+    for (int64_t t = 0; t < n_cur; t++) {
+        for (int m = 0; m < n_mel; m++) {
+            data[(size_t) m * n_cur + t] = (std::max(win_mel[(size_t) (first + t) * n_mel + m], floor) + 4.0f) / 4.0f;
+        }
+    }
+    n_frames += n_core;
+
+    // the encoder starts again when its positions run out
+    if (enc_state->n_past + (n_cur + 1) / 2 >= enc_state->n_ctx) {
+        enc_state->n_past = 0;
+    }
+    enc_state->n_pre = (int32_t) n_pre;
+
+    mtmd_image_f32 img;
+    img.set_size({(int) n_cur, n_mel}, false, /* is_audio */ true);
+    img.cpy_buf(data);
+    const int n_out = sctx->model.n_output_tokens(&img);
+    mtmd_image_f32_batch batch;
+    batch.is_audio = true;
+    batch.entries.push_back(std::move(img));
+
+    std::vector<float> res((size_t) n_embd * n_out);
+    mtmd_subctx_encode_params params;
+    params.n_threads = ctx->n_threads;
+    params.imgs      = &batch;
+    params.out_embd  = &res;
+    params.enc_state = enc_state;
+    if (!sctx->encode(&params)) {
+        LOG_ERR("%s: failed to encode audio\n", __func__);
+        return false;
+    }
+    out.insert(out.end(), beg_rows.begin(), beg_rows.end());
+    out.insert(out.end(), res.begin(), res.end());
+    out.insert(out.end(), end_rows.begin(), end_rows.end());
+    n_rows_done += n_out;
+    return true;
+}
+
+// true if a chunk went out
+bool mtmd_audio_stream_minicpmo::next_chunk() {
+    if ((int64_t) buf.size() < n_chunk) {
+        return false;
+    }
+    if (n_frames == 0) {
+        buf.insert(buf.begin(), n_first_pad, 0.0f);
+        return encode(n_first, n_step_mel);
+    }
+    return encode(n_chunk, n_step_mel);
+}
+
+int32_t mtmd_audio_stream_minicpmo::flush(bool end) {
+    if (end && !duplex && n_samples > 0) {
+        if (n_samples < n_chunk) {
+            // a short clip is one chunk, the silence goes first
+            buf.insert(buf.begin(), (size_t) (n_chunk - n_samples), 0.0f);
+            n_samples = n_chunk;
+        }
+        const int64_t n_chunks = n_samples / n_chunk;
+        // samples after the last whole chunk that are not encoded with it, in rows
+        const int64_t n_tail   = n_samples + n_first_pad - n_chunks * n_chunk;
+        n_rows_flushed = (n_chunks * n_chunk + (n_tail + samples_per_tok / 2) / samples_per_tok * samples_per_tok) / samples_per_tok;
+    }
+    pending_flush = true;
+    ended = end;
+    return 0;
+}
+
+bool mtmd_audio_stream_minicpmo::add_tokens(const std::vector<llama_token> & tokens) {
+    if (tokens.empty()) {
+        return true;
+    }
+    tok_embd.resize(tokens.size() * n_embd);
+    if (llama_model_get_tok_embd_rows(ctx->text_model, tokens.data(), tokens.size(), tok_embd.data()) == 0) {
+        LOG_ERR("%s: invalid token\n", __func__);
+        return false;
+    }
+    out.insert(out.end(), tok_embd.begin(), tok_embd.end());
+    return true;
+}
+
+int32_t mtmd_audio_stream_minicpmo::step(llama_token last_token) {
+    out.clear();
+    if (duplex) {
+        if (in_unit) {
+            if (last_token == LLAMA_TOKEN_NULL) {
+                LOG_ERR("%s: the token sampled from the previous row is required\n", __func__);
+                return -2;
+            }
+            if (std::find(tok_end.begin(), tok_end.end(), last_token) == tok_end.end()) {
+                n_rows++;
+                return add_tokens({ last_token }) ? 1 : -2;
+            }
+            in_unit = false;
+            if (!add_tokens({ last_token }) || !add_tokens(tok_close)) {
+                return -2;
+            }
+            closing_rows.swap(out);
+            out.clear();
+        }
+        if ((int64_t) buf.size() < n_chunk) {
+            return ended ? -1 : 0;
+        }
+        out = closing_rows;
+        if (!next_chunk()) {
+            return -2;
+        }
+        in_unit = true;
+    } else {
+        while ((int64_t) buf.size() >= n_chunk) {
+            if (!next_chunk()) {
+                return -2;
+            }
+        }
+        if (pending_flush && ended && n_frames > 0) {
+            // the rest of the turn, padded with silence to whole rows
+            const int64_t n_tail = (int64_t) buf.size() + n_first - n_chunk;
+            const int64_t n_new  = (n_tail + samples_per_tok / 2) / samples_per_tok;
+            if (n_new > 0) {
+                // the frames of context after the last row must be complete
+                const int64_t n_need = n_new * samples_per_tok + (n_ctx_mel - 1) * hop + sctx->model.hparams.audio_window_len / 2 - (n_first - n_chunk);
+                if ((int64_t) buf.size() < n_need) {
+                    buf.resize((size_t) n_need, 0.0f);
+                }
+                if (!encode(buf.size(), n_new * frames_per_tok)) {
+                    return -2;
+                }
+            }
+            buf.clear();
+        }
+        pending_flush = false;
+    }
+    const int32_t n_out = (int32_t) (out.size() / n_embd);
+    if (n_out == 0) {
+        return ended ? -1 : 0;
+    }
+    n_rows += n_out;
+    return n_out;
 }
 
 //

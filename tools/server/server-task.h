@@ -79,6 +79,7 @@ struct server_control_response {
     int32_t                        n_predict = -1; // text tokens and audio frames, -1: until the context is full
     std::string                    lang;           // empty: model default
     std::string                    voice;          // empty: model default
+    bool                           duplex = false; // with the first audio: a two-way session, control_text holds its instructions
 };
 
 struct task_params {

@@ -999,6 +999,7 @@ struct mtmd_model_loader {
                 case PROJECTOR_TYPE_MERALION:
                 case PROJECTOR_TYPE_MUSIC_FLAMINGO:
                 case PROJECTOR_TYPE_LONGCAT_NEXT_A:
+                case PROJECTOR_TYPE_MINICPMO5_5_A:
                     {
                         if (model.proj_type == PROJECTOR_TYPE_LONGCAT_NEXT_A) {
                             // the residual quantizer: codebook sizes of the levels, concatenated in a.rvq.codebook
@@ -1007,6 +1008,7 @@ struct mtmd_model_loader {
                         bool require_stack = model.proj_type == PROJECTOR_TYPE_ULTRAVOX ||
                                              model.proj_type == PROJECTOR_TYPE_VOXTRAL ||
                                              model.proj_type == PROJECTOR_TYPE_MERALION ||
+                                             model.proj_type == PROJECTOR_TYPE_MINICPMO5_5_A ||
                                              model.proj_type == PROJECTOR_TYPE_GLMA;
                         get_u32(KEY_A_PROJ_STACK_FACTOR, hparams.proj_stack_factor, require_stack);
                         hparams.ffn_op = FFN_GELU_ERF;
@@ -1023,6 +1025,12 @@ struct mtmd_model_loader {
                             // each 4s chunk is encoded on its own
                             hparams.audio_chunk_len   = 4;
                             hparams.warmup_audio_size = 400;
+                        }
+                        if (model.proj_type == PROJECTOR_TYPE_MINICPMO5_5_A) {
+                            get_u32(KEY_A_ATTN_WINDOW_SIZE, hparams.attn_window_size); // frames of an attention chunk
+                            if (hparams.attn_window_size <= 0 || hparams.proj_stack_factor <= 0) {
+                                throw std::runtime_error(mtmd_format("%s: minicpmo5_5_a: invalid attention chunk or pooling step\n", __func__));
+                            }
                         }
                         if (model.proj_type == PROJECTOR_TYPE_FISH_RT_A) {
                             get_u32(KEY_A_ATTN_WINDOW_SIZE, hparams.attn_window_size);
@@ -1314,6 +1322,12 @@ struct mtmd_model_loader {
                         hparams.audio_sample_rate = 24000;
                         // the residual quantizer of the audio tokenizer: its rows are the input of the decoder
                         get_arr_int(KEY_A_RVQ_CODEBOOK_SIZE, hparams.rvq_codebook_size);
+                    } break;
+                case PROJECTOR_TYPE_MINICPMO5_5_GEN:
+                    {
+                        // 10 euler steps of the DiT estimator in one graph
+                        model.max_nodes = 32768;
+                        hparams.audio_sample_rate = 24000;
                     } break;
                 case PROJECTOR_TYPE_SOPRANO:
                     {
@@ -1664,6 +1678,212 @@ struct mtmd_model_loader {
             return cur;
         };
 
+        // f0 predictor and HiFT vocoder of CosyVoice2: chatterbox (s3gen), longcat-next and minicpmo audio generation
+        auto load_cosyvoice_hift = [&](mtmd_chatterbox & c) {
+            auto has = [&](const std::string & name) {
+                return gguf_find_tensor(ctx_gguf.get(), name.c_str()) >= 0;
+            };
+            auto load_hres = [&](const std::string & p, mtmd_chatterbox::hift_res & r) {
+                for (int j = 0; has(p + ".convs1." + std::to_string(j) + ".weight"); j++) {
+                    const std::string js = std::to_string(j);
+                    mtmd_chatterbox::hift_res_unit u;
+                    u.act1_alpha = get_tensor(p + ".activations1." + js + ".alpha");
+                    u.act2_alpha = get_tensor(p + ".activations2." + js + ".alpha");
+                    u.conv1_w    = get_tensor(p + ".convs1." + js + ".weight");
+                    u.conv1_b    = get_tensor(p + ".convs1." + js + ".bias");
+                    u.conv2_w    = get_tensor(p + ".convs2." + js + ".weight");
+                    u.conv2_b    = get_tensor(p + ".convs2." + js + ".bias");
+                    r.units.push_back(u);
+                }
+            };
+
+            // hift vocoder
+            c.hift_pre_w  = get_tensor("a.gen.hift.conv_pre.weight");
+            c.hift_pre_b  = get_tensor("a.gen.hift.conv_pre.bias");
+            c.hift_post_w = get_tensor("a.gen.hift.conv_post.weight");
+            c.hift_post_b = get_tensor("a.gen.hift.conv_post.bias");
+            for (int i = 0; has("a.gen.hift.ups." + std::to_string(i) + ".weight"); i++) {
+                const std::string is = std::to_string(i);
+                mtmd_chatterbox::hift_up up;
+                up.up_w          = get_tensor("a.gen.hift.ups." + is + ".weight");
+                up.up_b          = get_tensor("a.gen.hift.ups." + is + ".bias");
+                up.source_down_w = get_tensor("a.gen.hift.source_downs." + is + ".weight");
+                up.source_down_b = get_tensor("a.gen.hift.source_downs." + is + ".bias");
+                load_hres("a.gen.hift.source_resblocks." + is, up.source_res);
+                load_hres("a.gen.hift.resblocks." + std::to_string(3 * i),     up.res_0);
+                load_hres("a.gen.hift.resblocks." + std::to_string(3 * i + 1), up.res_1);
+                load_hres("a.gen.hift.resblocks." + std::to_string(3 * i + 2), up.res_2);
+                c.hift_ups.push_back(std::move(up));
+            }
+            for (int i = 0; has("a.gen.hift.f0_predictor.condnet." + std::to_string(i) + ".weight"); i += 2) {
+                const std::string is = std::to_string(i);
+                mtmd_chatterbox::f0_conv fc;
+                fc.w = get_tensor("a.gen.hift.f0_predictor.condnet." + is + ".weight");
+                fc.b = get_tensor("a.gen.hift.f0_predictor.condnet." + is + ".bias");
+                c.f0_condnet.push_back(fc);
+            }
+            c.f0_classifier_w = get_tensor("a.gen.hift.f0_predictor.classifier.weight");
+            c.f0_classifier_b = get_tensor("a.gen.hift.f0_predictor.classifier.bias");
+            if (!ggml_is_vector(c.f0_classifier_w) || !ggml_is_scalar(c.f0_classifier_b)) {
+                throw std::runtime_error("Chatterbox pitch projection must have one output channel");
+            }
+        };
+
+        // CosyVoice2 flow encoder: speech tokens -> mu
+        auto load_cosyvoice_flow_encoder = [&](mtmd_chatterbox & c) {
+            auto has = [&](const std::string & name) {
+                return gguf_find_tensor(ctx_gguf.get(), name.c_str()) >= 0;
+            };
+            auto load_enc_layer = [&](const std::string & p, mtmd_chatterbox::enc_layer & l) {
+                l.norm_mha_w      = get_tensor(p + ".norm_mha.weight");
+                l.norm_mha_b      = get_tensor(p + ".norm_mha.bias");
+                l.attn_q_w        = get_tensor(p + ".self_attn.linear_q.weight");
+                l.attn_q_b        = get_tensor(p + ".self_attn.linear_q.bias");
+                l.attn_k_w        = get_tensor(p + ".self_attn.linear_k.weight");
+                l.attn_k_b        = get_tensor(p + ".self_attn.linear_k.bias");
+                l.attn_v_w        = get_tensor(p + ".self_attn.linear_v.weight");
+                l.attn_v_b        = get_tensor(p + ".self_attn.linear_v.bias");
+                l.attn_pos_w      = get_tensor(p + ".self_attn.linear_pos.weight");
+                l.attn_pos_bias_u = get_tensor(p + ".self_attn.pos_bias_u");
+                l.attn_pos_bias_v = get_tensor(p + ".self_attn.pos_bias_v");
+                l.attn_out_w      = get_tensor(p + ".self_attn.linear_out.weight");
+                l.attn_out_b      = get_tensor(p + ".self_attn.linear_out.bias");
+                l.norm_ff_w       = get_tensor(p + ".norm_ff.weight");
+                l.norm_ff_b       = get_tensor(p + ".norm_ff.bias");
+                l.ffn_1_w         = get_tensor(p + ".feed_forward.w_1.weight");
+                l.ffn_1_b         = get_tensor(p + ".feed_forward.w_1.bias");
+                l.ffn_2_w         = get_tensor(p + ".feed_forward.w_2.weight");
+                l.ffn_2_b         = get_tensor(p + ".feed_forward.w_2.bias");
+            };
+
+            // flow encoder
+            c.input_embedding_w = get_tensor("a.gen.flow.input_embedding.weight");
+            c.spk_affine_w      = get_tensor("a.gen.flow.spk_embed_affine_layer.weight");
+            c.spk_affine_b      = get_tensor("a.gen.flow.spk_embed_affine_layer.bias");
+            c.embed_linear_w    = get_tensor("a.gen.fenc.embed.out.0.weight");
+            c.embed_linear_b    = get_tensor("a.gen.fenc.embed.out.0.bias");
+            c.embed_norm_w      = get_tensor("a.gen.fenc.embed.out.1.weight");
+            c.embed_norm_b      = get_tensor("a.gen.fenc.embed.out.1.bias");
+            c.pre_conv1_w       = get_tensor("a.gen.fenc.pre_lookahead_layer.conv1.weight");
+            c.pre_conv1_b       = get_tensor("a.gen.fenc.pre_lookahead_layer.conv1.bias");
+            c.pre_conv2_w       = get_tensor("a.gen.fenc.pre_lookahead_layer.conv2.weight");
+            c.pre_conv2_b       = get_tensor("a.gen.fenc.pre_lookahead_layer.conv2.bias");
+            for (int i = 0; has("a.gen.fenc.encoders." + std::to_string(i) + ".norm_mha.weight"); i++) {
+                mtmd_chatterbox::enc_layer l;
+                load_enc_layer("a.gen.fenc.encoders." + std::to_string(i), l);
+                c.enc.push_back(l);
+            }
+            c.up_conv_w         = get_tensor("a.gen.fenc.up_layer.conv.weight");
+            c.up_conv_b         = get_tensor("a.gen.fenc.up_layer.conv.bias");
+            c.up_embed_linear_w = get_tensor("a.gen.fenc.up_embed.out.0.weight");
+            c.up_embed_linear_b = get_tensor("a.gen.fenc.up_embed.out.0.bias");
+            c.up_embed_norm_w   = get_tensor("a.gen.fenc.up_embed.out.1.weight");
+            c.up_embed_norm_b   = get_tensor("a.gen.fenc.up_embed.out.1.bias");
+            for (int i = 0; has("a.gen.fenc.up_encoders." + std::to_string(i) + ".norm_mha.weight"); i++) {
+                mtmd_chatterbox::enc_layer l;
+                load_enc_layer("a.gen.fenc.up_encoders." + std::to_string(i), l);
+                c.up_enc.push_back(l);
+            }
+            c.after_norm_w      = get_tensor("a.gen.fenc.after_norm.weight");
+            c.after_norm_b      = get_tensor("a.gen.fenc.after_norm.bias");
+            c.encoder_proj_w    = get_tensor("a.gen.flow.encoder_proj.weight");
+            c.encoder_proj_b    = get_tensor("a.gen.flow.encoder_proj.bias");
+        };
+
+        auto load_s3tok = [&](mtmd_chatterbox & c) {
+            auto has = [&](const std::string & name) {
+                return gguf_find_tensor(ctx_gguf.get(), name.c_str()) >= 0;
+            };
+            c.s3tok_conv1_w = get_tensor("a.s3tok.encoder.conv1.weight");
+            c.s3tok_conv1_b = get_tensor("a.s3tok.encoder.conv1.bias");
+            c.s3tok_conv2_w = get_tensor("a.s3tok.encoder.conv2.weight");
+            c.s3tok_conv2_b = get_tensor("a.s3tok.encoder.conv2.bias");
+            for (int i = 0; has("a.s3tok.encoder.blocks." + std::to_string(i) + ".attn_ln.weight"); i++) {
+                const std::string p = "a.s3tok.encoder.blocks." + std::to_string(i);
+                mtmd_chatterbox::s3tok_block b;
+                b.attn_ln_w  = get_tensor(p + ".attn_ln.weight");
+                b.attn_ln_b  = get_tensor(p + ".attn_ln.bias");
+                b.attn_q_w   = get_tensor(p + ".attn.query.weight");
+                b.attn_q_b   = get_tensor(p + ".attn.query.bias");
+                b.attn_k_w   = get_tensor(p + ".attn.key.weight");
+                b.attn_v_w   = get_tensor(p + ".attn.value.weight");
+                b.attn_v_b   = get_tensor(p + ".attn.value.bias");
+                b.fsmn_w     = get_tensor(p + ".attn.fsmn_block.weight");
+                b.attn_out_w = get_tensor(p + ".attn.out.weight");
+                b.attn_out_b = get_tensor(p + ".attn.out.bias");
+                b.mlp_ln_w   = get_tensor(p + ".mlp_ln.weight");
+                b.mlp_ln_b   = get_tensor(p + ".mlp_ln.bias");
+                b.mlp_in_w   = get_tensor(p + ".mlp.0.weight");
+                b.mlp_in_b   = get_tensor(p + ".mlp.0.bias");
+                b.mlp_out_w  = get_tensor(p + ".mlp.2.weight");
+                b.mlp_out_b  = get_tensor(p + ".mlp.2.bias");
+                c.s3tok_blocks.push_back(b);
+            }
+            c.s3tok_down_w = get_tensor("a.s3tok.quantizer._codebook.project_down.weight");
+            c.s3tok_down_b = get_tensor("a.s3tok.quantizer._codebook.project_down.bias");
+            if (c.s3tok_down_w->ne[1] != 8 || !ggml_is_matrix(c.s3tok_down_w) ||
+                c.s3tok_down_b->ne[0] != 8 || !ggml_is_vector(c.s3tok_down_b)) {
+                throw std::runtime_error("Chatterbox tokenizer projection must have eight output channels");
+            }
+        };
+
+        // CAMPPlus speaker encoder
+        auto load_campplus = [&](mtmd_chatterbox & c) {
+            auto has = [&](const std::string & name) {
+                return gguf_find_tensor(ctx_gguf.get(), name.c_str()) >= 0;
+            };
+            auto load_bn = [&](const std::string & p, mtmd_chatterbox::bn & n) {
+                n.mean = get_tensor(p + ".running_mean");
+                n.var  = get_tensor(p + ".running_var");
+                n.w    = get_tensor(p + ".weight", false);
+                n.b    = get_tensor(p + ".bias",   false);
+            };
+            auto load_res2d = [&](const std::string & p, mtmd_chatterbox::spk_res2d & r) {
+                r.conv1_w = get_tensor(p + ".conv1.weight");
+                load_bn(p + ".bn1", r.bn1);
+                r.conv2_w = get_tensor(p + ".conv2.weight");
+                load_bn(p + ".bn2", r.bn2);
+                r.shortcut_w = get_tensor(p + ".shortcut.0.weight", false);
+                if (r.shortcut_w) {
+                    load_bn(p + ".shortcut.1", r.shortcut_bn);
+                }
+            };
+            auto load_cam_block = [&](const std::string & bp, const std::string & tp, mtmd_chatterbox::spk_cam_block & blk) {
+                for (int li = 1; has(bp + ".tdnnd" + std::to_string(li) + ".linear1.weight"); li++) {
+                    const std::string p = bp + ".tdnnd" + std::to_string(li);
+                    mtmd_chatterbox::spk_cam_layer l;
+                    load_bn(p + ".nonlinear1.batchnorm", l.nl1_bn);
+                    l.linear1_w = get_tensor(p + ".linear1.weight");
+                    load_bn(p + ".nonlinear2.batchnorm", l.nl2_bn);
+                    l.local_w = get_tensor(p + ".cam_layer.linear_local.weight");
+                    l.ctx1_w  = get_tensor(p + ".cam_layer.linear1.weight");
+                    l.ctx1_b  = get_tensor(p + ".cam_layer.linear1.bias");
+                    l.ctx2_w  = get_tensor(p + ".cam_layer.linear2.weight");
+                    l.ctx2_b  = get_tensor(p + ".cam_layer.linear2.bias");
+                    blk.layers.push_back(l);
+                }
+                load_bn(tp + ".nonlinear.batchnorm", blk.transit_bn);
+                blk.transit_w = get_tensor(tp + ".linear.weight");
+            };
+
+            c.spk_conv1_w = get_tensor("a.spk.head.conv1.weight");
+            load_bn("a.spk.head.bn1", c.spk_bn1);
+            load_res2d("a.spk.head.layer1.0", c.spk_layer1_0);
+            load_res2d("a.spk.head.layer1.1", c.spk_layer1_1);
+            load_res2d("a.spk.head.layer2.0", c.spk_layer2_0);
+            load_res2d("a.spk.head.layer2.1", c.spk_layer2_1);
+            c.spk_conv2_w = get_tensor("a.spk.head.conv2.weight");
+            load_bn("a.spk.head.bn2", c.spk_bn2);
+            c.spk_tdnn_w = get_tensor("a.spk.xvector.tdnn.linear.weight");
+            load_bn("a.spk.xvector.tdnn.nonlinear.batchnorm", c.spk_tdnn_bn);
+            load_cam_block("a.spk.xvector.block1", "a.spk.xvector.transit1", c.spk_block1);
+            load_cam_block("a.spk.xvector.block2", "a.spk.xvector.transit2", c.spk_block2);
+            load_cam_block("a.spk.xvector.block3", "a.spk.xvector.transit3", c.spk_block3);
+            load_bn("a.spk.xvector.out_nonlinear.batchnorm", c.spk_out_bn);
+            c.spk_dense_w = get_tensor("a.spk.xvector.dense.linear.weight");
+            load_bn("a.spk.xvector.dense.nonlinear.batchnorm", c.spk_dense_bn);
+        };
+
         // CosyVoice2 flow-matching estimator, f0 predictor and HiFT vocoder: chatterbox (s3gen) and longcat-next audio generation
         auto load_cosyvoice_decoder = [&](mtmd_chatterbox & c) {
             auto has = [&](const std::string & name) {
@@ -1710,19 +1930,6 @@ struct mtmd_model_loader {
                     s.conv_b = get_tensor(p + ".2.bias");
                 }
             };
-            auto load_hres = [&](const std::string & p, mtmd_chatterbox::hift_res & r) {
-                for (int j = 0; has(p + ".convs1." + std::to_string(j) + ".weight"); j++) {
-                    const std::string js = std::to_string(j);
-                    mtmd_chatterbox::hift_res_unit u;
-                    u.act1_alpha = get_tensor(p + ".activations1." + js + ".alpha");
-                    u.act2_alpha = get_tensor(p + ".activations2." + js + ".alpha");
-                    u.conv1_w    = get_tensor(p + ".convs1." + js + ".weight");
-                    u.conv1_b    = get_tensor(p + ".convs1." + js + ".bias");
-                    u.conv2_w    = get_tensor(p + ".convs2." + js + ".weight");
-                    u.conv2_b    = get_tensor(p + ".convs2." + js + ".bias");
-                    r.units.push_back(u);
-                }
-            };
 
             // cfm estimator
             c.time_mlp_1_w        = get_tensor("a.gen.est.time_mlp.linear_1.weight");
@@ -1741,36 +1948,7 @@ struct mtmd_model_loader {
             c.est_final_proj_w    = get_tensor("a.gen.est.final_proj.weight");
             c.est_final_proj_b    = get_tensor("a.gen.est.final_proj.bias");
 
-            // hift vocoder
-            c.hift_pre_w  = get_tensor("a.gen.hift.conv_pre.weight");
-            c.hift_pre_b  = get_tensor("a.gen.hift.conv_pre.bias");
-            c.hift_post_w = get_tensor("a.gen.hift.conv_post.weight");
-            c.hift_post_b = get_tensor("a.gen.hift.conv_post.bias");
-            for (int i = 0; has("a.gen.hift.ups." + std::to_string(i) + ".weight"); i++) {
-                const std::string is = std::to_string(i);
-                mtmd_chatterbox::hift_up up;
-                up.up_w          = get_tensor("a.gen.hift.ups." + is + ".weight");
-                up.up_b          = get_tensor("a.gen.hift.ups." + is + ".bias");
-                up.source_down_w = get_tensor("a.gen.hift.source_downs." + is + ".weight");
-                up.source_down_b = get_tensor("a.gen.hift.source_downs." + is + ".bias");
-                load_hres("a.gen.hift.source_resblocks." + is, up.source_res);
-                load_hres("a.gen.hift.resblocks." + std::to_string(3 * i),     up.res_0);
-                load_hres("a.gen.hift.resblocks." + std::to_string(3 * i + 1), up.res_1);
-                load_hres("a.gen.hift.resblocks." + std::to_string(3 * i + 2), up.res_2);
-                c.hift_ups.push_back(std::move(up));
-            }
-            for (int i = 0; has("a.gen.hift.f0_predictor.condnet." + std::to_string(i) + ".weight"); i += 2) {
-                const std::string is = std::to_string(i);
-                mtmd_chatterbox::f0_conv fc;
-                fc.w = get_tensor("a.gen.hift.f0_predictor.condnet." + is + ".weight");
-                fc.b = get_tensor("a.gen.hift.f0_predictor.condnet." + is + ".bias");
-                c.f0_condnet.push_back(fc);
-            }
-            c.f0_classifier_w = get_tensor("a.gen.hift.f0_predictor.classifier.weight");
-            c.f0_classifier_b = get_tensor("a.gen.hift.f0_predictor.classifier.bias");
-            if (!ggml_is_vector(c.f0_classifier_w) || !ggml_is_scalar(c.f0_classifier_b)) {
-                throw std::runtime_error("Chatterbox pitch projection must have one output channel");
-            }
+            load_cosyvoice_hift(c);
         };
 
         // pocket-tts: the encoder and the decoder share the same layout, only the prefix differs
@@ -1902,6 +2080,7 @@ struct mtmd_model_loader {
             model.proj_type != PROJECTOR_TYPE_VIBEVOICE_ASR &&
             model.proj_type != PROJECTOR_TYPE_CHATTERBOX &&
             model.proj_type != PROJECTOR_TYPE_LONGCAT_NEXT_GEN &&
+            model.proj_type != PROJECTOR_TYPE_MINICPMO5_5_GEN &&
             model.proj_type != PROJECTOR_TYPE_CHATTERBOX_SPKENC &&
             model.proj_type != PROJECTOR_TYPE_ACE_MUSIC_GEN &&
             model.proj_type != PROJECTOR_TYPE_YUE2_GEN);
@@ -2839,6 +3018,17 @@ struct mtmd_model_loader {
                     // ln_speech (LayerNorm before adaptor)
                     model.mm_norm_pre_w = get_tensor(mtmd_format(TN_MM_NORM_PRE, "weight"));
                     model.mm_norm_pre_b = get_tensor(mtmd_format(TN_MM_NORM_PRE, "bias"));
+                } break;
+            case PROJECTOR_TYPE_MINICPMO5_5_A:
+                {
+                    model.conv1d_1_w = get_tensor(mtmd_format(TN_CONV1D, 1, "weight"));
+                    model.conv1d_1_b = get_tensor(mtmd_format(TN_CONV1D, 1, "bias"));
+                    model.conv1d_2_w = get_tensor(mtmd_format(TN_CONV1D, 2, "weight"));
+                    model.conv1d_2_b = get_tensor(mtmd_format(TN_CONV1D, 2, "bias"));
+                    model.mm_1_w = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 1, "weight"));
+                    model.mm_1_b = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 1, "bias"));
+                    model.mm_2_w = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 2, "weight"));
+                    model.mm_2_b = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 2, "bias"));
                 } break;
             case PROJECTOR_TYPE_QWEN2A:
                 {
@@ -3970,98 +4160,10 @@ struct mtmd_model_loader {
             case PROJECTOR_TYPE_CHATTERBOX:
                 {
                     auto & c = model.cbx;
-                    auto has = [&](const std::string & name) {
-                        return gguf_find_tensor(ctx_gguf.get(), name.c_str()) >= 0;
-                    };
-                    auto load_enc_layer = [&](const std::string & p, mtmd_chatterbox::enc_layer & l) {
-                        l.norm_mha_w      = get_tensor(p + ".norm_mha.weight");
-                        l.norm_mha_b      = get_tensor(p + ".norm_mha.bias");
-                        l.attn_q_w        = get_tensor(p + ".self_attn.linear_q.weight");
-                        l.attn_q_b        = get_tensor(p + ".self_attn.linear_q.bias");
-                        l.attn_k_w        = get_tensor(p + ".self_attn.linear_k.weight");
-                        l.attn_k_b        = get_tensor(p + ".self_attn.linear_k.bias");
-                        l.attn_v_w        = get_tensor(p + ".self_attn.linear_v.weight");
-                        l.attn_v_b        = get_tensor(p + ".self_attn.linear_v.bias");
-                        l.attn_pos_w      = get_tensor(p + ".self_attn.linear_pos.weight");
-                        l.attn_pos_bias_u = get_tensor(p + ".self_attn.pos_bias_u");
-                        l.attn_pos_bias_v = get_tensor(p + ".self_attn.pos_bias_v");
-                        l.attn_out_w      = get_tensor(p + ".self_attn.linear_out.weight");
-                        l.attn_out_b      = get_tensor(p + ".self_attn.linear_out.bias");
-                        l.norm_ff_w       = get_tensor(p + ".norm_ff.weight");
-                        l.norm_ff_b       = get_tensor(p + ".norm_ff.bias");
-                        l.ffn_1_w         = get_tensor(p + ".feed_forward.w_1.weight");
-                        l.ffn_1_b         = get_tensor(p + ".feed_forward.w_1.bias");
-                        l.ffn_2_w         = get_tensor(p + ".feed_forward.w_2.weight");
-                        l.ffn_2_b         = get_tensor(p + ".feed_forward.w_2.bias");
-                    };
 
-                    // flow encoder
-                    c.input_embedding_w = get_tensor("a.gen.flow.input_embedding.weight");
-                    c.spk_affine_w      = get_tensor("a.gen.flow.spk_embed_affine_layer.weight");
-                    c.spk_affine_b      = get_tensor("a.gen.flow.spk_embed_affine_layer.bias");
-                    c.embed_linear_w    = get_tensor("a.gen.fenc.embed.out.0.weight");
-                    c.embed_linear_b    = get_tensor("a.gen.fenc.embed.out.0.bias");
-                    c.embed_norm_w      = get_tensor("a.gen.fenc.embed.out.1.weight");
-                    c.embed_norm_b      = get_tensor("a.gen.fenc.embed.out.1.bias");
-                    c.pre_conv1_w       = get_tensor("a.gen.fenc.pre_lookahead_layer.conv1.weight");
-                    c.pre_conv1_b       = get_tensor("a.gen.fenc.pre_lookahead_layer.conv1.bias");
-                    c.pre_conv2_w       = get_tensor("a.gen.fenc.pre_lookahead_layer.conv2.weight");
-                    c.pre_conv2_b       = get_tensor("a.gen.fenc.pre_lookahead_layer.conv2.bias");
-                    for (int i = 0; has("a.gen.fenc.encoders." + std::to_string(i) + ".norm_mha.weight"); i++) {
-                        mtmd_chatterbox::enc_layer l;
-                        load_enc_layer("a.gen.fenc.encoders." + std::to_string(i), l);
-                        c.enc.push_back(l);
-                    }
-                    c.up_conv_w         = get_tensor("a.gen.fenc.up_layer.conv.weight");
-                    c.up_conv_b         = get_tensor("a.gen.fenc.up_layer.conv.bias");
-                    c.up_embed_linear_w = get_tensor("a.gen.fenc.up_embed.out.0.weight");
-                    c.up_embed_linear_b = get_tensor("a.gen.fenc.up_embed.out.0.bias");
-                    c.up_embed_norm_w   = get_tensor("a.gen.fenc.up_embed.out.1.weight");
-                    c.up_embed_norm_b   = get_tensor("a.gen.fenc.up_embed.out.1.bias");
-                    for (int i = 0; has("a.gen.fenc.up_encoders." + std::to_string(i) + ".norm_mha.weight"); i++) {
-                        mtmd_chatterbox::enc_layer l;
-                        load_enc_layer("a.gen.fenc.up_encoders." + std::to_string(i), l);
-                        c.up_enc.push_back(l);
-                    }
-                    c.after_norm_w      = get_tensor("a.gen.fenc.after_norm.weight");
-                    c.after_norm_b      = get_tensor("a.gen.fenc.after_norm.bias");
-                    c.encoder_proj_w    = get_tensor("a.gen.flow.encoder_proj.weight");
-                    c.encoder_proj_b    = get_tensor("a.gen.flow.encoder_proj.bias");
-
+                    load_cosyvoice_flow_encoder(c);
                     load_cosyvoice_decoder(c);
-
-                    // s3 tokenizer
-                    c.s3tok_conv1_w = get_tensor("a.s3tok.encoder.conv1.weight");
-                    c.s3tok_conv1_b = get_tensor("a.s3tok.encoder.conv1.bias");
-                    c.s3tok_conv2_w = get_tensor("a.s3tok.encoder.conv2.weight");
-                    c.s3tok_conv2_b = get_tensor("a.s3tok.encoder.conv2.bias");
-                    for (int i = 0; has("a.s3tok.encoder.blocks." + std::to_string(i) + ".attn_ln.weight"); i++) {
-                        const std::string p = "a.s3tok.encoder.blocks." + std::to_string(i);
-                        mtmd_chatterbox::s3tok_block b;
-                        b.attn_ln_w  = get_tensor(p + ".attn_ln.weight");
-                        b.attn_ln_b  = get_tensor(p + ".attn_ln.bias");
-                        b.attn_q_w   = get_tensor(p + ".attn.query.weight");
-                        b.attn_q_b   = get_tensor(p + ".attn.query.bias");
-                        b.attn_k_w   = get_tensor(p + ".attn.key.weight");
-                        b.attn_v_w   = get_tensor(p + ".attn.value.weight");
-                        b.attn_v_b   = get_tensor(p + ".attn.value.bias");
-                        b.fsmn_w     = get_tensor(p + ".attn.fsmn_block.weight");
-                        b.attn_out_w = get_tensor(p + ".attn.out.weight");
-                        b.attn_out_b = get_tensor(p + ".attn.out.bias");
-                        b.mlp_ln_w   = get_tensor(p + ".mlp_ln.weight");
-                        b.mlp_ln_b   = get_tensor(p + ".mlp_ln.bias");
-                        b.mlp_in_w   = get_tensor(p + ".mlp.0.weight");
-                        b.mlp_in_b   = get_tensor(p + ".mlp.0.bias");
-                        b.mlp_out_w  = get_tensor(p + ".mlp.2.weight");
-                        b.mlp_out_b  = get_tensor(p + ".mlp.2.bias");
-                        c.s3tok_blocks.push_back(b);
-                    }
-                    c.s3tok_down_w = get_tensor("a.s3tok.quantizer._codebook.project_down.weight");
-                    c.s3tok_down_b = get_tensor("a.s3tok.quantizer._codebook.project_down.bias");
-                    if (c.s3tok_down_w->ne[1] != 8 || !ggml_is_matrix(c.s3tok_down_w) ||
-                        c.s3tok_down_b->ne[0] != 8 || !ggml_is_vector(c.s3tok_down_b)) {
-                        throw std::runtime_error("Chatterbox tokenizer projection must have eight output channels");
-                    }
+                    load_s3tok(c);
 
                     // read on the host: embedding tables, source module
                     for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta.get()); t; t = ggml_get_next_tensor(ctx_meta.get(), t)) {
@@ -4226,66 +4328,118 @@ struct mtmd_model_loader {
                 } break;
             case PROJECTOR_TYPE_CHATTERBOX_SPKENC:
                 {
-                    auto & c = model.cbx;
-                    auto has = [&](const std::string & name) {
-                        return gguf_find_tensor(ctx_gguf.get(), name.c_str()) >= 0;
-                    };
-                    auto load_bn = [&](const std::string & p, mtmd_chatterbox::bn & n) {
-                        n.mean = get_tensor(p + ".running_mean");
-                        n.var  = get_tensor(p + ".running_var");
-                        n.w    = get_tensor(p + ".weight", false);
-                        n.b    = get_tensor(p + ".bias",   false);
-                    };
-                    auto load_res2d = [&](const std::string & p, mtmd_chatterbox::spk_res2d & r) {
-                        r.conv1_w = get_tensor(p + ".conv1.weight");
-                        load_bn(p + ".bn1", r.bn1);
-                        r.conv2_w = get_tensor(p + ".conv2.weight");
-                        load_bn(p + ".bn2", r.bn2);
-                        r.shortcut_w = get_tensor(p + ".shortcut.0.weight", false);
-                        if (r.shortcut_w) {
-                            load_bn(p + ".shortcut.1", r.shortcut_bn);
-                        }
-                    };
-                    auto load_cam_block = [&](const std::string & bp, const std::string & tp, mtmd_chatterbox::spk_cam_block & blk) {
-                        for (int li = 1; has(bp + ".tdnnd" + std::to_string(li) + ".linear1.weight"); li++) {
-                            const std::string p = bp + ".tdnnd" + std::to_string(li);
-                            mtmd_chatterbox::spk_cam_layer l;
-                            load_bn(p + ".nonlinear1.batchnorm", l.nl1_bn);
-                            l.linear1_w = get_tensor(p + ".linear1.weight");
-                            load_bn(p + ".nonlinear2.batchnorm", l.nl2_bn);
-                            l.local_w = get_tensor(p + ".cam_layer.linear_local.weight");
-                            l.ctx1_w  = get_tensor(p + ".cam_layer.linear1.weight");
-                            l.ctx1_b  = get_tensor(p + ".cam_layer.linear1.bias");
-                            l.ctx2_w  = get_tensor(p + ".cam_layer.linear2.weight");
-                            l.ctx2_b  = get_tensor(p + ".cam_layer.linear2.bias");
-                            blk.layers.push_back(l);
-                        }
-                        load_bn(tp + ".nonlinear.batchnorm", blk.transit_bn);
-                        blk.transit_w = get_tensor(tp + ".linear.weight");
-                    };
-
-                    c.spk_conv1_w = get_tensor("a.spk.head.conv1.weight");
-                    load_bn("a.spk.head.bn1", c.spk_bn1);
-                    load_res2d("a.spk.head.layer1.0", c.spk_layer1_0);
-                    load_res2d("a.spk.head.layer1.1", c.spk_layer1_1);
-                    load_res2d("a.spk.head.layer2.0", c.spk_layer2_0);
-                    load_res2d("a.spk.head.layer2.1", c.spk_layer2_1);
-                    c.spk_conv2_w = get_tensor("a.spk.head.conv2.weight");
-                    load_bn("a.spk.head.bn2", c.spk_bn2);
-                    c.spk_tdnn_w = get_tensor("a.spk.xvector.tdnn.linear.weight");
-                    load_bn("a.spk.xvector.tdnn.nonlinear.batchnorm", c.spk_tdnn_bn);
-                    load_cam_block("a.spk.xvector.block1", "a.spk.xvector.transit1", c.spk_block1);
-                    load_cam_block("a.spk.xvector.block2", "a.spk.xvector.transit2", c.spk_block2);
-                    load_cam_block("a.spk.xvector.block3", "a.spk.xvector.transit3", c.spk_block3);
-                    load_bn("a.spk.xvector.out_nonlinear.batchnorm", c.spk_out_bn);
-                    c.spk_dense_w = get_tensor("a.spk.xvector.dense.linear.weight");
-                    load_bn("a.spk.xvector.dense.nonlinear.batchnorm", c.spk_dense_bn);
+                    load_campplus(model.cbx);
 
                     // read on the host: voice encoder lstm, conditioning encoder
                     for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta.get()); t; t = ggml_get_next_tensor(ctx_meta.get(), t)) {
                         const std::string name = t->name;
                         if (name.rfind("a.ve.", 0) == 0 || name.rfind("a.cenc.", 0) == 0) {
                             model.cbx_tensors[name] = get_tensor(name);
+                        }
+                    }
+                } break;
+            case PROJECTOR_TYPE_MINICPMO5_5_GEN:
+                {
+                    auto & g = model.mcpo;
+
+                    // speech LM
+                    g.token_embd = get_tensor("a.gen.lm.token_embd.weight");
+                    g.code_embd  = get_tensor("a.gen.lm.code_embd.weight");
+                    g.proj_1_w   = get_tensor("a.gen.lm.proj1.weight");
+                    g.proj_1_b   = get_tensor("a.gen.lm.proj1.bias");
+                    g.proj_2_w   = get_tensor("a.gen.lm.proj2.weight");
+                    g.proj_2_b   = get_tensor("a.gen.lm.proj2.bias");
+                    g.layers.resize(hparams.n_layer);
+                    for (int i = 0; i < hparams.n_layer; i++) {
+                        const std::string p = "a.gen.lm.blk." + std::to_string(i);
+                        auto & l = g.layers[i];
+                        l.ln_1_w    = get_tensor(p + ".ln1.weight");
+                        l.qkv_w     = get_tensor(p + ".attn_qkv.weight");
+                        l.o_w       = get_tensor(p + ".attn_out.weight");
+                        l.ln_2_w    = get_tensor(p + ".ln2.weight");
+                        l.ff_gate_w = get_tensor(p + ".ffn_gate.weight");
+                        l.ff_up_w   = get_tensor(p + ".ffn_up.weight");
+                        l.ff_down_w = get_tensor(p + ".ffn_down.weight");
+                    }
+                    g.output_norm_w = get_tensor("a.gen.lm.output_norm.weight");
+                    g.output_w      = get_tensor("a.gen.lm.output.weight");
+                    using speech = mtmd_minicpmo_speech;
+                    if (g.token_embd->ne[1] <= std::max(speech::token_audio_bos, speech::token_text_eos) ||
+                            g.code_embd->ne[1] != speech::token_audio_eos + 1 || g.output_w->ne[1] != speech::token_audio_eos + 1) {
+                        throw std::runtime_error("unexpected vocabulary size of the MiniCPM-o speech LM");
+                    }
+
+                    // speech tokens -> mu -> mel -> waveform
+                    load_cosyvoice_flow_encoder(model.cbx);
+                    load_cosyvoice_hift(model.cbx);
+
+                    g.time_1_w = get_tensor("a.gen.dit.t_embedder.mlp.0.weight");
+                    g.time_1_b = get_tensor("a.gen.dit.t_embedder.mlp.0.bias");
+                    g.time_2_w = get_tensor("a.gen.dit.t_embedder.mlp.2.weight");
+                    g.time_2_b = get_tensor("a.gen.dit.t_embedder.mlp.2.bias");
+                    g.in_w     = get_tensor("a.gen.dit.in_proj.weight");
+                    g.in_b     = get_tensor("a.gen.dit.in_proj.bias");
+                    for (int i = 0; ; i++) {
+                        const std::string p = "a.gen.dit.blocks." + std::to_string(i);
+                        mtmd_minicpmo_gen::dit_block b;
+                        b.qkv_w = get_tensor(p + ".attn.qkv.weight", i == 0);
+                        if (b.qkv_w == nullptr) {
+                            break;
+                        }
+                        b.qkv_b    = get_tensor(p + ".attn.qkv.bias");
+                        b.o_w      = get_tensor(p + ".attn.proj.weight");
+                        b.o_b      = get_tensor(p + ".attn.proj.bias");
+                        b.q_norm_w = get_tensor(p + ".attn.q_norm.weight");
+                        b.q_norm_b = get_tensor(p + ".attn.q_norm.bias");
+                        b.k_norm_w = get_tensor(p + ".attn.k_norm.weight");
+                        b.k_norm_b = get_tensor(p + ".attn.k_norm.bias");
+                        b.conv1_w  = get_tensor(p + ".conv.block.1.weight");
+                        b.conv1_b  = get_tensor(p + ".conv.block.1.bias");
+                        b.norm_w   = get_tensor(p + ".conv.block.3.weight");
+                        b.norm_b   = get_tensor(p + ".conv.block.3.bias");
+                        b.conv2_w  = get_tensor(p + ".conv.block.6.weight");
+                        b.conv2_b  = get_tensor(p + ".conv.block.6.bias");
+                        b.ff_1_w   = get_tensor(p + ".mlp.fc1.weight");
+                        b.ff_1_b   = get_tensor(p + ".mlp.fc1.bias");
+                        b.ff_2_w   = get_tensor(p + ".mlp.fc2.weight");
+                        b.ff_2_b   = get_tensor(p + ".mlp.fc2.bias");
+                        b.ada_w    = get_tensor(p + ".adaLN_modulation.1.weight");
+                        b.ada_b    = get_tensor(p + ".adaLN_modulation.1.bias");
+                        g.blocks.push_back(b);
+                    }
+                    g.out_ada_w = get_tensor("a.gen.dit.final_layer.adaLN_modulation.1.weight");
+                    g.out_ada_b = get_tensor("a.gen.dit.final_layer.adaLN_modulation.1.bias");
+                    g.out_w     = get_tensor("a.gen.dit.final_layer.linear.weight");
+                    g.out_b     = get_tensor("a.gen.dit.final_layer.linear.bias");
+
+                    // the voice of a clip
+                    load_s3tok(model.cbx);
+                    load_campplus(model.cbx);
+
+                    // read on the host
+                    for (const auto & [name, n] : { std::pair("a.gen.hift.m_source.l_linear.weight", 9), std::pair("a.gen.hift.m_source.l_linear.bias", 1) }) {
+                        ggml_tensor * t = get_tensor(name);
+                        if (ggml_nelements(t) != n) {
+                            throw std::runtime_error("unexpected source module of the MiniCPM-o vocoder");
+                        }
+                        model.cbx_tensors[name] = t;
+                    }
+                    for (int64_t i = 0; i < gguf_get_n_tensors(ctx_gguf.get()); ++i) {
+                        const std::string name = gguf_get_tensor_name(ctx_gguf.get(), i);
+                        const std::string suffix = ".pcm";
+                        if (name.rfind("voice.", 0) != 0 || name.size() <= 6 + suffix.size() ||
+                                name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
+                            continue;
+                        }
+                        const ggml_tensor * t = ggml_get_tensor(ctx_meta.get(), name.c_str());
+                        if (t->type != GGML_TYPE_F32 || !ggml_is_vector(t)) {
+                            throw std::runtime_error(mtmd_format("%s: invalid voice tensor %s\n", __func__, name.c_str()));
+                        }
+                        auto & pcm = model.gen_voices[name.substr(6, name.size() - 6 - suffix.size())].pcm;
+                        pcm.resize(ggml_nelements(t));
+                        fin.seekg(tensor_offset.at(name), std::ios::beg);
+                        if (!fin.read(reinterpret_cast<char *>(pcm.data()), ggml_nbytes(t))) {
+                            throw std::runtime_error(mtmd_format("%s: failed to read %s\n", __func__, name.c_str()));
                         }
                     }
                 } break;
@@ -5338,6 +5492,11 @@ mtmd_model_caps mtmd_model_get_caps(const char * fname) {
     res.has_vision    = loader.has_vision;
     res.has_audio     = loader.has_audio;
     res.has_gen_audio = loader.has_gen_audio;
+
+    std::string proj_type;
+    loader.get_string(KEY_GEN_AUDIO_PROJ_TYPE, proj_type, false);
+    // the text rows that minicpmo_gen_audio_pipeline reads at a time (n_ahead), and the last row of the prompt
+    res.gen_audio_n_outputs = projector_type_from_string(proj_type) == PROJECTOR_TYPE_MINICPMO5_5_GEN ? 61 : 0;
     return res;
 }
 
@@ -5648,6 +5807,11 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img, bool is_video) const
                 // conv stride 2, then whole groups of 4 frames
                 n_patches = (img->nx() + 1) / 2 / 4;
             } break;
+        case PROJECTOR_TYPE_MINICPMO5_5_A:
+            {
+                // conv stride 2, then whole groups of pooled frames
+                n_patches = (img->nx() + 1) / 2 / hparams.proj_stack_factor;
+            } break;
         case PROJECTOR_TYPE_VOXTRAL:
         case PROJECTOR_TYPE_ULTRAVOX:
         case PROJECTOR_TYPE_QWEN2A:
@@ -5799,6 +5963,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img, bool is_video) const
         case PROJECTOR_TYPE_FISH_S2_GEN:
         case PROJECTOR_TYPE_VOXCPM2_GEN:
         case PROJECTOR_TYPE_LONGCAT_NEXT_GEN:
+        case PROJECTOR_TYPE_MINICPMO5_5_GEN:
         case PROJECTOR_TYPE_REVERB_GEN:
             {
                 // one hidden-state vector fed back to the talker per call
@@ -5955,6 +6120,7 @@ int mtmd_model::n_mmproj_embd() const {
         case PROJECTOR_TYPE_VOXTRAL:
         case PROJECTOR_TYPE_VOXTRAL_RT:
         case PROJECTOR_TYPE_MUSIC_FLAMINGO:
+        case PROJECTOR_TYPE_MINICPMO5_5_A:
             return mm_2_w->ne[1];
         case PROJECTOR_TYPE_MERALION:
             return mm_3_w->ne[1]; // out_proj output dim
@@ -6022,6 +6188,8 @@ int mtmd_model::n_mmproj_embd() const {
             return gen_code_out_embd_w->ne[0];
         case PROJECTOR_TYPE_LONGCAT_NEXT_GEN:
             return lcn.code_embd->ne[0];
+        case PROJECTOR_TYPE_MINICPMO5_5_GEN:
+            return mcpo.proj_1_w->ne[0];
         case PROJECTOR_TYPE_YUE2_GEN:
             return yue2.inp_w->ne[1];
         case PROJECTOR_TYPE_VOXCPM2_GEN:

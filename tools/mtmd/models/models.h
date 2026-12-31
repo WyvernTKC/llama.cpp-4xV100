@@ -196,7 +196,8 @@ struct mtmd_graph_llava : mtmd_graph {
 };
 
 struct mtmd_graph_whisper_enc : mtmd_graph {
-    mtmd_graph_whisper_enc(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
+    mtmd_subctx_enc_state * state; // minicpmo stream: keys and values of the chunks before
+    mtmd_graph_whisper_enc(mtmd_subcontext * ctx, const mtmd_image_f32 & img, mtmd_subctx_enc_state * state = nullptr) : mtmd_graph(ctx, img), state(state) {}
     ggml_cgraph * build() override;
 };
 
@@ -322,6 +323,165 @@ struct mtmd_graph_longcat_next_gen : mtmd_graph_chatterbox {
     ggml_cgraph * build_depth_head();
     ggml_cgraph * build_mel();
     ggml_tensor * dec_layer(const mtmd_layer & l, ggml_tensor * x, norm_type nt, float eps, int n_head, ggml_tensor * mask);
+};
+
+// minicpmo speech: one graph per stage, mtmd_minicpmo_speech runs them
+//   the keys, values and conv tails of a sequence are in the gen state (list_minicpmo_gen_state_slots)
+struct mtmd_graph_minicpmo_gen : mtmd_graph_chatterbox {
+    enum stage_type {
+        STAGE_S3TOK, // voice: log-mel -> FSQ values of the speech tokens
+        STAGE_XVEC,  // voice: fbank -> speaker vector (built by mtmd_graph_chatterbox_spkenc)
+        STAGE_LM,    // text rows, or one audio code -> logits of the next audio code
+        STAGE_FLOW,  // speech tokens -> mel; the call without a voice in the caches makes them from the voice
+        STAGE_F0,    // mel -> f0
+        STAGE_VOC,   // mel + STFT of the source -> STFT coefficients
+    };
+    // channels of the flow encoder and the estimator
+    static constexpr int n_flow_embd   = 512;
+    static constexpr int n_flow_head   = 8;
+    static constexpr int n_flow_mel    = 80;
+    static constexpr int n_lm_ctx      = 4096; // max_position_embeddings
+    static constexpr int n_lm_bucket   = 256;  // the LM attends to whole buckets of positions, so that its graph can be kept
+    static constexpr int n_lm_text_max = 64;   // text rows per call
+    static constexpr int n_ahead       = 3;    // look-ahead tokens of a call that is not the last
+    static constexpr int n_voice_max   = ref_sec_max * s3tok_tokens_per_sec; // tokens of the voice
+    static constexpr int n_chunk_max   = 32;   // tokens per call after the voice, without the look-ahead
+    static constexpr int n_hist_max    = 50;   // tokens before the call that the attention still sees, besides the voice
+    static constexpr int n_steps       = 10;   // euler steps
+    static constexpr float cfg         = 0.7f;
+    // time of an euler step, 0..1
+    static float time_at(int step) { return 1.0f - cosf((float) step / n_steps * 0.5f * (float) M_PI); }
+    // rows of the estimator's caches: voice, history and the call itself
+    static constexpr int n_dit_rows    = GGML_PAD(2 * (n_voice_max + n_hist_max + n_chunk_max), 32);
+    // frames that the f0 predictor and the vocoder look ahead, and their receptive field before a frame (context_sizes() of the reference)
+    static constexpr int f0_ahead      = 3;
+    static constexpr int f0_past       = 8;
+    static constexpr int voc_ahead     = 4;
+    static constexpr int voc_past      = 31;
+
+    const mtmd_subctx_minicpmo_io & io;
+    mtmd_subctx_gen_state * gen_state;
+    mtmd_graph_minicpmo_gen(mtmd_subcontext * ctx, const mtmd_image_f32 & img, const mtmd_subctx_minicpmo_io & io, mtmd_subctx_gen_state * gen_state)
+        : mtmd_graph_chatterbox(ctx, img, MTMD_SUBCTX_GEN_PROCESS_GEN_UNKNOWN, 0, 0, 0, 0), io(io), gen_state(gen_state) {}
+    ggml_cgraph * build() override;
+
+  private:
+    ggml_tensor * slot(const char * name) const;
+    ggml_tensor * input(const char * name, ggml_type type, int64_t ne0, int64_t ne1 = 1) const;
+    ggml_cgraph * output(const char * name, ggml_tensor * t) const;
+    // keys or values [n, T] of a call after those of the voice and the history, and the update of the history
+    ggml_tensor * cat_hist(ggml_tensor * cache, int row, int rate, ggml_tensor * cur) const;
+    ggml_tensor * cat_tail(ggml_tensor * tails, int64_t row, int n_tail, ggml_tensor * x) const;
+    ggml_tensor * rel_layer(const mtmd_chatterbox::enc_layer & l, ggml_tensor * x, ggml_tensor * pos, int row, int rate) const;
+    ggml_tensor * modulate(ggml_tensor * x, ggml_tensor * ada, int shift, int scale) const;
+    ggml_tensor * dit_block(const mtmd_minicpmo_gen::dit_block & b, ggml_tensor * x, ggml_tensor * ada, ggml_tensor * rows, ggml_tensor * mask,
+                            int idx) const;
+    // x [T, C] -> [T_out, OC], zero padding before and after
+    ggml_tensor * conv(ggml_tensor * w, ggml_tensor * b, ggml_tensor * x, int stride, int dil, int pad_l, int pad_r) const;
+    ggml_tensor * causal_resblock(const mtmd_chatterbox::hift_res & r, ggml_tensor * x) const;
+    ggml_tensor * build_mu(int n_out);
+    ggml_cgraph * build_lm();
+    ggml_cgraph * build_flow();
+    ggml_cgraph * build_f0_causal();
+    ggml_cgraph * build_vocoder_causal();
+};
+
+// the speech of one sequence: text of the LLM -> audio codes -> waveform, in pieces, runs the graphs above
+struct mtmd_audio_preprocessor_minicpmo_voice;
+struct mtmd_minicpmo_speech {
+    static constexpr int32_t token_audio_eos = 6561;
+    static constexpr int32_t token_audio_bos = 248100; // in the vocabulary of the text model
+    static constexpr int32_t token_text_eos  = 248101;
+    static constexpr int     n_realtime      = 25;     // codes of a unit of 1 s in a two-way conversation
+    static constexpr int     n_flow_chunk    = 25;     // tokens per flow matching call
+
+    struct sampling {
+        float temp           = 0.8f;
+        float top_p          = 0.85f;
+        int   top_k          = 25;
+        float penalty        = 1.05f;
+        int   penalty_last_n = 16;
+    };
+
+    int n_threads = 4;
+
+    // both must outlive this
+    mtmd_minicpmo_speech(mtmd_subcontext * sctx, mtmd_subctx_gen_state * gen_state);
+    ~mtmd_minicpmo_speech();
+
+    // the voice of a mono 16 kHz clip, its first seconds are used
+    bool encode_voice(const float * pcm, size_t n, mtmd_gen_ref & ref);
+    // reads the voice into the caches, it stays there for all turns
+    bool set_voice(const mtmd_gen_ref & ref);
+    bool has_voice() const { return n_voice > 0; }
+    // starts a new turn
+    void reset();
+
+    // text tokens of the LLM and their hidden states; then get_codes() until it is done
+    bool add_text(const int32_t * tokens, int n, const float * hidden, bool last, bool realtime);
+    bool get_codes(int n_max, const sampling & sp, std::vector<int32_t> & codes, bool & done);
+    // appends the samples that are ready to pcm, all of them with the last codes of a turn
+    bool add_codes(const int32_t * codes, size_t n, bool last, std::vector<float> & pcm);
+    // the codes of a unit of a two-way conversation: 1 s of samples, except for the last unit of a turn
+    bool add_unit(const int32_t * codes, size_t n, bool last, std::vector<float> & pcm);
+
+  private:
+    mtmd_subcontext *       sctx;
+    mtmd_subctx_gen_state * gen_state;
+    std::unique_ptr<mtmd_audio_preprocessor_minicpmo_voice> preproc;
+
+    // constant inputs
+    std::vector<float> rel_pos;
+    std::vector<float> noise;
+    std::vector<float> temb;
+    std::vector<float> ada_one;
+    std::vector<float> out_one;
+    float source_w[9] = {};
+    float source_b    = 0.0f;
+
+    // voice
+    std::vector<float> spk;
+    int n_voice = 0; // tokens
+
+    // speech LM
+    int     lm_pos      = 0;
+    int     lm_left     = 0;     // codes that this piece of text can still have
+    bool    lm_realtime = false;
+    bool    lm_free_end = true;  // the end code can be sampled
+    bool    lm_last     = false; // this piece of text ends the turn
+    int32_t lm_feed     = -1;    // the last code, not decoded yet
+    std::vector<float>   lm_logits;
+    std::vector<int32_t> turn_codes;
+    std::vector<int32_t> chunk_codes;
+
+    // flow matching
+    std::vector<int32_t> pending; // codes without a mel yet
+    int     n_hist   = 0;         // tokens after the voice in the caches
+    int64_t ring_pos = 0;         // mel frames of the turn so far
+
+    // vocoder, positions in mel frames of the turn
+    std::vector<float> mel;
+    std::vector<float> source;
+    int64_t mel_first    = 0;
+    int64_t source_first = 0;
+    int64_t source_end   = 0;
+    int64_t emitted      = 0;
+    double  phase[9]     = {};
+
+    // units of a two-way conversation
+    bool    unit_turn    = false; // a turn is open
+    bool    unit_flushed = false; // codes of the turn went through the flow
+    int     floor_left   = 0;     // mel frames at the start of the turn that are flattened
+    int64_t unit_samples = 0;     // samples of the turn so far
+
+    bool run(mtmd_subctx_minicpmo_io & io, int nx, int ny);
+    bool lm_step(const int32_t * tokens, int n_text, const float * hidden, int n_hidden);
+    int32_t sample(const sampling & sp);
+    // cond: mel of the voice, only when the tokens are the voice
+    bool flow(const int32_t * tokens, int n_tok, bool last, const float * cond, std::vector<float> & out);
+    void add_source(float f0);
+    bool vocode(const std::vector<float> & new_mel, bool last, std::vector<float> & pcm);
+    void reset_wav();
 };
 
 struct mtmd_graph_kokoro : mtmd_graph {
@@ -769,6 +929,7 @@ struct c2w_state_slot {
     int64_t     ne0;
     int64_t     ne1;
     bool        in_place = false; // graph writes the slot directly, no state_in/state_out copy
+    ggml_type   type     = GGML_TYPE_F32;
 };
 std::vector<c2w_state_slot> list_c2w_state_slots(const mtmd_hparams & hparams, const mtmd_model & model);
 
@@ -777,6 +938,9 @@ std::vector<c2w_state_slot> list_drama3_state_slots(const mtmd_hparams & hparams
 
 // longcat-next gen: the depth head's keys and values of one frame, k then v per layer, [n_embd, depth] each
 std::vector<c2w_state_slot> list_longcat_next_gen_state_slots(const mtmd_hparams & hparams, const mtmd_model & model);
+
+// minicpmo speech, all in place, looked up by name
+std::vector<c2w_state_slot> list_minicpmo_gen_state_slots(const mtmd_hparams & hparams, const mtmd_model & model);
 
 // same, for the streaming mimi decoder (pocket-tts GEN_WAV)
 std::vector<c2w_state_slot> list_pockettts_state_slots(const mtmd_hparams & hparams, const mtmd_model & model);

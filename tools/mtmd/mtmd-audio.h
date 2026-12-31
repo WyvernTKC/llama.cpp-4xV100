@@ -139,6 +139,14 @@ struct mtmd_audio_preprocessor_longcat_next : mtmd_audio_preprocessor_whisper {
     bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
 };
 
+// minicpm-o: the same pieces, an odd frame count stays odd
+struct mtmd_audio_preprocessor_minicpmo : mtmd_audio_preprocessor_whisper {
+    static constexpr int n_context = 2; // stream: mel frames before and after a chunk, for the convs
+    mtmd_audio_preprocessor_minicpmo(const mtmd_model * model) : mtmd_audio_preprocessor_whisper(model) {}
+    void initialize() override;
+    bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
+};
+
 struct mtmd_audio_preprocessor_muse_spark_audio : mtmd_audio_preprocessor {
     mtmd_audio_preprocessor_muse_spark_audio(const mtmd_model * model) : mtmd_audio_preprocessor(model) {}
     void initialize() override {}
@@ -291,6 +299,18 @@ struct mtmd_audio_preprocessor_chatterbox_ref : mtmd_audio_preprocessor {
     mtmd_audio_cache s3tok_cache;  // entries 1 and 2
     mtmd_audio_cache matcha_cache; // entry 3
     mtmd_audio_cache ve_cache;     // entry 4
+};
+
+// minicpmo voice of a 16 kHz clip: kaldi fbank of CAMPPlus, log-mel of the s3 tokenizer (both mel major), 24 kHz log-mel (frame major)
+struct mtmd_audio_preprocessor_minicpmo_voice : mtmd_audio_preprocessor {
+    mtmd_audio_preprocessor_minicpmo_voice(const mtmd_model * model) : mtmd_audio_preprocessor(model) {}
+    void initialize() override;
+    bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
+
+  private:
+    mtmd_audio_cache fbank_cache;
+    mtmd_audio_cache s3tok_cache;
+    mtmd_audio_cache matcha_cache;
 };
 
 // zonos3 speaker encoder front-end: kaldi fbank with a hamming window [80 x n_frames] (mel major)

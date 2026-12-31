@@ -916,6 +916,11 @@ static bool is_cohere_asr_template(const std::string & src) {
     return src.find("<|startofcontext|><|startoftranscript|>") != std::string::npos;
 }
 
+// MiniCPM-o: the template can open a spoken answer
+static bool is_minicpmo_template(const std::string & src) {
+    return src.find("use_tts_template") != std::string::npos;
+}
+
 // Qwen3-ASR: language code or name -> name of a supported language, empty if not supported
 static std::string qwen3_asr_language_name(const std::string & language) {
     static const std::map<std::string, std::string> names = {
@@ -1003,6 +1008,11 @@ common_chat_prompt_preset common_chat_get_asr_prompt(const common_chat_templates
             asr_preset.system       = "<|verbatim|><|" + (language.empty() ? std::string("unklang") : string_lower(language)) + "|>";
             asr_preset.user         = "";
             asr_preset.has_context  = true;
+            asr_preset.has_language = true;
+        } else if (is_minicpmo_template(src)) {
+            // with the default instruction it answers questions in the audio instead of writing them down
+            // it detects the language
+            asr_preset.user         = "Transcribe the audio word for word.\n";
             asr_preset.has_language = true;
         }
     }

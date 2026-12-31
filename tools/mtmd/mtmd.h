@@ -439,6 +439,7 @@ struct mtmd_caps {
     bool inp_vision;
     bool inp_audio;
     bool gen_audio;
+    int32_t gen_audio_n_outputs; // most output rows of a llama_decode() while the audio is made, 0: the whole batch
 };
 MTMD_API struct mtmd_caps mtmd_get_cap_from_file(const char * mmproj_fname);
 
@@ -463,6 +464,11 @@ struct mtmd_audio_stream_params {
     // with the prompt of its "asr" chat template, LFM3-Audio transcribes live
     const llama_token * prompt;
     size_t              n_prompt;
+
+    // two-way conversation, for models that can also take the audio as a chat turn (MiniCPM-o): the rows are 1 s units,
+    // each one ends with the row that decides between listening and speaking (default: false)
+    // step() then takes every token of the reply, the ones that end a unit included
+    bool duplex;
 };
 MTMD_API struct mtmd_audio_stream_params mtmd_audio_stream_params_default(void);
 
@@ -527,6 +533,7 @@ enum mtmd_gen_audio_type {
     MTMD_GEN_AUDIO_TYPE_LONGCAT_NEXT,
     MTMD_GEN_AUDIO_TYPE_REVERB,
     MTMD_GEN_AUDIO_TYPE_ACE_MUSIC,
+    MTMD_GEN_AUDIO_TYPE_MINICPMO,
 };
 
 struct mtmd_gen_audio_info {
@@ -612,6 +619,13 @@ struct mtmd_gen_inp {
     //                    it; renders the windows that are ready and returns the samples that became stable (may be
     //                    none); n_steps = intervals of the midpoint solver (default 16)
 
+    // minicpmo GEN_CODE: codes = a piece of the text of the LLM (its tokens), feats = their hidden states (n_text_embd each);
+    //                    returns the first audio codes of the piece, call it again with n_codes == 0 for the next ones
+    //                    until is_eos. The state needs a voice, see mtmd_gen_state_set_voice()
+    // minicpmo GEN_WAV: codes = the next audio codes, returns the samples that are ready (may be none)
+    bool last;     // the turn ends with this text or these codes
+    bool realtime; // each call is a unit of 1 s of a two-way conversation, with 25 codes unless the turn starts or ends with it
+
     // minimax_music3 GEN_CODE: feats holds the backbone hidden rows, cond then uncond with guidance
     // classifier-free guidance scale, <= 0 = model default (minimax_music3 residual codes: 1.5, voxcpm2 GEN_CODE: 2.0)
     float cfg_scale;
@@ -650,6 +664,13 @@ MTMD_API void             mtmd_gen_state_reset(mtmd_gen_state * state);
 // copy the gen-side reference data of the last mtmd_encode_chunk() call into the state (speaker clip or predefined voice)
 // returns non-zero if the last encode produced no such data
 MTMD_API int32_t          mtmd_gen_state_set_ref(mtmd_context * ctx, mtmd_gen_state * state);
+
+// minicpmo: the voice of the state from a speaker clip, mono at mtmd_get_audio_sample_rate(); it stays after a reset, and
+// setting the same clip again is free. A state without a voice cannot speak
+MTMD_API int32_t          mtmd_gen_state_set_voice(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_bitmap * clip);
+
+// the RNG stream of a new state with this seed
+MTMD_API void             mtmd_gen_state_set_seed(mtmd_gen_state * state, uint32_t seed);
 
 // codes of the reference held by the state (frame-major, e.g. drama3: 10 per frame), NULL if it has none
 // valid until the next mtmd_gen_state_set_ref() / mtmd_gen_state_free() on this state

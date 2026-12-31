@@ -52,12 +52,14 @@
 constexpr int HTTP_POLLING_SECONDS = 1;
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
+    int32_t n_outputs_gen = 0;
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
-        if (mcaps.gen_audio) {
+        if (mcaps.gen_audio && mcaps.gen_audio_n_outputs == 0) {
             // some TTS models decode with embeddings output for the whole batch
             return { params.n_batch, params.n_batch };
         }
+        n_outputs_gen = mcaps.gen_audio_n_outputs;
     }
 
     if (params.embedding ||
@@ -68,7 +70,8 @@ static common_speculative_output_limits server_output_limits(const common_params
     auto result = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
 
-    result.total   = std::max<int32_t>(1, result.total);
+    // a decode that makes audio has the rows of one slot and no backend sampler, so the limit per sequence does not grow
+    result.total   = std::max<int32_t>({ 1, result.total, std::min(n_outputs_gen, params.n_batch) });
     result.per_seq = std::max<int32_t>(1, result.per_seq);
     return result;
 }

@@ -33,6 +33,7 @@ struct server_realtime_deps {
 // a realtime conversation over websocket, for models that answer after the audio (e.g. LFM3-Audio):
 // the audio is prefilled as it arrives, responses follow output_modalities or the model's own switching
 // full duplex models (e.g. Hibiki) answer while they listen: the first audio opens a response that runs until it is cancelled
+// a chat model that is also full duplex (MiniCPM-o) decides when to speak, each of its turns is a response
 void server_realtime_conversation(const server_realtime_deps & deps, server_http_context::ws_conn & conn);
 
 // Leave an incomplete UTF-8 character in pending until its remaining bytes arrive.
@@ -91,9 +92,11 @@ private:
     common_sampler_ptr     smpl;
     std::set<llama_token>  preserved; // special tokens of the response that go out as text (tool calls)
 
-    // full duplex: one frame per update(), h_state holds the embedding of the generated audio for the next row
+    // full duplex: one step of the stream per update(), h_state holds what the pipeline adds to the next row (empty: nothing)
     bool duplex         = false;
     bool duplex_pending = false; // the stream may have a row ready
+    bool duplex_turns   = false; // the model has turns, the conversation goes on after a cancel
+    bool duplex_reply   = false; // a turn of the model is going out
     // past the attention window: the first rows of the stream stay, 1/duplex_discard_div of the window goes at once
     static constexpr int32_t duplex_n_keep      = 3;
     static constexpr int32_t duplex_discard_div = 6;
@@ -108,7 +111,9 @@ private:
     bool response_step();
     void response_end();
 
+    bool set_voice(mtmd_helper::gen_audio::inp & inp, const server_control_response & response);
+
     bool duplex_update();
-    bool duplex_start();
+    bool duplex_start(const server_realtime_op & op);
     bool duplex_frame();
 };

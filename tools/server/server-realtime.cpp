@@ -184,13 +184,15 @@ struct realtime_conversation {
     std::atomic<bool> closed{false};
 
     // full duplex: no turns, the first audio opens a response that runs until response.cancel
-    const bool              duplex;
+    // a chat model decides when to speak, each of its turns is a response; it can also hold a session of turns
+    const bool              duplex_chat;
+    bool                    duplex;
     bool                    duplex_open = false; // guarded by mutex
     std::condition_variable duplex_done;         // the cancelled response is done
 
     realtime_conversation(const server_realtime_deps & deps, server_http_context::ws_conn & conn)
         : deps(deps), conn(conn), out_language(deps.params.tts_lang), out_voice(deps.params.tts_voice),
-          duplex(deps.cap.audio_duplex) {}
+          duplex_chat(deps.cap.audio_duplex && deps.cap.chat), duplex(deps.cap.audio_duplex) {}
 
     //
     // events
@@ -208,8 +210,17 @@ struct realtime_conversation {
         });
     }
 
+    // an event for turns, in a two-way session
+    void send_duplex_error(const std::string & event) {
+        send_error(event + ": the model answers while it listens" +
+                   (duplex_chat ? ", set audio.input.turn_detection to null before the first audio to take turns" : ""));
+    }
+
     json session_json() const {
         json audio_in = {{"format", {{"type", "audio/pcm"}, {"rate", input_rate}}}, {"turn_detection", nullptr}};
+        if (duplex && duplex_chat) {
+            audio_in["turn_detection"] = {{"type", "semantic_vad"}};
+        }
         if (type == "transcription") {
             audio_in["transcription"] = {
                 {"model",    deps.meta.model_name},
@@ -418,17 +429,19 @@ struct realtime_conversation {
             if (!resample(samples) || samples.empty()) {
                 return;
             }
-            bool open = false;
-            {
+            server_control_response response;
+            response.duplex = true;
+            response.lang   = out_language;
+            response.voice  = out_voice;
+            started = true;
+            if (!duplex_chat) {
                 std::lock_guard<std::mutex> lock(mutex);
-                open = !duplex_open;
-                duplex_open = true;
+                if (!duplex_open) {
+                    open_response(MTMD_HELPER_GEN_AUDIO_OUT_MIXED);
+                    duplex_open = true;
+                }
             }
-            if (open) {
-                started = true;
-                open_response(MTMD_HELPER_GEN_AUDIO_OUT_MIXED);
-            }
-            control(SERVER_CONTROL_ACTION_AUDIO_APPEND, {}, std::move(samples));
+            control(SERVER_CONTROL_ACTION_AUDIO_APPEND, instructions, std::move(samples), response);
             return;
         }
         if (!resample(samples) || samples.empty() || !ensure_turn()) {
@@ -486,7 +499,7 @@ struct realtime_conversation {
 
     void on_commit() {
         if (duplex) {
-            send_error("input_audio_buffer.commit: the model answers while it listens, there is no turn to commit");
+            send_duplex_error("input_audio_buffer.commit");
             return;
         }
         const int64_t n_audio = n_turn_samples;
@@ -521,7 +534,7 @@ struct realtime_conversation {
 
     void on_item_create(const json & ev) {
         if (duplex) {
-            send_error("conversation.item.create: the model only takes audio");
+            send_duplex_error("conversation.item.create");
             return;
         }
         if (type == "transcription") {
@@ -582,7 +595,7 @@ struct realtime_conversation {
 
     void on_response_create(const json & ev) {
         if (duplex) {
-            send_error("response.create: the model answers while it listens, its response opens with the first audio");
+            send_duplex_error("response.create");
             return;
         }
         if (type == "transcription") {
@@ -654,7 +667,10 @@ struct realtime_conversation {
         }
         response.sampling = response_sampling(chat ? &*chat : nullptr);
 
-        open_response(mode, chat ? &*chat : nullptr);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            open_response(mode, chat ? &*chat : nullptr);
+        }
         if (!control(SERVER_CONTROL_ACTION_RESPONSE_CREATE, prompt, {}, response)) {
             return;
         }
@@ -665,9 +681,8 @@ struct realtime_conversation {
         n_turns++;
     }
 
-    // the results that follow belong to a new response
+    // the results that follow belong to a new response, the caller holds the mutex
     void open_response(mtmd_helper_gen_audio_out_mode mode, common_chat_session * chat = nullptr) {
-        std::lock_guard<std::mutex> lock(mutex);
         response_id      = "resp_" + random_string();
         response_item_id = "item_" + random_string();
         response_text.clear();
@@ -697,7 +712,7 @@ struct realtime_conversation {
                 send_error("session.update: unknown session type " + t);
                 return;
             }
-            if (duplex) {
+            if (duplex && !duplex_chat) {
                 send_error("session.update: the model only holds \"realtime\" sessions");
                 return;
             }
@@ -705,7 +720,8 @@ struct realtime_conversation {
                 send_error("session.update: the session type cannot change after the first audio or message");
                 return;
             }
-            type = t;
+            type   = t;
+            duplex = duplex_chat && t == "realtime";
         }
         if (session.contains("instructions") && session["instructions"].is_string()) {
             if (started) {
@@ -755,6 +771,15 @@ struct realtime_conversation {
                 input_rate = rate;
                 resampler.reset();
             }
+        }
+        // null: the client ends the turns
+        if (duplex_chat && type == "realtime" && in.contains("turn_detection")) {
+            const bool two_way = !in["turn_detection"].is_null();
+            if (started && two_way != duplex) {
+                send_error("session.update: turn_detection cannot change after the first audio or message");
+                return;
+            }
+            duplex = two_way;
         }
         if (in.contains("transcription") && in["transcription"].is_object()) {
             language = json_value(in["transcription"], "language", language);
@@ -913,6 +938,15 @@ struct realtime_conversation {
                 transcribe_item_id.clear();
             }
             return;
+        }
+
+        // the model started to speak
+        if (duplex && !duplex_open) {
+            if (res.content.empty() && res.audio.empty()) {
+                return;
+            }
+            open_response(MTMD_HELPER_GEN_AUDIO_OUT_MIXED);
+            duplex_open = true;
         }
 
         // with tools, the text goes through the parser: content and tool calls
@@ -1077,10 +1111,11 @@ server_realtime_slot::server_realtime_slot(llama_context * ctx, mtmd_context * m
     if (mtmd_gen_audio_get_info(mctx).type != MTMD_GEN_AUDIO_TYPE_NONE) {
         gen.init(ctx, mctx);
     }
-    duplex = mtmd_helper_get_capabilities(model, mctx).audio_duplex;
+    duplex_turns = mtmd_helper_get_capabilities(model, mctx).chat;
 }
 
 void server_realtime_slot::push(server_realtime_op && op) {
+    duplex = duplex || op.response.duplex;
     ops.push_back(std::move(op));
 }
 
@@ -1137,8 +1172,8 @@ void server_realtime_slot::send_result(std::vector<float> audio, bool response_d
 bool server_realtime_slot::decode(const llama_token * tokens, const float * rows, int32_t n, bool logits_last) {
     const int32_t n_embd  = llama_model_n_embd_inp(model);
     const int32_t n_batch = llama_n_batch(ctx);
-    // a full duplex model attends to a sliding window, its stream has no end
-    if (!duplex && n_past + n >= n_ctx) {
+    // a full duplex model with a sliding window has no end
+    if (!(duplex && llama_model_n_swa(model) > 0) && n_past + n >= n_ctx) {
         return fail("the conversation does not fit in the context", ERROR_TYPE_EXCEED_CONTEXT_SIZE);
     }
     common_batch batch(ctx);
@@ -1157,7 +1192,10 @@ bool server_realtime_slot::decode(const llama_token * tokens, const float * rows
     }
     for (int32_t i = 0; i < n; i += n_batch) {
         const int32_t n_cur = std::min(n_batch, n - i);
-        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get_sub_batch(i, n_cur)) != 0) {
+        llama_set_embeddings_masked(ctx, true); // the other rows need no logits
+        const int32_t ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get_sub_batch(i, n_cur));
+        llama_set_embeddings_masked(ctx, false);
+        if (ret != 0) {
             return fail("failed to decode the conversation");
         }
     }
@@ -1192,6 +1230,20 @@ void server_realtime_slot::sample_next() {
     common_sampler_accept(smpl.get(), sampled, true);
 }
 
+// predefined voice -> speaker ref, LFM3 uses the system prompt instead
+bool server_realtime_slot::set_voice(mtmd_helper::gen_audio::inp & inp, const server_control_response & response) {
+    inp.set_lang(response.lang);
+    if (response.voice.empty() || mtmd_gen_audio_get_info(mctx).n_voices == 0) {
+        return true;
+    }
+    mtmd::bitmap_ptr voice(mtmd_gen_audio_get_voice(mctx, response.voice.c_str()));
+    if (!voice) {
+        return fail("unknown voice \"" + response.voice + "\"", ERROR_TYPE_INVALID_REQUEST);
+    }
+    inp.set_speaker_ref(std::move(voice));
+    return true;
+}
+
 bool server_realtime_slot::response_start(const server_realtime_op & op) {
     auto sparams = op.response.sampling;
     n_predict = op.response.n_predict;
@@ -1209,14 +1261,8 @@ bool server_realtime_slot::response_start(const server_realtime_op & op) {
         inp.data.stream   = true;
         inp.data.out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM;
         inp.data.out_mode = op.response.out_mode;
-        inp.set_lang(op.response.lang);
-        // predefined voice -> speaker ref, LFM3 uses the system prompt instead
-        if (!op.response.voice.empty() && mtmd_gen_audio_get_info(mctx).n_voices > 0) {
-            mtmd::bitmap_ptr voice(mtmd_gen_audio_get_voice(mctx, op.response.voice.c_str()));
-            if (!voice) {
-                return fail("unknown voice \"" + op.response.voice + "\"", ERROR_TYPE_INVALID_REQUEST);
-            }
-            inp.set_speaker_ref(std::move(voice));
+        if (!set_voice(inp, op.response)) {
+            return false;
         }
         if (gen.set_input(inp.get()) != 0) {
             return fail("failed to start the response");
@@ -1321,38 +1367,54 @@ void server_realtime_slot::response_end() {
 }
 
 //
-// full duplex (e.g. Hibiki): one row per frame of input audio, the model speaks while it listens
-// row = the stream row (input audio + previous text token) + the embedding of the audio generated at the previous frame
+// full duplex, the model speaks while it listens
+// Hibiki: one row per frame of input audio, the stream row (input audio + previous text token) + the embedding of the audio
+//   generated at the previous frame
+// MiniCPM-o: the rows of 1 s of input audio, then one row per token of the reply, the speech follows at the end of the unit
 //
 
-bool server_realtime_slot::duplex_start() {
+bool server_realtime_slot::duplex_start(const server_realtime_op & op) {
     // the cells past the window are reused, the window itself must fit
     const int32_t n_swa = llama_model_n_swa(model);
     if (n_ctx < n_swa) {
         return fail("the context of a slot (" + std::to_string(n_ctx) + ") must hold the attention window of the model (" +
                     std::to_string(n_swa) + "), see -c and -np");
     }
-    stream.reset(mtmd_audio_stream_init(mctx, mtmd_audio_stream_params_default()));
+    auto params = mtmd_audio_stream_params_default();
+    params.duplex = true;
+    stream.reset(mtmd_audio_stream_init(mctx, params));
     if (!stream) {
         return fail("failed to initialize the audio stream");
     }
     mtmd_helper::gen_audio::inp inp;
+    inp.set_prompt(op.text);
     inp.data.seq_id   = seq_id;
     inp.data.seed     = sampling.seed;
     inp.data.stream   = true;
     inp.data.out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM;
-    if (gen.set_input(inp.get()) != 0 || gen.step_prompt(llama_n_batch(ctx)) != 0) {
-        return fail("failed to start the response");
+    inp.data.duplex   = true;
+    if (!set_voice(inp, op.response)) {
+        return false;
     }
     llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
-    n_past    = 0;
+    if (gen.set_input(inp.get()) != 0) {
+        return fail("failed to start the response");
+    }
+    int32_t ret;
+    while ((ret = gen.step_prompt(llama_n_batch(ctx))) > 0) {
+    }
+    if (ret < 0) {
+        return fail("failed to start the response");
+    }
+    n_past    = llama_memory_seq_pos_max(llama_get_memory(ctx), seq_id) + 1;
     n_decoded = 0;
     sampled   = LLAMA_TOKEN_NULL;
     pending   = {};
     h_state.assign(llama_model_n_embd_inp(model), 0.0f);
     smpl.reset(common_sampler_init(model, sampling));
-    responding = true;
-    cancelled  = false;
+    responding   = true;
+    cancelled    = false;
+    duplex_reply = false;
     return true;
 }
 
@@ -1365,7 +1427,6 @@ bool server_realtime_slot::duplex_frame() {
         duplex_pending = false;
         return true;
     }
-    GGML_ASSERT(n == 1);
 
     // the model was trained on streams no longer than its window, so it always saw their start (it acts as an attention sink)
     // once the window is full: the first rows stay, the oldest rows after them go and the rest shifts back, like StreamingLLM
@@ -1378,27 +1439,38 @@ bool server_realtime_slot::duplex_frame() {
         n_past -= n_discard;
     }
 
-    const float * row = mtmd_audio_stream_get_output_embd(stream.get());
-    std::vector<float> inp(row, row + h_state.size());
-    for (size_t i = 0; i < inp.size(); i++) {
+    const float * rows = mtmd_audio_stream_get_output_embd(stream.get());
+    std::vector<float> inp(rows, rows + (size_t) n * llama_model_n_embd_inp(model));
+    GGML_ASSERT(h_state.size() <= inp.size());
+    for (size_t i = 0; i < h_state.size(); i++) {
         inp[i] += h_state[i];
     }
-    if (!decode(nullptr, inp.data(), 1, true)) {
+    if (!decode(nullptr, inp.data(), n, true)) {
         return false;
     }
-    sampled = common_sampler_sample(smpl.get(), ctx, -1);
-    common_sampler_accept(smpl.get(), sampled, true);
+    // the model may have its own rules, e.g. when to speak
+    sampled = gen.sample();
+    if (sampled == LLAMA_TOKEN_NULL) {
+        sampled = common_sampler_sample(smpl.get(), ctx, -1);
+        common_sampler_accept(smpl.get(), sampled, true);
+    }
 
     // copy the hidden state before any other slot decodes
     const float * h = llama_get_embeddings_ith(ctx, -1);
     std::vector<float> h_cur(h, h + llama_model_n_embd(model));
-    const float * fb = nullptr;
-    if (gen.step_gen(sampled, h_cur.data(), &fb) != 0 || fb == nullptr) {
+    const float * fb   = nullptr;
+    bool          stop = false; // the end of a turn of the model
+    if (gen.step_gen(sampled, h_cur.data(), &fb, &stop) != 0) {
         return fail("response generation failed");
     }
-    h_state.assign(fb, fb + h_state.size());
+    h_state.assign(fb, fb ? fb + llama_model_n_embd_inp(model) : fb);
     n_decoded++;
 
+    if (cancelled) {
+        // the turn was cancelled, nothing of it goes out any more
+        cancelled = !stop;
+        return true;
+    }
     pending.append(piece(sampled), sampled);
     std::vector<float> audio;
     int32_t sample_rate = 0;
@@ -1407,7 +1479,12 @@ bool server_realtime_slot::duplex_frame() {
     if (gen.get_output(&sample_rate, &data, &data_len) == 0 && data_len > 0) {
         audio.assign((const float *) data, (const float *) data + data_len / sizeof(float));
     }
-    send_result(std::move(audio));
+    duplex_reply = duplex_reply || !pending.empty() || !audio.empty();
+    send_result(std::move(audio), stop);
+    if (duplex_turns && (stop || !duplex_reply)) {
+        duplex_reply = false;
+        n_decoded    = 0;
+    }
     return true;
 }
 
@@ -1419,7 +1496,7 @@ bool server_realtime_slot::duplex_update() {
             case SERVER_CONTROL_ACTION_AUDIO_APPEND:
                 {
                     // the first audio opens the response
-                    if (!responding && !duplex_start()) {
+                    if (!responding && !duplex_start(op)) {
                         return false;
                     }
                     mtmd_audio_stream_push(stream.get(), op.audio.data(), op.audio.size());
@@ -1428,7 +1505,17 @@ bool server_realtime_slot::duplex_update() {
             case SERVER_CONTROL_ACTION_RESPONSE_CANCEL:
                 {
                     // the audio after it opens another response
-                    if (responding) {
+                    if (duplex_turns) {
+                        // the model still ends its turn, then it goes on listening
+                        if (responding && duplex_reply && !cancelled) {
+                            gen.flush();
+                            pending   = {};
+                            cancelled = true;
+                            send_result({}, true);
+                            duplex_reply = false;
+                            n_decoded    = 0;
+                        }
+                    } else if (responding) {
                         stream.reset();
                         gen.reset();
                         duplex_pending = false;

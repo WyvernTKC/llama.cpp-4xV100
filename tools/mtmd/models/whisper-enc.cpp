@@ -2,8 +2,8 @@
 
 ggml_cgraph * mtmd_graph_whisper_enc::build() {
     const int n_frames = img.nx();
-    const int n_pos    = (n_frames + 1) / 2; // stride-2 conv1d with padding 1
-    GGML_ASSERT(model.position_embeddings->ne[1] >= n_pos);
+    int       n_pos    = (n_frames + 1) / 2; // stride-2 conv1d with padding 1
+    int       n_past   = 0;
 
     ggml_tensor * inp = build_inp_raw(1);
 
@@ -20,9 +20,17 @@ ggml_cgraph * mtmd_graph_whisper_enc::build() {
 
         cur = ggml_gelu_erf(ctx0, cur);
         // transpose
+        if (state) {
+            // a chunk of a stream: the frames of context on both sides only serve the convs
+            const int n_pre = state->n_pre / 2;
+            n_pos  -= n_pre + mtmd_audio_preprocessor_minicpmo::n_context / 2;
+            n_past  = state->n_past;
+            cur = ggml_view_2d(ctx0, cur, n_pos, cur->ne[1], cur->nb[1], n_pre * cur->nb[0]);
+        }
         inp = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
         cb(inp, "after_conv1d", -1);
     }
+    GGML_ASSERT(model.position_embeddings->ne[1] >= n_past + n_pos);
 
     // sanity check (only check one layer, but it should be the same for all)
     GGML_ASSERT(model.layers[0].ln_1_w && model.layers[0].ln_1_b);
@@ -34,14 +42,31 @@ ggml_cgraph * mtmd_graph_whisper_enc::build() {
     ggml_tensor * pos_embd_selected = ggml_view_2d(
         ctx0, model.position_embeddings,
         model.position_embeddings->ne[0], n_pos,
-        model.position_embeddings->nb[1], 0
+        model.position_embeddings->nb[1], n_past * model.position_embeddings->nb[1]
     );
+    build_vit_opts opts;
+    if (state) {
+        // a chunk sees itself and all the chunks before it
+        opts.callback_kv = [&](ggml_tensor *& k, ggml_tensor *& v, int il) {
+            auto update = [&](ggml_tensor * cache, ggml_tensor * cur) {
+                ggml_tensor * dst = ggml_view_2d(ctx0, cache, cache->ne[0], n_pos, cache->nb[1], n_past * cache->nb[1]);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_2d(ctx0, cur, cache->ne[0], n_pos), dst));
+                return ggml_view_3d(ctx0, cache, d_head, n_head, n_past + n_pos, ggml_row_size(cache->type, d_head), cache->nb[1], 0);
+            };
+            k = update(state->k[il], k);
+            v = update(state->v[il], v);
+        };
+    } else if (proj_type == PROJECTOR_TYPE_MINICPMO5_5_A) {
+        // a frame sees its own chunk of attn_window_size frames and all the chunks before it
+        opts.attn_mask = build_inp_attn_mask(n_pos, n_pos);
+    }
     ggml_tensor * cur = build_vit(
                             inp, n_pos,
                             NORM_TYPE_NORMAL,
                             hparams.ffn_op,
                             pos_embd_selected,
-                            nullptr);
+                            nullptr,
+                            opts);
 
     cb(cur, "after_transformer", -1);
 
@@ -126,6 +151,16 @@ ggml_cgraph * mtmd_graph_whisper_enc::build() {
         cur = ggml_relu(ctx0, cur);
         cur = build_mm(model.mm_2_w, cur);
         cur = ggml_add(ctx0, cur, model.mm_2_b);
+
+    } else if (proj_type == PROJECTOR_TYPE_MINICPMO5_5_A) {
+        // linear-relu-linear, then the mean of every proj_stack_factor frames
+        cur = ggml_add(ctx0, build_mm(model.mm_1_w, cur), model.mm_1_b);
+        cur = ggml_relu(ctx0, cur);
+        cur = ggml_add(ctx0, build_mm(model.mm_2_w, cur), model.mm_2_b);
+        const int n_pool = hparams.proj_stack_factor;
+        cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
+        cur = ggml_pool_1d(ctx0, cur, GGML_OP_POOL_AVG, n_pool, n_pool, 0);
+        cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
 
     } else if (proj_type == PROJECTOR_TYPE_VOXTRAL) {
         // projector

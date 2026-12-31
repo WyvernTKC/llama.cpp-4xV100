@@ -1,6 +1,6 @@
 ## MiniCPM-o 5.5
 
-Only the text and vision parts of MiniCPM-o 5.5 are supported for now; the audio and TTS parts of the model are not converted by llama.cpp yet.
+MiniCPM-o 5.5 reads text, images, video and audio, and it answers with text or speech. Audio input, speech output and the two-way voice conversation of `llama-server` are supported.
 
 ### Prepare models and code
 
@@ -33,7 +33,7 @@ MiniCPM-o 5.5 is converted directly through `convert_hf_to_gguf.py`. The same sc
 # language model
 python ./convert_hf_to_gguf.py ../MiniCPM-o-5_5 --outfile ../MiniCPM-o-5_5/ggml-model-f16.gguf
 
-# multimodal projector (vision tower + window-attention vit_merger + DownsampleMLP merger)
+# multimodal projector (vision tower, audio encoder, speech output)
 python ./convert_hf_to_gguf.py ../MiniCPM-o-5_5 --mmproj --outfile ../MiniCPM-o-5_5/mmproj-model-f16.gguf
 
 # optional: quantize to Q4_K_M
@@ -42,7 +42,9 @@ python ./convert_hf_to_gguf.py ../MiniCPM-o-5_5 --mmproj --outfile ../MiniCPM-o-
 
 The default projector merges 16x (4x4 patches into one token). To keep 4x more visual tokens, copy the model dir and set `"downsample_mode": "4x"` in the copy's `preprocessor_config.json` before running the `--mmproj` conversion; the loader reads `clip.vision.projector.scale_factor` to pick the graph.
 
-The converted projector uses the `minicpmo5_5` projector type and the same image preprocessing, canvas M-RoPE layout and prompt markers (`<image_id>`, `<image>`, `</image>`, `<slice>`, `</slice>`) as MiniCPM-V 4.7.
+The projector holds the audio encoder (Whisper with attention over chunks of 1 s) and the speech output: the speech LM of the checkpoint, and the S3 tokenizer, the CAMPPlus speaker encoder, the flow matching DiT and the HiFT vocoder of its `assets/token2wav_causal_vocoder` (or `token2wav`) folder. Two of them are ONNX files, so the conversion needs `pip install onnx`. Without that folder the projector has no speech output. The clips `ref_audio_en.wav` and `ref_audio_zh.wav` of the checkpoint become the voices `default` and `chinese`.
+
+The vision part uses the `minicpmo5_5` projector type and the same image preprocessing, canvas M-RoPE layout and prompt markers (`<image_id>`, `<image>`, `</image>`, `<slice>`, `</slice>`) as MiniCPM-V 4.7.
 
 The canvas layout keeps the KV cache position in slot t and puts the image time coordinate in slot z, so the text model GGUF must set `rope.section_order = zyxt` (for example `qwen35moe.rope.section_order = zyxt`). The text conversion writes it automatically.
 
@@ -53,6 +55,24 @@ Inference on Linux or Mac
 
 # run in conversation mode
 ./build/bin/llama-mtmd-cli -m ../MiniCPM-o-5_5/ggml-model-Q4_K_M.gguf --mmproj ../MiniCPM-o-5_5/mmproj-model-f16.gguf --jinja
+
+# ask about an audio file
+./build/bin/llama-mtmd-cli -m ../MiniCPM-o-5_5/ggml-model-Q4_K_M.gguf --mmproj ../MiniCPM-o-5_5/mmproj-model-f16.gguf --jinja --audio xx.wav -p "What is said in the audio?"
+
+# read a text aloud
+./build/bin/llama-tts -m ../MiniCPM-o-5_5/ggml-model-Q4_K_M.gguf -mm ../MiniCPM-o-5_5/mmproj-model-f16.gguf -p "Hello, how are you today?" -o out.wav
 ```
 
-The chat template disables thinking by default. Pass `--chat-template-kwargs '{"enable_thinking": true}'` to turn it on.
+### Voice in llama-server
+
+```bash
+./build/bin/llama-server -m ../MiniCPM-o-5_5/ggml-model-Q4_K_M.gguf --mmproj ../MiniCPM-o-5_5/mmproj-model-f16.gguf --jinja --reasoning off
+```
+
+`--reasoning off` makes the model answer directly. Without it the model thinks before it answers a chat request, which makes `/v1/audio/transcriptions` unreliable. Voice conversations never use thinking. `llama-mtmd-cli` has no such option, there the model thinks first.
+
+- `/v1/chat/completions` takes `input_audio` content, `/v1/audio/transcriptions` transcribes a file
+- `/v1/audio/speech` and `/tts` read a text aloud, see [MiniCPM-o in the TTS docs](tts.md#minicpm-o) for the voices and options
+- `/v1/realtime` holds a voice conversation, by default a two-way one: the model listens all the time and decides by itself when to speak and when to stop. See [Full duplex](../../tools/server/README.md#full-duplex)
+
+Not supported yet: images or video inside a two-way conversation.

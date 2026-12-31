@@ -252,6 +252,10 @@ ggml_tensor * mtmd_graph::build_vit(
                 cb(Vcur, "Vcur_normed", il);
             }
 
+            if (opts.callback_kv) {
+                opts.callback_kv(Kcur, Vcur, il);
+            }
+
             // build_attn returns a flat 2D [n_embd, n_pos*B]
             cur = build_attn(layer.o_w, layer.o_b,
                 Qcur, Kcur, Vcur, attn_mask, kq_scale, il);
@@ -895,10 +899,11 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
         case PROJECTOR_TYPE_HIGGS_AUDIO:
         case PROJECTOR_TYPE_GLMA:
         case PROJECTOR_TYPE_MERALION:
+        case PROJECTOR_TYPE_MINICPMO5_5_A:
         case PROJECTOR_TYPE_MUSIC_FLAMINGO:
         case PROJECTOR_TYPE_LONGCAT_NEXT_A:
             {
-                builder = std::make_unique<mtmd_graph_whisper_enc>(ctx, img);
+                builder = std::make_unique<mtmd_graph_whisper_enc>(ctx, img, params ? params->enc_state : nullptr);
             } break;
         case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
             {
@@ -1075,6 +1080,22 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
                 const int vns = params ? params->vocode_n_stft : 0;
                 builder = std::make_unique<mtmd_graph_longcat_next_gen>(ctx, img, gen_process, params ? params->gen_state : nullptr,
                                                                         n_codes, vnm, vns);
+            } break;
+        case PROJECTOR_TYPE_MINICPMO5_5_GEN:
+            {
+                // without a stage (warmup), one code of the speech LM
+                static const auto io_warmup = []() {
+                    mtmd_subctx_minicpmo_io io;
+                    io.stage = mtmd_graph_minicpmo_gen::STAGE_LM;
+                    io.n_kv  = mtmd_graph_minicpmo_gen::n_lm_bucket;
+                    return io;
+                }();
+                const auto & io = params && params->minicpmo ? *params->minicpmo : io_warmup;
+                if (io.stage == mtmd_graph_minicpmo_gen::STAGE_XVEC) {
+                    builder = std::make_unique<mtmd_graph_chatterbox_spkenc>(ctx, img);
+                } else {
+                    builder = std::make_unique<mtmd_graph_minicpmo_gen>(ctx, img, io, params ? params->gen_state : nullptr);
+                }
             } break;
         case PROJECTOR_TYPE_LFM3A_GEN:
             {

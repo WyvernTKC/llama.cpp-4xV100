@@ -656,6 +656,53 @@ bool mtmd_audio_preprocessor_longcat_next::process(const float *                
 }
 
 //
+// mtmd_audio_preprocessor_minicpmo
+//
+// Matches MiniCPMOProcessor: the waveform is cut in 30 s pieces, each piece gets the whisper log-mel of itself
+// padded to 30 s, and only its first ceil(n / hop) frames are kept
+//
+
+void mtmd_audio_preprocessor_minicpmo::initialize() {
+    mtmd_audio_preprocessor_whisper::initialize();
+    mel_config.mel_floor = 1e-10f; // torch.clamp(mel_spec, min=1e-10)
+}
+
+bool mtmd_audio_preprocessor_minicpmo::process(const float *                 samples,
+                                               size_t                        n_samples,
+                                               std::vector<mtmd_audio_mel> & output,
+                                               bool                          shape_only) const {
+    const size_t n_piece = (size_t) hparams.audio_chunk_len * hparams.audio_sample_rate;
+    const size_t hop     = (size_t) hparams.audio_hop_len;
+
+    for (size_t off = 0; off < n_samples; off += n_piece) {
+        const size_t  n       = std::min(n_piece, n_samples - off);
+        const int64_t n_valid = (int64_t) ((n + hop - 1) / hop);
+        if ((n_valid + 1) / 2 / hparams.proj_stack_factor == 0) {
+            continue; // shorter than one token
+        }
+
+        std::vector<mtmd_audio_mel> mel;
+        if (!mtmd_audio_preprocessor_whisper::process(samples + off, n, mel, shape_only) || mel.empty()) {
+            return false;
+        }
+        const mtmd_audio_mel & full = mel[0];
+        GGML_ASSERT(full.n_len >= n_valid);
+
+        mtmd_audio_mel out;
+        out.n_mel     = full.n_mel;
+        out.n_len     = n_valid;
+        out.n_len_org = n_valid;
+        out.data.resize((size_t) out.n_mel * out.n_len);
+        for (int64_t i = 0; i < out.n_mel; i++) {
+            std::copy_n(full.data.begin() + (size_t) i * full.n_len, n_valid, out.data.begin() + (size_t) i * out.n_len);
+        }
+        output.push_back(std::move(out));
+    }
+
+    return !output.empty();
+}
+
+//
 // mtmd_audio_preprocessor_qwen3a
 //
 // Matches the Python WhisperFeatureExtractor called with truncation=False:
@@ -1540,6 +1587,46 @@ bool mtmd_audio_preprocessor_chatterbox_ref::process(const float *              
         out.data      = std::move(mel);
         output.push_back(std::move(out));
     }
+    return true;
+}
+
+//
+// mtmd_audio_preprocessor_minicpmo_voice
+//
+
+void mtmd_audio_preprocessor_minicpmo_voice::initialize() {
+    // the same features as mtmd_audio_preprocessor_chatterbox_ref
+    mtmd_audio_kaldi_fbank_init(fbank_cache, 80, 16000.0, true);
+    s3tok_cache.fill_sin_cos_table(400);
+    s3tok_cache.fill_hann_window(400, true);
+    s3tok_cache.fill_mel_filterbank_matrix(128, 400, 16000);
+    matcha_cache.fill_sin_cos_table(1920);
+    matcha_cache.fill_hann_window(1920, true);
+    matcha_cache.fill_mel_filterbank_matrix(80, 1920, 24000, 0.0f, 8000.0f);
+}
+
+bool mtmd_audio_preprocessor_minicpmo_voice::process(const float *                 samples,
+                                                     size_t                        n_samples,
+                                                     std::vector<mtmd_audio_mel> & output,
+                                                     bool /*shape_only*/) const {
+    output.assign(3, {});
+    if (!mtmd_audio_kaldi_fbank(fbank_cache, samples, n_samples, 80, 1.0f, output[0])) {
+        return false;
+    }
+    int n_frames = 0;
+    if (!mtmd_audio_s3tok_log_mel(s3tok_cache, samples, n_samples, output[1].data, n_frames)) {
+        return false;
+    }
+    output[1].n_len = output[1].n_len_org = n_frames;
+    output[1].n_mel = 128;
+
+    std::vector<float> pcm24;
+    mtmd_audio_upsample_3_2(samples, n_samples, pcm24);
+    if (!mtmd_audio_matcha_log_mel(matcha_cache, pcm24.data(), pcm24.size(), output[2].data, n_frames)) {
+        return false;
+    }
+    output[2].n_len = output[2].n_len_org = n_frames;
+    output[2].n_mel = 80;
     return true;
 }
 

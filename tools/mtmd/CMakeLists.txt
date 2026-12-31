@@ -73,6 +73,8 @@ add_library(mtmd
             models/qwen2vl.cpp
             models/longcat-next-v.cpp
             models/longcat-next-gen.cpp
+            models/minicpmo-gen.cpp
+            models/minicpmo-speech.cpp
             models/sensenova-u1.cpp
             models/minimax-m3.cpp
             models/qwen3vl.cpp

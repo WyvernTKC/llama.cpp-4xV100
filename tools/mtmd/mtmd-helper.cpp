@@ -1200,8 +1200,9 @@ mtmd_helper_cap mtmd_helper_get_capabilities(const llama_model * model, const mt
     const auto gen_audio_type = mtmd_gen_audio_get_info(mctx).type;
     cap.audio_gen = gen_audio_type != MTMD_GEN_AUDIO_TYPE_NONE;
     cap.audio_gen_spk_ref = gen_audio_type == MTMD_GEN_AUDIO_TYPE_QWEN3TTS
-                         || gen_audio_type == MTMD_GEN_AUDIO_TYPE_POCKETTTS;
-    cap.audio_duplex = cap.audio_stream && gen_audio_type == MTMD_GEN_AUDIO_TYPE_MOSHI;
+                         || gen_audio_type == MTMD_GEN_AUDIO_TYPE_POCKETTTS
+                         || gen_audio_type == MTMD_GEN_AUDIO_TYPE_MINICPMO;
+    cap.audio_duplex = cap.audio_stream && (gen_audio_type == MTMD_GEN_AUDIO_TYPE_MOSHI || gen_audio_type == MTMD_GEN_AUDIO_TYPE_MINICPMO);
 
     // a tts model without a chat template only outputs audio, it cannot be used for chat
     // neither can a realtime transcription model (e.g. Voxtral Realtime): its text follows the audio by a token delay

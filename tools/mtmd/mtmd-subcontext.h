@@ -77,6 +77,9 @@ struct mtmd_backends {
     // shapes of the last allocated graph, see alloc_graph()
     uint64_t last_graph_sig = 0;
 
+    // a scheduler over the backends, without buffers yet
+    ggml_backend_sched_ptr new_sched();
+
     // build a graph and allocate it in the buffers reserved by the warmup
     // the graphs change shape with the input, so a graph can need another layout than the last graph with the same size:
     // in that case its layout is planned first, the buffers only grow if the graph is bigger than the warmup graphs
@@ -126,6 +129,7 @@ enum mtmd_subctx_gen_process {
 struct mtmd_subctx_enc_state {
     int32_t n_ctx  = 0; // ring slots: attention window + frames per call
     int32_t n_past = 0; // absolute position of the next frame
+    int32_t n_pre  = 0; // minicpmo: mel frames of context in front of this call
 
     std::vector<int32_t> slot_pos;  // absolute position held by each slot, -1 if empty
     std::vector<float>   stem_tail; // last conv stem output frame, empty on a cold start
@@ -146,11 +150,12 @@ struct mtmd_subctx_enc_state {
 
 // per-sequence state of audio generation: RNG and the slots kept between GEN_WAV calls
 struct mtmd_subctx_gen_state {
+    uint64_t     id = 0; // no other state has it
     std::mt19937 rng;
 
     ggml_context_ptr        ctx_data;
     ggml_backend_buffer_ptr buf;
-    std::vector<ggml_tensor *> slots; // same order as list_gen_state_slots(), F32 [ne0, ne1]
+    std::vector<ggml_tensor *> slots; // same order as list_gen_state_slots(), [ne0, ne1]
 
     // clears the slots and keeps the RNG stream
     void reset() {
@@ -174,6 +179,32 @@ struct mtmd_subctx_kokoro_io {
     const std::vector<float> *   har    = nullptr;
     std::vector<float> * out0 = nullptr; // text features, F0, or STFT coefficients
     std::vector<float> * out1 = nullptr; // STAGE_F0N: energy
+};
+
+// minicpmo speech: sizes, inputs and outputs of one graph stage, see mtmd_graph_minicpmo_gen
+struct mtmd_subctx_minicpmo_io {
+    int  stage    = 0;
+    int  n_text   = 0;     // STAGE_LM: rows of text tokens, 0 = the row of one audio code
+    int  n_hidden = 0;     // STAGE_LM: the first rows also read a hidden state of the text model
+    int  n_kv     = 0;     // STAGE_LM: positions to attend to
+    int  n_tok    = 0;     // STAGE_FLOW: tokens of the call, with the look-ahead
+    int  n_voice  = 0;     // STAGE_FLOW: tokens of the voice in the caches, 0 = this call is the voice
+    int  n_hist   = 0;     // STAGE_FLOW: tokens after the voice in the caches of the flow encoder
+    bool last     = false; // STAGE_FLOW, STAGE_F0, STAGE_VOC: nothing comes after the call, no look-ahead
+    int  n_mel    = 0;     // STAGE_F0, STAGE_VOC
+    bool keep     = false; // more calls of this size will follow: keep the graph, see mtmd_kept_graph
+
+    struct input {
+        const char * name;
+        const void * data;
+        size_t       size;
+    };
+    struct output {
+        const char *         name;
+        std::vector<float> * data;
+    };
+    std::vector<input>  inputs;
+    std::vector<output> outputs;
 };
 
 struct mtmd_output {
@@ -236,11 +267,23 @@ struct mtmd_subctx_encode_params {
     const mtmd_subctx_kokoro_io * kokoro = nullptr;
     float speed = 1.0f; // kokoro: the predicted durations are divided by it
 
+    // minicpmo speech: set for each graph stage
+    const mtmd_subctx_minicpmo_io * minicpmo = nullptr;
+
     // audio gen: state of one sequence, encode() updates it in place
     struct mtmd_subctx_gen_state * gen_state = nullptr;
 
     // streaming audio input, updated in place by encode()
     struct mtmd_subctx_enc_state * enc_state = nullptr;
+};
+
+// a graph that runs again and again, it stays built and allocated on a scheduler of its own
+struct mtmd_kept_graph {
+    std::vector<uint8_t>   meta; // the graph and its tensors
+    ggml_backend_sched_ptr sched;
+    ggml_cgraph *          gf       = nullptr;
+    std::vector<int>       sizes;        // of its stage
+    uint64_t               state_id = 0; // the graph has views of the slots of its gen state
 };
 
 struct mtmd_subcontext {
@@ -263,6 +306,7 @@ struct mtmd_subcontext {
         kept_gf      = nullptr;
         kept_embd    = nullptr;
         is_allocated = false;
+        kept_graphs.clear();
     }
 
     // the last minimax_music3 GEN_CODE or FLOW_STEP graph, still allocated: nothing has used the scheduler since, and
@@ -274,6 +318,11 @@ struct mtmd_subcontext {
     size_t                  kept_n_feats = 0;
     float                   kept_temp    = 0.0f;
     float                   kept_cfg     = 0.0f;
+
+    // minicpmo speech, the one that was not used for the longest time makes room for a new one
+    static constexpr size_t      n_kept_graphs_max = 8;
+    std::vector<mtmd_kept_graph> kept_graphs;
+    mtmd_kept_graph & get_kept_graph(const mtmd_subctx_encode_params & params);
 
     // model and backends must outlive the subcontext
     mtmd_subcontext(const mtmd_model & model, mtmd_backends & backends, const mtmd_subctx_params & params);

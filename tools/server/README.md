@@ -1716,7 +1716,7 @@ Note that words held back by the model's delay at the time of a commit are attri
 
 #### Realtime conversation
 
-Models that answer after the audio, like LFM3-Audio and LFM3-Omni, hold a conversation on the same endpoint (with an `asr` template, unless the session is opened with `?intent=transcription`). The audio is prefilled as it arrives, so the response starts right after the last chunk. Audio input is PCM16 mono, by default at the model sample rate (`audio.input.format.rate` of `session.created`); another rate set with `session.update` is resampled by the server. Audio output is PCM16 mono at `audio.output.format.rate`.
+Models that answer after the audio, like LFM3-Audio, LFM3-Omni and MiniCPM-o, hold a conversation on the same endpoint (with an `asr` template, unless the session is opened with `?intent=transcription`). MiniCPM-o also talks and listens at the same time, which is its default: set `audio.input.turn_detection` to `null` before the first audio to take turns, see [full duplex](#full-duplex). The audio is prefilled as it arrives, so the response starts right after the last chunk. Audio input is PCM16 mono, by default at the model sample rate (`audio.input.format.rate` of `session.created`); another rate set with `session.update` is resampled by the server. Audio output is PCM16 mono at `audio.output.format.rate`.
 
 `session.type` selects the session, it can be changed with `session.update` before the first audio or message:
 
@@ -1752,6 +1752,15 @@ Tools go into the system prompt with the chat template, and the tool calls are p
 Full duplex models, like Hibiki (French to English speech translation), speak while they listen on the same endpoint. There are no turns: the first `input_audio_buffer.append` opens a response, then every 80 ms of input audio gives 80 ms of output audio (`response.output_audio.delta`) and the text of the translation (`response.output_text.delta`). `response.cancel` ends the response with `response.done`, the next audio opens another one. Audio input and output are PCM16 mono, as for a realtime conversation.
 
 The model attends to the last 120 s of the stream, so the context of each slot only needs to hold that window (1500 frames for Hibiki, `-c` divided by `-np`). The model is trained on streams no longer than its window, so once the window is full the first frames of the stream stay in context and the oldest frames after them are dropped, 20 s at a time. This keeps Hibiki-1B going on long streams; Hibiki-2B still degrades after about 2 minutes, as the reference implementation does, cancel the response between long segments of speech. `input_audio_buffer.commit`, `conversation.item.create` and `response.create` are rejected. The text and the audio are sampled with the settings of the model, the text settings can be overridden with the server sampling options.
+
+MiniCPM-o holds a two-way conversation: it listens all the time, and for every second of input audio it decides whether to listen or to speak. Nobody ends a turn, and speech of the user can interrupt it. The client sends audio all the time, silence included, because the model only goes on when audio arrives. The endpoint works as above, with these differences:
+
+- `audio.input.turn_detection` of the session is `{"type": "semantic_vad"}` for a two-way conversation (the default). `null` selects a [conversation in turns](#realtime-conversation) instead, it can be changed before the first audio
+- Each turn of the model is a response of its own, from `response.created` to `response.done`. Its audio comes in pieces of up to 1 s, the text just before the audio that speaks it
+- `instructions` replaces the system prompt (`Streaming Omni Conversation.`), `audio.output.voice` picks one of the voices of the model
+- `response.cancel` ends the turn. The model hears no reason for it, so it can take up its thread again when the user stays silent
+- The text is sampled with the settings of the reference, the server sampling options have no effect on it, and tools are not used
+- The conversation ends with an error when the context is full. A second of audio takes 17 to 37 tokens, so 32768 tokens last for at least 14 minutes
 
 ### POST `/v1/audio/speech`: OpenAI-compatible Speech API
 

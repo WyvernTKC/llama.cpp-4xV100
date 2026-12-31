@@ -21,6 +21,7 @@ Supported models:
 - [tiny-voca](#tiny-voca)
 - [VoxCPM2](#voxcpm2)
 - [Reverb-TTS](#reverb-tts)
+- [MiniCPM-o](#minicpm-o)
 
 The sections below list the params supported by each model, with `llama-tts` examples. In `llama-server`, the same options are set with `--tts-lang` and `--tts-voice`, or per request (see the [`/tts` endpoint](../../tools/server/README.md#post-tts-generate-speech-audio-from-text)).
 
@@ -603,3 +604,26 @@ python convert_hf_to_gguf.py Reverb-TTS --outfile Reverb-TTS.gguf
 python convert_hf_to_gguf.py Reverb-TTS --mmproj --outfile mmproj-Reverb-TTS.gguf
 ```
 
+## MiniCPM-o
+
+[MiniCPM-o 5.5](https://huggingface.co/openbmb/MiniCPM-o-5_5) is a chat model that also speaks. The text model reads the text, a small speech LM turns its tokens and hidden states into audio codes (25 per second), 10 text tokens at a time, then a flow matching DiT (10 Euler steps) and a causal HiFT vocoder make 24 kHz audio. The audio is streamed as it is generated.
+
+Available params:
+- `--tts-voice` can be `default` (the English clip of the checkpoint) or `chinese`
+- Voice cloning: `--tts-speaker-file` with a reference clip, its first 10 s set the voice. `--tts-speaker-text` is not used
+- `--temp` is the temperature of the audio codes (default 0.8). `--top-k` and `--top-p` are not used, the codes are sampled with the settings of the reference (top-k 25, top-p 0.85, repetition penalty 1.05 over 16 codes)
+- `--tts-lang` is not used, the language is the one of the text
+- `speed` and `loudness` of `llama-server` are not supported
+
+Example usage:
+
+```sh
+llama-tts -m MiniCPM-o-5_5.gguf \
+    -mm mmproj-MiniCPM-o-5_5.gguf \
+    -p "Hello, how are you today?" \
+    --output out.wav
+```
+
+`llama-server` also uses the speech output for [voice conversations](../../tools/server/README.md#realtime-conversation), in turns or two-way.
+
+See [MiniCPM-o 5.5](minicpmo5.5.md) for the GGUF conversion.

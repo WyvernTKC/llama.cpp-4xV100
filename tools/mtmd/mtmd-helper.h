@@ -278,7 +278,7 @@ struct mtmd_helper_cap {
 
     // realtime capabilities
     bool audio_stream; // realtime transcription, see mtmd_audio_stream_init()
-    bool audio_duplex; // full duplex (e.g. Hibiki): the model speaks while it listens, see the moshi pipeline of mtmd_helper_gen_audio
+    bool audio_duplex; // the model speaks while it listens: only that (Hibiki, chat is false) or as a chat model that can also take turns (MiniCPM-o)
 
     // output capabilities
     bool text_gen; // false for an audio-only model (tts-only, no chat template)
@@ -324,9 +324,13 @@ struct mtmd_helper_gen_audio_inp {
     const char * prompt;
     size_t       prompt_len;
 
-    // > 0: continue a sequence of n_past positions with raw text (LFM3-Audio only)
+    // > 0: continue a sequence of n_past positions with raw text (chat models with speech output, e.g. LFM3-Audio)
     int32_t n_past;
     enum mtmd_helper_gen_audio_out_mode out_mode; // n_past > 0 only (default: auto)
+
+    // two-way conversation: the caller decodes the rows of an audio stream (see mtmd_audio_stream_params::duplex)
+    // MiniCPM-o: step_prompt() decodes the system turn first, prompt replaces its text (can be empty)
+    bool duplex;
 
     mtmd_bitmap * speaker_ref; // optional, can be NULL: audio to clone, or a voice bitmap
     const char * speaker_ref_text; // optional, can be NULL: transcript of speaker_ref, for models that use it to clone the voice (e.g. Fish S2, Qwen3-TTS)
@@ -398,6 +402,10 @@ MTMD_API bool mtmd_helper_gen_audio_next_is_text(mtmd_helper_gen_audio * ctx);
 // false if step_gen() never reads sampled (the pipeline samples from the logits by itself): the caller can skip its own
 // sampling of the backbone logits and pass LLAMA_TOKEN_NULL
 MTMD_API bool mtmd_helper_gen_audio_uses_sampled(const mtmd_helper_gen_audio * ctx);
+
+// two-way conversation: samples the next token from the last logits by the rules of the model (e.g. to listen or to speak)
+// LLAMA_TOKEN_NULL if the model has none, the caller then samples by itself
+MTMD_API llama_token mtmd_helper_gen_audio_sample(mtmd_helper_gen_audio * ctx);
 
 // bias for the text tokens the caller samples (e.g. no switch to audio in a text-only response), n_bias is set to its size
 MTMD_API const llama_logit_bias * mtmd_helper_gen_audio_get_logit_bias(mtmd_helper_gen_audio * ctx, size_t * n_bias);
@@ -516,6 +524,9 @@ struct gen_audio {
     }
     bool uses_sampled() const {
         return mtmd_helper_gen_audio_uses_sampled(ctx.get());
+    }
+    llama_token sample() {
+        return mtmd_helper_gen_audio_sample(ctx.get());
     }
     std::vector<llama_logit_bias> logit_bias() {
         size_t n = 0;

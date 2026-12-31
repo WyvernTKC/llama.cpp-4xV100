@@ -29,6 +29,7 @@ struct mtmd_gen_ref {
 struct mtmd_gen_voice {
     std::vector<float> rows;
     mtmd_gen_ref       ref;
+    std::vector<float> pcm; // minicpmo: the 16 kHz clip itself, used like a speaker clip
 };
 
 enum ffn_op_type {
@@ -977,6 +978,57 @@ struct mtmd_longcat_gen {
     ggml_tensor * pre_out_w     = nullptr;
 };
 
+// minicpmo speech: a Llama over the audio codes and the DiT estimator of the flow matching
+// the flow encoder, the HiFT vocoder, the s3 tokenizer and CAMPPlus are in mtmd_chatterbox (same CosyVoice2 modules)
+struct mtmd_minicpmo_gen {
+    struct dit_block {
+        ggml_tensor * qkv_w    = nullptr;
+        ggml_tensor * qkv_b    = nullptr;
+        ggml_tensor * o_w      = nullptr;
+        ggml_tensor * o_b      = nullptr;
+        ggml_tensor * q_norm_w = nullptr;
+        ggml_tensor * q_norm_b = nullptr;
+        ggml_tensor * k_norm_w = nullptr;
+        ggml_tensor * k_norm_b = nullptr;
+        ggml_tensor * conv1_w  = nullptr;
+        ggml_tensor * conv1_b  = nullptr;
+        ggml_tensor * norm_w   = nullptr;
+        ggml_tensor * norm_b   = nullptr;
+        ggml_tensor * conv2_w  = nullptr;
+        ggml_tensor * conv2_b  = nullptr;
+        ggml_tensor * ff_1_w   = nullptr;
+        ggml_tensor * ff_1_b   = nullptr;
+        ggml_tensor * ff_2_w   = nullptr;
+        ggml_tensor * ff_2_b   = nullptr;
+        ggml_tensor * ada_w    = nullptr;
+        ggml_tensor * ada_b    = nullptr;
+    };
+
+    // speech LM
+    ggml_tensor * token_embd    = nullptr; // rows of the text tokens
+    ggml_tensor * code_embd     = nullptr;
+    ggml_tensor * proj_1_w      = nullptr; // hidden states of the text model
+    ggml_tensor * proj_1_b      = nullptr;
+    ggml_tensor * proj_2_w      = nullptr;
+    ggml_tensor * proj_2_b      = nullptr;
+    std::vector<mtmd_layer> layers;
+    ggml_tensor * output_norm_w = nullptr;
+    ggml_tensor * output_w      = nullptr;
+
+    // estimator
+    ggml_tensor * time_1_w  = nullptr;
+    ggml_tensor * time_1_b  = nullptr;
+    ggml_tensor * time_2_w  = nullptr;
+    ggml_tensor * time_2_b  = nullptr;
+    ggml_tensor * in_w      = nullptr;
+    ggml_tensor * in_b      = nullptr;
+    std::vector<dit_block> blocks;
+    ggml_tensor * out_ada_w = nullptr;
+    ggml_tensor * out_ada_b = nullptr;
+    ggml_tensor * out_w     = nullptr;
+    ggml_tensor * out_b     = nullptr;
+};
+
 // drama3 tower: extra tensors around the generic block
 struct mtmd_drama3_layer {
     ggml_tensor * enorm_w    = nullptr;
@@ -1734,6 +1786,9 @@ struct mtmd_model {
     // longcat-next audio generation
     mtmd_longcat_gen lcn;
 
+    // minicpmo speech
+    mtmd_minicpmo_gen mcpo;
+
     // chatterbox tensors read on the host, see cbx_read_tensor()
     std::map<std::string, ggml_tensor *> cbx_tensors;
     std::map<std::string, ggml_tensor *> zonos3_spk; // a.spk.*
@@ -1894,6 +1949,7 @@ struct mtmd_model_caps {
     bool has_vision;
     bool has_audio;
     bool has_gen_audio;
+    int32_t gen_audio_n_outputs; // see mtmd_caps
 };
 
 // read the modalities of an mmproj file without loading its tensors

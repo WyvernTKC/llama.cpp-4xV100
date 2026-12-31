@@ -10,6 +10,7 @@
 #include "ggml-cpu.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cinttypes>
 #include <climits>
@@ -459,17 +460,22 @@ void mtmd_backends::restore() {
     ptrs.push_back(backend_cpu);
     bufts.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
 
-    sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
-    ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
+    sched = new_sched();
+    last_graph_sig = 0;
+    released = false;
+}
+
+ggml_backend_sched_ptr mtmd_backends::new_sched() {
+    ggml_backend_sched_ptr res(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
+    ggml_backend_sched_set_realloc_callback(res.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
         if (!backend_ids_changed && !graph_size_changed) {
             static_cast<mtmd_backends *>(user_data)->n_reallocs_unexpected++;
         }
     }, this);
     if (cb_eval != nullptr) {
-        ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, cb_eval_user_data);
+        ggml_backend_sched_set_eval_callback(res.get(), cb_eval, cb_eval_user_data);
     }
-    last_graph_sig = 0;
-    released = false;
+    return res;
 }
 
 void mtmd_backends::release() {
@@ -825,6 +831,35 @@ void mtmd_subcontext::warmup_steps() {
                 reserve_step(batch1, params);
                 io.stage = g::STAGE_DEC;
                 io.n_har = g::n_har_of(g::n_frames_max);
+                reserve_step(batch1, params);
+            } break;
+        case PROJECTOR_TYPE_MINICPMO5_5_GEN:
+            {
+                using g = mtmd_graph_minicpmo_gen;
+                mtmd_subctx_minicpmo_io io;
+                mtmd_subctx_encode_params params;
+                params.minicpmo = &io;
+                // the voice
+                const int n_mel = g::ref_sec_max * g::s3tok_frames_per_sec;
+                io.stage = g::STAGE_S3TOK;
+                reserve_step(make_batch(n_mel, 128), params);
+                io.stage = g::STAGE_XVEC;
+                reserve_step(make_batch(n_mel, 80), params);
+                io.stage = g::STAGE_FLOW;
+                io.n_tok = g::n_voice_max + g::n_ahead;
+                reserve_step(batch1, params);
+                // the longest calls of a turn
+                io.n_tok   = g::n_chunk_max + g::n_ahead;
+                io.n_voice = g::n_voice_max;
+                io.n_hist  = g::n_hist_max;
+                reserve_step(batch1, params);
+                io.stage = g::STAGE_VOC;
+                io.n_mel = g::voc_past + 2 * g::n_chunk_max + g::voc_ahead + 1;
+                reserve_step(batch1, params);
+                io.stage    = g::STAGE_LM;
+                io.n_text   = g::n_lm_text_max;
+                io.n_hidden = g::n_lm_text_max - 1;
+                io.n_kv     = g::n_lm_ctx;
                 reserve_step(batch1, params);
             } break;
         case PROJECTOR_TYPE_TINY_VOCA:
@@ -1306,6 +1341,7 @@ static std::vector<c2w_state_slot> list_gen_state_slots(const mtmd_hparams & hpa
         case PROJECTOR_TYPE_ZONOS3_GEN:    return list_zonos3_gen_state_slots(hparams, model);
         case PROJECTOR_TYPE_VOXCPM2_GEN:   return list_voxcpm2_state_slots(hparams, model);
         case PROJECTOR_TYPE_LONGCAT_NEXT_GEN: return list_longcat_next_gen_state_slots(hparams, model);
+        case PROJECTOR_TYPE_MINICPMO5_5_GEN: return list_minicpmo_gen_state_slots(hparams, model);
         default:                           return {};
     }
 }
@@ -1335,7 +1371,9 @@ static void copy_gen_state_out(ggml_tensor * src, ggml_tensor * dst) {
 }
 
 mtmd_subctx_gen_state * mtmd_subcontext::gen_state_init(uint32_t seed) {
+    static std::atomic<uint64_t> n_states { 0 };
     auto st = std::make_unique<mtmd_subctx_gen_state>();
+    st->id = ++n_states;
     st->rng.seed(seed == UINT32_MAX ? std::random_device{}() : seed);
 
     const auto slots = list_gen_state_slots(model.hparams, model);
@@ -1350,7 +1388,7 @@ mtmd_subctx_gen_state * mtmd_subcontext::gen_state_init(uint32_t seed) {
     };
     st->ctx_data.reset(ggml_init(params));
     for (const auto & slot : slots) {
-        ggml_tensor * t = ggml_new_tensor_2d(st->ctx_data.get(), GGML_TYPE_F32, slot.ne0, slot.ne1);
+        ggml_tensor * t = ggml_new_tensor_2d(st->ctx_data.get(), slot.type, slot.ne0, slot.ne1);
         ggml_format_name(t, "gen_state_%s", slot.name.c_str());
         st->slots.push_back(t);
     }
@@ -1449,11 +1487,12 @@ mtmd_subctx_enc_state * mtmd_subcontext::enc_state_init(int32_t n_frames_max) {
         ggml_backend_buffer_clear(st->buf.get(), 0);
         return st.release();
     }
-    if (model.proj_type != PROJECTOR_TYPE_VOXTRAL_RT || hparams.attn_window_size <= 0) {
+    const bool is_minicpmo = model.proj_type == PROJECTOR_TYPE_MINICPMO5_5_A; // no window, it starts again when the cache is full
+    if ((model.proj_type != PROJECTOR_TYPE_VOXTRAL_RT && !is_minicpmo) || hparams.attn_window_size <= 0) {
         LOG_ERR("%s: the encoder does not support streaming input\n", __func__);
         return nullptr;
     }
-    if (n_frames_max <= 0) {
+    if (n_frames_max <= 0 && !is_minicpmo) {
         LOG_ERR("%s: invalid n_frames_max %d\n", __func__, n_frames_max);
         return nullptr;
     }
@@ -1463,7 +1502,7 @@ mtmd_subctx_enc_state * mtmd_subcontext::enc_state_init(int32_t n_frames_max) {
     const int n_embd_kv = hparams.n_head_kv * d_head;
 
     auto st = std::make_unique<mtmd_subctx_enc_state>();
-    st->n_ctx = hparams.attn_window_size + n_frames_max;
+    st->n_ctx = is_minicpmo ? (int32_t) model.position_embeddings->ne[1] : hparams.attn_window_size + n_frames_max;
     st->slot_pos.assign(st->n_ctx, -1);
 
     ggml_init_params params = {
@@ -1632,6 +1671,29 @@ bool mtmd_subcontext::encode_gen_wav_pieces(mtmd_subctx_encode_params * params, 
     return true;
 }
 
+mtmd_kept_graph & mtmd_subcontext::get_kept_graph(const mtmd_subctx_encode_params & params) {
+    const auto & io = *params.minicpmo;
+    const std::vector<int> sizes = { io.stage, io.n_text, io.n_hidden, io.n_kv, io.n_tok, io.n_voice, io.n_hist, io.last, io.n_mel };
+    // the last one is the one in use, the first one was not used for the longest time
+    auto it = std::find_if(kept_graphs.begin(), kept_graphs.end(), [&](const mtmd_kept_graph & g) {
+        return g.gf != nullptr && g.state_id == params.gen_state->id && g.sizes == sizes;
+    });
+    if (it != kept_graphs.end()) {
+        std::rotate(it, it + 1, kept_graphs.end());
+        return kept_graphs.back();
+    }
+    if (kept_graphs.size() >= n_kept_graphs_max) {
+        kept_graphs.erase(kept_graphs.begin());
+    }
+    kept_graphs.emplace_back();
+    auto & g = kept_graphs.back();
+    g.meta.resize(buf_compute_meta.size());
+    g.sched    = backends.new_sched();
+    g.sizes    = sizes;
+    g.state_id = params.gen_state->id;
+    return g;
+}
+
 bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     const mtmd_image_f32_batch & imgs = *params->imgs;
     int n_batch_cur = imgs.entries.size();
@@ -1696,10 +1758,29 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                            kept_n_feats == params->feats->size() && kept_temp == params->temp &&
                            kept_cfg == params->cfg_scale && (!flow_step || params->flow_reuse);
 
+    // the stages of the minicpmo speech take turns, each graph that will run again keeps a scheduler of its own
+    mtmd_kept_graph * kept = !no_reuse && params->minicpmo && params->minicpmo->keep && params->gen_state ? &get_kept_graph(*params) : nullptr;
+    ggml_backend_sched_t sched = kept ? kept->sched.get() : backends.sched.get();
+
     // build the inference graph
-    ggml_cgraph * gf         = kept_gf;
+    ggml_cgraph * gf         = kept ? kept->gf : kept_gf;
     ggml_tensor * embeddings = params->out_embd ? kept_embd : nullptr;
-    if (!reuse) {
+    if (kept) {
+        if (!gf) {
+            // the builder puts the graph into buf_compute_meta
+            std::swap(buf_compute_meta, kept->meta);
+            gf = mtmd_get_graph_builder(this, imgs, params)->build();
+            std::swap(buf_compute_meta, kept->meta);
+            if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+                LOG_ERR("%s: failed to allocate compute graph\n", __func__);
+                kept_graphs.pop_back();
+                return false;
+            }
+            kept->gf = gf;
+            LOG_DBG("%s: stage %d keeps a compute buffer of %.2f MiB\n", __func__, params->minicpmo->stage,
+                    ggml_backend_sched_get_buffer_size(sched, backends.backend) / 1024.0 / 1024.0);
+        }
+    } else if (!reuse) {
         kept_gf = nullptr;
         ggml_backend_sched_reset(backends.sched.get());
 
@@ -3201,6 +3282,23 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 segfix[(size_t) S - 1] = 100.0f / (float) last;
                 set_input_f32("inp_segfix", segfix);
             } break;
+        case PROJECTOR_TYPE_MINICPMO5_5_GEN:
+            {
+                for (const auto & in : params->minicpmo->inputs) {
+                    ggml_tensor * t = get_inp_tensor(in.name);
+                    const size_t  n = (size_t) ggml_nelements(t);
+                    if (t->type == GGML_TYPE_F16) {
+                        // attention mask
+                        GGML_ASSERT(in.size == n * sizeof(float));
+                        std::vector<ggml_fp16_t> f16(n);
+                        ggml_fp32_to_fp16_row((const float *) in.data, f16.data(), n);
+                        ggml_backend_tensor_set(t, f16.data(), 0, ggml_nbytes(t));
+                    } else {
+                        GGML_ASSERT(in.size == ggml_nbytes(t));
+                        ggml_backend_tensor_set(t, in.data, 0, in.size);
+                    }
+                }
+            } break;
         case PROJECTOR_TYPE_ZONOS3_GEN:
             if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
                 // frame-major codes -> codebook-major rows; a residual code of -1 is missing and left out
@@ -3713,6 +3811,20 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 const int base = set_enc_state_in();
                 set_lfm3a_window_inputs(base, n_pos, hparams.attn_window_size);
             } break;
+        case PROJECTOR_TYPE_MINICPMO5_5_A:
+            {
+                if (params->enc_state) {
+                    break; // a chunk of a stream sees everything before it
+                }
+                GGML_ASSERT(imgs.entries.size() == 1);
+                const int n_pos   = (imgs.entries.front().nx() + 1) / 2;
+                const int n_chunk = hparams.attn_window_size;
+                std::vector<float> mask((size_t) n_pos * n_pos, -INFINITY);
+                for (int q = 0; q < n_pos; q++) {
+                    std::fill_n(mask.begin() + (size_t) q * n_pos, std::min((q / n_chunk + 1) * n_chunk, n_pos), 0.0f);
+                }
+                set_input_attn_mask(mask);
+            } break;
         case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
             {
                 GGML_ASSERT(imgs.entries.size() == 1);
@@ -3942,10 +4054,20 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
     mtmd_backend_cpu_set_n_threads(backends.backend_cpu, params->n_threads);
 
-    auto status = ggml_backend_sched_graph_compute(backends.sched.get(), gf);
+    auto status = ggml_backend_sched_graph_compute(sched, gf);
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
+    }
+
+    if (params->minicpmo) {
+        for (const auto & out : params->minicpmo->outputs) {
+            ggml_tensor * t = ggml_graph_get_tensor(gf, out.name);
+            GGML_ASSERT(t != nullptr && t->type == GGML_TYPE_F32);
+            out.data->resize(ggml_nelements(t));
+            ggml_backend_tensor_get(t, out.data->data(), 0, ggml_nbytes(t));
+        }
+        return true;
     }
 
     if (model.proj_type == PROJECTOR_TYPE_KOKORO) {
@@ -4334,6 +4456,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         st->spk_preds.resize(ggml_nelements(preds));
         ggml_backend_tensor_get(chunk, st->spk_chunk.data(), 0, ggml_nbytes(chunk));
         ggml_backend_tensor_get(preds, st->spk_preds.data(), 0, ggml_nbytes(preds));
+    } else if (params->enc_state != nullptr && model.proj_type == PROJECTOR_TYPE_MINICPMO5_5_A) {
+        mtmd_subctx_enc_state * st = params->enc_state;
+        st->n_past += (imgs.entries[0].nx() - st->n_pre - mtmd_audio_preprocessor_minicpmo::n_context) / 2;
     } else if (params->enc_state != nullptr) {
         mtmd_subctx_enc_state * st = params->enc_state;
         ggml_tensor * tail = ggml_graph_get_tensor(gf, "out_stem_tail");

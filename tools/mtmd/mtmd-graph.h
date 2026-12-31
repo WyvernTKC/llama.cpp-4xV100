@@ -19,6 +19,9 @@ struct build_vit_opts {
     // hook at layer output embeddings
     std::function<void(ggml_tensor * cur, int il)> callback_layer_out = nullptr;
 
+    // hook at the keys and values [d_head, n_head, n_pos, B], for a cache of them
+    std::function<void(ggml_tensor *& k, ggml_tensor *& v, int il)> callback_kv = nullptr;
+
     // whether to skip the automatic post-layernorm (model.post_ln_w) applied at the end
     bool skip_post_ln = false;
 };
