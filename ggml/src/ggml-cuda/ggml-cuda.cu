@@ -722,6 +722,18 @@ static void ggml_cuda_preload_modules_close() {
 // #define DEBUG_CUDA_MALLOC
 
 // buffer pool for cuda (legacy)
+
+#ifdef USE_CUDA_GRAPH
+static void ggml_cuda_graph_pause_captures(int device);
+#endif // USE_CUDA_GRAPH
+
+// GGML_CUDA_POOL_TEST_OOM=n: every n-th device allocation of a pool fails as if the device had no memory, and neither the
+//   pools nor the captures pause
+static int ggml_cuda_pool_test_oom() {
+    static const int n = ggml_cuda_env_int("GGML_CUDA_POOL_TEST_OOM", 0);
+    return n;
+}
+
 struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     static const int MAX_BUFFERS = 256;
 
@@ -735,6 +747,12 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     ggml_cuda_buffer buffer_pool[MAX_BUFFERS] = {};
     size_t pool_size = 0;
 
+    // pinned host memory in place of device memory, see alloc_host
+    std::vector<ggml_cuda_buffer>      host_pool; // free
+    std::unordered_map<void *, size_t> host_used;
+    int64_t                            host_until = 0; // no device allocation before this time
+    int64_t                            host_warn  = 0; // time of the last warning
+
     ggml_cuda_pool_leg(ggml_backend_cuda_context & ctx, int device) :
         ctx(ctx),
         device(device) {
@@ -743,6 +761,13 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     ~ggml_cuda_pool_leg() {
         clear_pool();
         GGML_ASSERT(pool_size == 0);
+        GGML_ASSERT(host_used.empty());
+        if (!host_pool.empty()) {
+            CUDA_CHECK(cudaDeviceSynchronize());
+            for (const ggml_cuda_buffer & b : host_pool) {
+                CUDA_CHECK(cudaFreeHost(b.ptr));
+            }
+        }
     }
 
     void clear_pool() {
@@ -770,6 +795,55 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         }
         ctx.cuda_graphs.clear();
 #endif // USE_CUDA_GRAPH
+    }
+
+    // clear_pool and invalidate_cuda_graphs: not while a CUDA graph is captured or about to be replayed
+    bool can_flush() {
+#ifdef USE_CUDA_GRAPH
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &status));
+        if (status != cudaStreamCaptureStatusNone) {
+            return false;
+        }
+        for (const auto & [key, graph] : ctx.cuda_graphs) {
+            if (graph->session_planned) {
+                return false;
+            }
+        }
+#endif // USE_CUDA_GRAPH
+        return true;
+    }
+
+    cudaError_t device_malloc(void ** ptr, size_t size) {
+        if (ggml_cuda_pool_test_oom() > 0) {
+            static std::atomic<int> n_test{0};
+            if (++n_test % ggml_cuda_pool_test_oom() == 0) {
+                return cudaErrorMemoryAllocation;
+            }
+        }
+        return ggml_cuda_device_malloc(ptr, size, device);
+    }
+
+    // The device has no memory left, and the evaluation cannot stop here: with -sm tensor the other devices wait for this
+    //   one. The kernels read and write pinned host memory over the bus: slower, with the same results.
+    void * alloc_host(size_t size, size_t * actual_size) {
+        size_t ibest = host_pool.size();
+        for (size_t i = 0; i < host_pool.size(); ++i) {
+            if (host_pool[i].size >= size && (ibest == host_pool.size() || host_pool[i].size < host_pool[ibest].size)) {
+                ibest = i;
+            }
+        }
+        ggml_cuda_buffer b;
+        if (ibest < host_pool.size()) {
+            b = host_pool[ibest];
+            host_pool.erase(host_pool.begin() + ibest);
+        } else {
+            b.size = GGML_PAD(size, (size_t) 1 << 20);
+            CUDA_CHECK(cudaHostAlloc(&b.ptr, b.size, cudaHostAllocPortable | cudaHostAllocMapped));
+        }
+        host_used[b.ptr] = b.size;
+        *actual_size = b.size;
+        return b.ptr;
     }
 
     void * alloc(size_t size, size_t * actual_size) override {
@@ -814,19 +888,44 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         size_t look_ahead_size = (size_t) (1.05 * size);
         look_ahead_size = 256 * ((look_ahead_size + 255)/256);
         ggml_cuda_set_device(device);
-        cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
-        if (err == cudaErrorMemoryAllocation) {
+        if (host_until != 0 && ggml_time_us() < host_until) {
+            return alloc_host(size, actual_size);
+        }
+        cudaError_t err = device_malloc(&ptr, look_ahead_size);
+        if (err == cudaErrorMemoryAllocation && can_flush()) {
             (void)cudaGetLastError();
             const size_t cached_bytes = pool_size;
             GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: alloc of %.2f MiB failed, flushing %.2f MiB of cached buffers and retrying\n",
                            device, look_ahead_size/1024.0/1024.0, cached_bytes/1024.0/1024.0);
-            CUDA_CHECK(cudaDeviceSynchronize());
+            // only this context uses the buffers, and its graphs. cudaDeviceSynchronize is an error while another context captures one
+            for (cudaStream_t stream : ctx.streams[device]) {
+                if (stream != nullptr) {
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                }
+            }
             clear_pool();
             invalidate_cuda_graphs();
-            err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
+            err = device_malloc(&ptr, look_ahead_size);
             if (err == cudaSuccess) {
                 GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
             }
+        }
+        if (err == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            const int64_t t_now = ggml_time_us();
+            // one warning for failures that follow each other
+            if (host_warn == 0 || t_now - host_warn > 60'000'000) {
+                GGML_LOG_WARN("%s: device %d has no free memory for a buffer of %.2f MiB, using host memory (slower)\n", __func__,
+                    device, size/1024.0/1024.0);
+            }
+            host_warn = t_now;
+            if (ggml_cuda_pool_test_oom() == 0) {
+                host_until = t_now + 10'000'000;
+#ifdef USE_CUDA_GRAPH
+                ggml_cuda_graph_pause_captures(device); // a graph would keep the host memory
+#endif // USE_CUDA_GRAPH
+            }
+            return alloc_host(size, actual_size);
         }
         CUDA_CHECK(err);
         *actual_size = look_ahead_size;
@@ -839,6 +938,14 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     }
 
     void free(void * ptr, size_t size) override {
+        if (!host_used.empty()) {
+            const auto it = host_used.find(ptr);
+            if (it != host_used.end()) {
+                host_pool.push_back({ it->first, it->second });
+                host_used.erase(it);
+                return;
+            }
+        }
         for (int i = 0; i < MAX_BUFFERS; ++i) {
             ggml_cuda_buffer& b = buffer_pool[i];
             if (b.ptr == nullptr) {
@@ -2091,6 +2198,51 @@ static void ggml_backend_cuda_comm_init_internal(ggml_backend_cuda_comm_context 
 }
 
 #ifdef GGML_USE_NCCL
+// NCCL allocates the buffers of some kernels at the first all-reduce that uses them (132 MiB per GPU for GenK at 12 channels).
+//   Without memory that all-reduce fails, and the communicator with it: run one while the contexts are created, a failure
+//   there still leaves the other implementations.
+static ncclResult_t ggml_cuda_nccl_claim_memory(const std::vector<ncclComm_t> & comms, const std::vector<int> & dev_ids) {
+    constexpr size_t ne = 1024*1024; // F32, enough for NCCL to pick the kernels of the large reductions
+
+    std::vector<void *>       data(dev_ids.size(), nullptr);
+    std::vector<cudaStream_t> streams(dev_ids.size(), nullptr);
+
+    bool ok = true;
+    for (size_t i = 0; i < dev_ids.size() && ok; ++i) {
+        ggml_cuda_set_device(dev_ids[i]);
+        ok = cudaMalloc(&data[i], ne*sizeof(float)) == cudaSuccess &&
+             cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking) == cudaSuccess &&
+             cudaMemsetAsync(data[i], 0, ne*sizeof(float), streams[i]) == cudaSuccess;
+    }
+
+    ncclResult_t rc = ncclSuccess;
+    if (ok) {
+        rc = ncclGroupStart();
+        for (size_t i = 0; i < dev_ids.size() && rc == ncclSuccess; ++i) {
+            rc = ncclAllReduce(data[i], data[i], ne, ncclFloat, ncclSum, comms[i], streams[i]);
+        }
+        const ncclResult_t rc_end = ncclGroupEnd();
+        rc = rc == ncclSuccess ? rc_end : rc;
+    }
+
+    for (size_t i = 0; i < dev_ids.size(); ++i) {
+        ggml_cuda_set_device(dev_ids[i]);
+        if (streams[i] != nullptr) {
+            if (rc == ncclSuccess) {
+                ok = cudaStreamSynchronize(streams[i]) == cudaSuccess && ok;
+            }
+            (void)cudaStreamDestroy(streams[i]);
+        }
+        if (data[i] != nullptr && rc == ncclSuccess) {
+            (void)cudaFree(data[i]); // after a failure a rank may still use its buffer
+        }
+    }
+    if (!ok) {
+        (void)cudaGetLastError();
+    }
+    return rc;
+}
+
 // One set of communicators per set of devices for the whole process, shared by its contexts and never destroyed:
 //   ncclCommDestroy, and ncclCommAbort alike, could wait forever on a proxy thread (NCCL 2.32 on Windows) when a
 //   context was freed before the process exited. NCCL orders the operations of a communicator across streams.
@@ -2104,6 +2256,9 @@ static const std::vector<ncclComm_t> * ggml_cuda_nccl_comms(const std::vector<in
     }
     std::vector<ncclComm_t> comms(dev_ids.size());
     rc = ncclCommInitAll(comms.data(), (int) comms.size(), dev_ids.data());
+    if (rc == ncclSuccess) {
+        rc = ggml_cuda_nccl_claim_memory(comms, dev_ids);
+    }
     if (rc != ncclSuccess) {
         return nullptr;
     }
@@ -4691,6 +4846,10 @@ static bool ggml_cuda_graph_capture_paused(int device) {
     return t != 0 && ggml_time_us() < t;
 }
 
+static void ggml_cuda_graph_pause_captures(int device) {
+    ggml_cuda_graph_retry_time[device].store(ggml_time_us() + 10'000'000);
+}
+
 // GGML_CUDA_GRAPH_TEST_OOM=n: every n-th executable fails as if the device had no memory, and captures do not pause
 static int ggml_cuda_graph_test_oom() {
     static const int n = ggml_cuda_env_int("GGML_CUDA_GRAPH_TEST_OOM", 0);
@@ -4745,7 +4904,7 @@ static bool ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, gg
         if (err == cudaErrorMemoryAllocation) {
             (void) cudaGetLastError();
             instance.handle = nullptr;
-            ggml_cuda_graph_retry_time[device].store(t_now + 10'000'000);
+            ggml_cuda_graph_pause_captures(device);
             GGML_LOG_DEBUG("%s: device %d: no new CUDA graphs for 10 s\n", __func__, device);
             return false;
         }
