@@ -120,8 +120,9 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
 void common_speculative_flush(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_end);
 
 // (optional) get/set internal state
-bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
-void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+// flags: with LLAMA_STATE_SEQ_FLAGS_ASYNC the bytes can arrive as late as those of an async save of the target state
+bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, common_state_bytes & data, llama_state_seq_flags flags = 0);
+void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const common_state_bytes & data);
 
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);

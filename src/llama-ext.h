@@ -269,8 +269,9 @@ LLAMA_API int64_t llama_spec_states_batch(struct llama_context * ctx_tgt);
 //   second batch after it, with layer inputs until the next one
 LLAMA_API bool llama_spec_states_kept(struct llama_context * ctx_tgt, int64_t batch);
 
-// Read the nextn embedding in a target states row to the host (n_embd_nextn floats). Waits for ctx_tgt
-LLAMA_API bool llama_spec_state_get(struct llama_context * ctx_tgt, int32_t row, float * dst);
+// Read the nextn embedding in a target states row to the host (n_embd_nextn floats). Waits for ctx_tgt, except with
+//   LLAMA_STATE_SEQ_FLAGS_ASYNC: then dst is complete when llama_state_seq_get_data_ext with that flag says
+LLAMA_API bool llama_spec_state_get(struct llama_context * ctx_tgt, int32_t row, float * dst, llama_state_seq_flags flags);
 
 // role of a span, read by a decision head (clef, vllm-decision2)
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details

@@ -331,7 +331,7 @@ static server_prompt_cache_state make_cache_state(size_t n_tokens, llama_token l
     ckpt.pos_min   = 1;
     ckpt.pos_max   = (llama_pos) n_tokens / 2;
     ckpt.data_tgt  = make_state_bytes(4, 1);
-    ckpt.data_spec = { 5 };
+    ckpt.data_spec = make_state_bytes(1, 5);
     res.prompt.checkpoints.push_back(std::move(ckpt));
 
     return res;
@@ -398,7 +398,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_equal("checkpoint n_tokens", ckpt_ref.n_tokens, ckpt.n_tokens);
         t.assert_equal("checkpoint pos_min", ckpt_ref.pos_min, ckpt.pos_min);
         t.assert_equal("checkpoint pos_max", ckpt_ref.pos_max, ckpt.pos_max);
-        t.assert_true("checkpoint data", state_bytes_equal(ckpt.data_tgt, ckpt_ref.data_tgt) && ckpt.data_dft.empty() && ckpt.data_spec == ckpt_ref.data_spec);
+        t.assert_true("checkpoint data", state_bytes_equal(ckpt.data_tgt, ckpt_ref.data_tgt) && ckpt.data_dft.empty() && state_bytes_equal(ckpt.data_spec, ckpt_ref.data_spec));
 
         // same length, other last token: both are kept
         t.assert_true("save other", disk.save(make_cache_state(n_tok, 2, 1000)));

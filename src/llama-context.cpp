@@ -2256,13 +2256,17 @@ bool llama_context::spec_states_kept(int64_t batch) const {
     return spec_states && spec_owner && batch >= 0 && spec_states->ring.n_batches - batch < spec_states->ring.n_bank;
 }
 
-bool llama_context::spec_state_get(int32_t row, float * dst) {
+bool llama_context::spec_state_get(int32_t row, float * dst, bool async) {
     if (!spec_states || !spec_owner || !spec_states->t.h || row < 0 || row >= spec_states->t.h->ne[1]) {
         return false;
     }
-    synchronize();
 
     const size_t size = spec_states->t.h->nb[1];
+    if (async && state_read_async({ { spec_states->t.h, (uint8_t *) dst, row*size, size } })) {
+        return true;
+    }
+    synchronize();
+
     ggml_backend_tensor_get(spec_states->t.h, dst, row*size, size);
 
     return true;
@@ -5405,9 +5409,6 @@ bool llama_context::state_read_buf_reserve(ggml_backend_dev_t dev, size_t n_byte
 }
 
 bool llama_context::state_read_async(const std::vector<state_tensor_read> & reads) {
-    // the staging holds one save at a time
-    state_read_async_wait();
-
     std::vector<ggml_backend_t> used;
     size_t n_bytes = 0;
     for (const auto & r : reads) {
@@ -5440,12 +5441,21 @@ bool llama_context::state_read_async(const std::vector<state_tensor_read> & read
         events.push_back(it->second.get());
     }
 
-    if (!state_read_buf_reserve(ggml_backend_get_device(used[0]), n_bytes)) {
+    // these reads go behind the queued ones if the staging has room for both, else those are finished first
+    size_t offs = 0;
+    if (!state_read_copies.empty()) {
+        offs = GGML_PAD(state_read_copies.back().offs + state_read_copies.back().size, 64);
+        if (offs + n_bytes > ggml_backend_buffer_get_size(state_read_buf.get())) {
+            state_read_async_wait();
+            offs = 0;
+        }
+    }
+
+    if (!state_read_buf_reserve(ggml_backend_get_device(used[0]), offs + n_bytes)) {
         return false;
     }
 
     uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(state_read_buf.get());
-    size_t offs = 0;
     for (const auto & r : reads) {
         if (r.size == 0) {
             continue;
@@ -5454,10 +5464,13 @@ bool llama_context::state_read_async(const std::vector<state_tensor_read> & read
         state_read_copies.push_back({ r.dst, offs, r.size });
         offs += GGML_PAD(r.size, 64);
     }
+    // an event that the queued reads also wait for is recorded again, behind both
     for (size_t i = 0; i < used.size(); ++i) {
         ggml_backend_event_record(events[i], used[i]);
+        if (std::find(state_read_events_used.begin(), state_read_events_used.end(), events[i]) == state_read_events_used.end()) {
+            state_read_events_used.push_back(events[i]);
+        }
     }
-    state_read_events_used = std::move(events);
 
     // fault the destination pages in now, while the devices work: on fresh memory that is a third of the copy
     size_t n_dst = 0;
@@ -6725,6 +6738,15 @@ bool llama_set_spec_states_device(llama_context * ctx_tgt, llama_context * ctx_d
     return ctx_tgt->set_spec_states_device(*ctx_dft);
 }
 
+// LLAMA_STATE_ASYNC=0 waits for the submitted work as before; the size has to follow, an async save stores other rows
+static llama_state_seq_flags llama_state_seq_flags_eff(llama_state_seq_flags flags) {
+    static const bool async_ok = [] {
+        const char * env = getenv("LLAMA_STATE_ASYNC");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return async_ok ? flags : flags & ~LLAMA_STATE_SEQ_FLAGS_ASYNC;
+}
+
 bool llama_spec_states_ring(llama_context * ctx_tgt, int32_t n_tokens_max) {
     return ctx_tgt->set_spec_states_ring(n_tokens_max);
 }
@@ -6741,8 +6763,8 @@ bool llama_spec_states_kept(llama_context * ctx_tgt, int64_t batch) {
     return ctx_tgt->spec_states_kept(batch);
 }
 
-bool llama_spec_state_get(llama_context * ctx_tgt, int32_t row, float * dst) {
-    return ctx_tgt->spec_state_get(row, dst);
+bool llama_spec_state_get(llama_context * ctx_tgt, int32_t row, float * dst, llama_state_seq_flags flags) {
+    return ctx_tgt->spec_state_get(row, dst, llama_state_seq_flags_eff(flags) & LLAMA_STATE_SEQ_FLAGS_ASYNC);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
@@ -7035,15 +7057,6 @@ size_t llama_state_seq_get_data(llama_context * ctx, uint8_t * dst, size_t size,
 
 size_t llama_state_seq_set_data(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id) {
     return llama_state_seq_set_data_ext(ctx, src, size, seq_id, 0);
-}
-
-// LLAMA_STATE_ASYNC=0 waits for the submitted work as before; the size has to follow, an async save stores other rows
-static llama_state_seq_flags llama_state_seq_flags_eff(llama_state_seq_flags flags) {
-    static const bool async_ok = [] {
-        const char * env = getenv("LLAMA_STATE_ASYNC");
-        return env == nullptr || atoi(env) != 0;
-    }();
-    return async_ok ? flags : flags & ~LLAMA_STATE_SEQ_FLAGS_ASYNC;
 }
 
 size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {

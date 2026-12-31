@@ -167,7 +167,7 @@ struct llama_context {
     // see llama_spec_states_batch, llama_spec_states_kept and llama_spec_state_get
     int64_t spec_states_batch() const;
     bool    spec_states_kept(int64_t batch) const;
-    bool    spec_state_get(int32_t row, float * dst);
+    bool    spec_state_get(int32_t row, float * dst, bool async);
 
     void set_causal_attn(bool value);
 
@@ -225,7 +225,8 @@ struct llama_context {
         size_t        size;
     };
 
-    // queue the reads behind the submitted work, into pinned staging; false if a read cannot be queued
+    // queue the reads behind the submitted work, into pinned staging, together with the ones already queued if they fit;
+    //   false if a read cannot be queued
     bool state_read_async(const std::vector<state_tensor_read> & reads);
 
     // wait for the queued reads and copy them to their destinations

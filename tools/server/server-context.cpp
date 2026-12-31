@@ -1673,6 +1673,9 @@ private:
 
     int n_empty_consecutive = 0;
 
+    // a checkpoint waits for copies queued on ctx_dft, see ckpt_dft_wait()
+    bool ckpt_dft_queued = false;
+
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
 
@@ -3850,11 +3853,13 @@ private:
             cur.update_pos(n_tokens_new, pos_min, pos_max);
 
             // the copies go behind the batch the device is still running, so the next batch is built meanwhile;
-            // the bytes are complete once the next llama_decode returns
+            // the bytes are complete once the next llama_decode returns, those of the draft after the llama_synchronize()
+            // that follows it
             cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ASYNC);
-            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ASYNC);
+            ckpt_dft_queued = ctx_dft != nullptr;
             // stash the draft's speculative state with the checkpoint
-            common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+            common_speculative_get_state(spec.get(), slot.id, cur.data_spec, LLAMA_STATE_SEQ_FLAGS_ASYNC);
 
             SLT_TRC(slot,
                     "created %s context checkpoint (%zu host / %zu device) (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, %.2f ms)\n",
@@ -3945,6 +3950,14 @@ private:
         }
     }
 
+    // finish the queued copies of the draft state in the checkpoints. A draft may not decode in the next round, or fail
+    void ckpt_dft_wait() {
+        if (ckpt_dft_queued) {
+            llama_synchronize(ctx_dft);
+            ckpt_dft_queued = false;
+        }
+    }
+
     // the checkpoint 4 tokens before the end of the prompt, written after the first token is out from the recurrent rollback
     // snapshot of the decode that read the prompt end, instead of before a decode of the last 4 tokens on their own.
     // must run before the next decode of the slot: the snapshots and the cell positions are those of the prompt decode
@@ -3973,6 +3986,7 @@ private:
 
         // the async copies must land before anything copies the checkpoint, and no decode follows when the slot stops here
         llama_synchronize(ctx_tgt);
+        ckpt_dft_wait();
     }
 
     // checkpoints are appended to the slot save file, after the llama state payload
@@ -4123,7 +4137,7 @@ private:
     bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
         n_written = 0;
         std::vector<uint8_t> data_dft;
-        std::vector<uint8_t> data_spec;
+        common_state_bytes   data_spec;
         if (ctx_dft != nullptr) {
             common_speculative_flush(spec.get(), slot.id, slot.prompt.tokens.pos_next());
             data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
@@ -4172,7 +4186,7 @@ private:
             return 0;
         }
         std::vector<uint8_t> data_dft;
-        std::vector<uint8_t> data_spec;
+        common_state_bytes   data_spec;
         if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_DRAFT_VERSION ||
             !ckpt_read_buf(ifs, data_dft,  n_avail, n_read) ||
             !ckpt_read_buf(ifs, data_spec, n_avail, n_read)) {
@@ -6240,6 +6254,7 @@ private:
         bool spec_ok = true;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get_view());
+            ckpt_dft_wait();
             if (ret == 0 && spec) {
                 spec_ok = common_speculative_process(spec.get(), batch.view);
             }

@@ -493,8 +493,8 @@ struct common_speculative_impl {
     virtual void flush(llama_seq_id /*seq_id*/, llama_pos /*pos_end*/) {}
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
-    virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
-    virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+    virtual bool get_state(llama_seq_id /*seq_id*/, common_state_bytes & /*data*/, llama_state_seq_flags /*flags*/) const { return false; }
+    virtual void set_state(llama_seq_id /*seq_id*/, const common_state_bytes & /*data*/) {}
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -1237,7 +1237,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         return llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
     }
 
-    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+    bool get_state(llama_seq_id seq_id, common_state_bytes & data, llama_state_seq_flags /*flags*/) const override {
         if (!need_boundary_stash()) {
             return false;
         }
@@ -1254,7 +1254,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         return true;
     }
 
-    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+    void set_state(llama_seq_id seq_id, const common_state_bytes & data) override {
         if (!need_boundary_stash()) {
             return;
         }
@@ -2930,7 +2930,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         auto * ctx_tgt = params.ctx_tgt;
         if (!llama_spec_states_kept(ctx_tgt, pending_batch[seq_id]) ||
-            !llama_spec_state_get(ctx_tgt, pending_row[seq_id], pending_h[seq_id].data())) {
+            !llama_spec_state_get(ctx_tgt, pending_row[seq_id], pending_h[seq_id].data(), LLAMA_STATE_SEQ_FLAGS_NONE)) {
             std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
         }
         pending_row[seq_id] = -1;
@@ -3362,7 +3362,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     // the h row of the last position in the target memory: a checkpoint made from a rollback snapshot (the server's
     //   tail checkpoint) ends a few rows before pending_h
-    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+    bool get_state(llama_seq_id seq_id, common_state_bytes & data, llama_state_seq_flags flags) const override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return false;
         }
@@ -3389,7 +3389,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (row >= 0) {
             data.resize(row_bytes);
             return llama_spec_states_kept(params.ctx_tgt, pending_batch[seq_id]) &&
-                llama_spec_state_get(params.ctx_tgt, row, (float *) data.data());
+                llama_spec_state_get(params.ctx_tgt, row, (float *) data.data(), flags);
         }
         if (h == nullptr) {
             return false;
@@ -3400,7 +3400,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
-    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+    void set_state(llama_seq_id seq_id, const common_state_bytes & data) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
@@ -4683,13 +4683,13 @@ void common_speculative_flush(common_speculative * spec, llama_seq_id seq_id, ll
 }
 
 // TODO: support the case of more than one speculative implementations having a state
-bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
+bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, common_state_bytes & data, llama_state_seq_flags flags) {
     if (spec == nullptr) {
         return false;
     }
 
     for (auto & impl : spec->impls) {
-        if (impl->get_state(seq_id, data)) {
+        if (impl->get_state(seq_id, data, flags)) {
             return true;
         }
     }
@@ -4697,7 +4697,7 @@ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id
     return false;
 }
 
-void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data) {
+void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const common_state_bytes & data) {
     if (spec == nullptr) {
         return;
     }

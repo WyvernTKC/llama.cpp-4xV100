@@ -342,9 +342,9 @@ struct case_state_roundtrip : ctx_test {
 };
 
 // - decode all but the last token and save the state after a wait
-// - erase, decode the same tokens again and save without waiting, on the host and on the device
+// - erase, decode the same tokens again and save without waiting, twice on the host and once on the device
 // - decode the last token: it changes the state the saves were queued before
-// - both saves must hold the state from before the last token
+// - all saves must hold the state from before the last token
 struct case_state_async : ctx_test {
     const char * name() const override { return "rt_a"; }
 
@@ -377,8 +377,10 @@ struct case_state_async : ctx_test {
         }
 
         std::vector<uint8_t> blob_host;
+        std::vector<uint8_t> blob_host_2;
         std::vector<uint8_t> blob_dev;
         if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_ASYNC, blob_host) ||
+            !get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_ASYNC, blob_host_2) ||
             !get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_ASYNC | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE, blob_dev)) {
             return case_result::fail();
         }
@@ -388,7 +390,8 @@ struct case_state_async : ctx_test {
             return case_result::fail();
         }
 
-        CTX_REQUIRE(blobs_equal(blob_ref, blob_host), "the async host save differs from the save after a wait");
+        CTX_REQUIRE(blobs_equal(blob_ref, blob_host),   "the async host save differs from the save after a wait");
+        CTX_REQUIRE(blobs_equal(blob_ref, blob_host_2), "the second async host save differs from the save after a wait");
 
         if (!seq_rm(ctx.get(), 0) || !set_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE, blob_dev)) {
             TLOG_ERR("%s: failed to restore the async device save\n", __func__);
