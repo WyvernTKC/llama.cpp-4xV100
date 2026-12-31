@@ -29,8 +29,14 @@ struct ggml_cuda_graph_cluster {
 };
 #endif
 
+// a device without memory for the executable of a captured graph launches its nodes one by one, see ggml_cuda_graph_run_nodes
+//   (GGML_CUDA_NO_VMM: the driver API is not linked)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC) && !defined(GGML_CUDA_NO_VMM) && CUDART_VERSION >= 12030
+#define USE_CUDA_GRAPH_RUN_NODES
+#endif
+
 struct ggml_cuda_graph_instance {
-    cudaGraphExec_t handle = nullptr;
+    cudaGraphExec_t handle = nullptr; // nullptr: no memory for it, see ggml_cuda_graph_instantiate
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters;
 #endif
@@ -42,9 +48,18 @@ struct ggml_cuda_graph_instance {
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
-        for (cudaGraphExec_t instance : instances) {
-            CUDA_CHECK(cudaGraphExecDestroy(instance));
+        clear_instances();
+        if (session_nodes != nullptr) {
+            CUDA_CHECK(cudaGraphDestroy(session_nodes));
         }
+    }
+    void clear_instances() {
+        for (cudaGraphExec_t instance : instances) {
+            if (instance != nullptr) {
+                CUDA_CHECK(cudaGraphExecDestroy(instance));
+            }
+        }
+        instances.clear();
     }
     // the ggml graph is captured as a series of CUDA graphs, so the GPU can run one chunk while the next is enqueued
     std::vector<ggml_cuda_graph_instance> instances;
@@ -64,6 +79,8 @@ struct ggml_cuda_graph {
     std::vector<node_properties> node_props;
     std::vector<const void *> session_keys; // a session graph: the keys of its subgraphs, see ggml_backend_cuda_session_plan
     int session_want  = 0;                  // and the mode the last plan asked for
+    bool session_planned = false;           // a plan asked for a replay that did not start yet: keep the instance
+    cudaGraph_t session_nodes = nullptr;    // a capture without an instance, session_launch runs its nodes
     // A subgraph's properties are checked both alone and as part of a session, and each path captures its own
     //   instance. props_gen counts the changes of node_props: an instance is valid only for the generation it was
     //   captured at (a session's for those of its subgraphs), so properties that another path changed and that match
