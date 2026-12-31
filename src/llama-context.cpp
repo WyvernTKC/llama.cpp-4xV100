@@ -2538,7 +2538,29 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     bool slot_reusable = false;
+    bool no_buffer     = false;
     graph_slot * slot = get_gf_slot(ubatch, mctx, gtype, slot_reusable);
+
+    auto * res = process_ubatch_graph(ubatch, gtype, mctx, slot, slot_reusable, no_buffer, ret);
+    if (slot != nullptr && no_buffer) {
+        // the compute buffer of the main scheduler was reserved for every ubatch
+        LLAMA_LOG_WARN("%s: no memory for the graph of %u tokens, using the main compute buffer (slower)\n", __func__, ubatch.n_tokens);
+        ggml_backend_sched_synchronize(slot->sched.get());
+        slot->sched.reset();
+        gf_slots_retry_us = ggml_time_us() + 10'000'000;
+        if (mctx) {
+            // those of the graph that did not run
+            std::vector<llama_graph_reshape_group> groups;
+            mctx->take_graph_reshape(groups);
+        }
+        res = process_ubatch_graph(ubatch, gtype, mctx, nullptr, false, no_buffer, ret);
+    }
+    return res;
+}
+
+llm_graph_result * llama_context::process_ubatch_graph(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx,
+        graph_slot * slot, bool slot_reusable, bool & no_buffer, ggml_status & ret) {
+    no_buffer = false;
 
     if (expert_lend_buft != nullptr) {
         expert_lend_step(slot == nullptr);
@@ -2606,6 +2628,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             if (moe_cache) {
                 moe_cache->borrow_invalidate();
             }
+            no_buffer = true;
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
@@ -3867,6 +3890,9 @@ llama_context::graph_slot * llama_context::get_gf_slot(const llama_ubatch & ubat
     }
     auto & set = (noout ? gf_slots_noout : part ? gf_slots_part : gf_slots)[ubatch.n_tokens - 1];
 
+    // the last new slot got no memory for its compute buffer
+    const bool no_new = ggml_time_us() < gf_slots_retry_us;
+
     graph_slot * pick = &set[0];
     if (gf_slots_variants > 1 && !graph_reuse_disable) {
         // the variant whose graph runs this ubatch, else one never built, else one with a stale graph, else the one used
@@ -3893,12 +3919,15 @@ llama_context::graph_slot * llama_context::get_gf_slot(const llama_ubatch & ubat
             }
         }
         if (pick == nullptr) {
-            pick = fresh ? fresh : stale ? stale : lru;
+            pick = fresh && !no_new ? fresh : stale ? stale : lru ? lru : fresh;
         }
     }
 
     graph_slot & slot = *pick;
     if (!slot.sched) {
+        if (no_new) {
+            return nullptr;
+        }
         const size_t max_nodes = gf_res_reserve->get_max_nodes();
         slot.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
         ggml_backend_sched_set_copy_callback(slot.sched.get(), sched_copy_experts, this);

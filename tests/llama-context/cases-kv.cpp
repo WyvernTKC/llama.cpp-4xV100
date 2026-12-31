@@ -405,6 +405,54 @@ struct case_state_async : ctx_test {
     }
 };
 
+// - decode the last token of the prompt, once with enough memory and once while every device allocation fails
+// - the graph of a small ubatch has its own compute buffer: without memory for it the main one runs the ubatch
+struct case_slot_alloc_fail : ctx_test {
+    const char * name() const override { return "slot_oom"; }
+
+    const char * description() const override {
+        return "a small ubatch without memory for its own compute buffer gives the same logits";
+    }
+
+    case_result run(model_run & mr) const override {
+        const llama_pos n_tokens = (llama_pos) mr.tokens.size();
+        CTX_REQUIRE(n_tokens >= 2, "the prompt is too short");
+
+        std::vector<float> logits[2];
+        for (const bool oom : { false, true }) {
+            auto ctx = mr.ctx();
+            if (!ctx) {
+                return case_result::fail();
+            }
+            if (!decode_seq(ctx.get(), mr.tokens, 0, n_tokens - 1, 0, false)) {
+                TLOG_ERR("%s: failed to decode the prompt\n", __func__);
+                return case_result::fail();
+            }
+            llama_synchronize(ctx.get());
+
+            {
+                alloc_fail_scope scope(oom ? 0 : -1);
+                if (!decode_seq(ctx.get(), mr.tokens, n_tokens - 1, n_tokens, 0, true)) {
+                    TLOG_ERR("%s: failed to decode the last token (oom = %d)\n", __func__, oom);
+                    return case_result::fail();
+                }
+                if (oom && !scope.failed()) {
+                    return case_result::skip("the last token did not allocate");
+                }
+            }
+            if (!get_current_logits(ctx.get(), logits[oom])) {
+                TLOG_ERR("%s: failed to get logits\n", __func__);
+                return case_result::fail();
+            }
+        }
+
+        const logits_diff diff = compare_logits(logits[0].data(), logits[1].data(), logits[0].size());
+        CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD, "the logits differ without memory (nmse = " + std::to_string(diff.nmse()) + ")");
+
+        return case_result::pass();
+    }
+};
+
 // - save to one device slot, then to another one while the first, the second, ... device allocation fails
 // - a failed save returns 0 and leaves nothing to restore, the save after it and the other slot are complete
 struct case_state_dev_alloc_fail : ctx_test {
@@ -1011,6 +1059,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_roundtrip>());
     cases.push_back(std::make_unique<case_state_async>());
     cases.push_back(std::make_unique<case_state_dev_alloc_fail>());
+    cases.push_back(std::make_unique<case_slot_alloc_fail>());
     cases.push_back(std::make_unique<case_state_partial_size>());
     cases.push_back(std::make_unique<case_state_restore_failure>());
     cases.push_back(std::make_unique<case_state_rotation>());

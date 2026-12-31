@@ -379,6 +379,11 @@ private:
     void graph_reshape_check(llm_graph_result * res);
 
     struct graph_slot;
+    // the part of process_ubatch after the memory: with the graph of a slot, or the main one (nullptr)
+    // no_buffer: the compute buffer of the graph could not be allocated, and nothing ran
+    llm_graph_result * process_ubatch_graph(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx,
+            graph_slot * slot, bool slot_reusable, bool & no_buffer, ggml_status & ret);
+
     // reusable: the graph of the returned slot can run this ubatch (checked while picking among the slot's variants)
     graph_slot * get_gf_slot(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, llm_graph_type gtype, bool & reusable);
     void gf_slots_invalidate(bool free_slots);
@@ -637,6 +642,7 @@ private:
     uint32_t gf_slots_part_max = 0;
     uint32_t gf_slots_variants = 1; // variants per token count, <= GF_SLOT_VARIANTS_MAX
     uint64_t gf_slots_clock = 0;
+    int64_t  gf_slots_retry_us = 0; // a slot got no memory for its compute buffer: no new ones before this time
     bool     gf_slots_host_experts = false; // some expert weights are in host memory
 
     // While only slots run, the main compute buffer and the staging slots are lent to the device expert cache
