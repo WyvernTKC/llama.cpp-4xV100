@@ -2,6 +2,7 @@ import {
 	VOICE_ERROR_MESSAGE,
 	VOICE_REALTIME_AUDIO_FORMAT,
 	VOICE_REALTIME_EVENTS,
+	VOICE_REALTIME_ITEMS,
 	VOICE_REALTIME_OUTPUT_MODALITIES,
 	VOICE_REALTIME_SESSION_CONVERSATION,
 	VOICE_REALTIME_TIMEOUTS
@@ -13,7 +14,8 @@ import { realtimeUrl } from './realtime.js';
 import type {
 	RealtimeConversationOptions,
 	RealtimeConversationSession,
-	VoiceServerContext
+	VoiceServerContext,
+	VoiceToolCall
 } from './types.js';
 
 /** A server event, only the fields this client reads. */
@@ -21,6 +23,13 @@ interface ConversationServerEvent {
 	type?: string;
 	delta?: unknown;
 	error?: { message?: unknown };
+	item?: {
+		arguments?: unknown;
+		call_id?: unknown;
+		name?: unknown;
+		status?: unknown;
+		type?: unknown;
+	};
 	session?: {
 		audio?: {
 			input?: { turn_detection?: unknown };
@@ -32,13 +41,16 @@ interface ConversationServerEvent {
 /**
  * A spoken conversation over llama-server's `/v1/realtime` socket. In a two-way session the
  * model hears everything given to `append`, silence included, and decides by itself when to
- * speak; otherwise it answers each time `endTurn` is called.
+ * speak; otherwise it answers each time `endTurn` is called. The model's tool calls run through
+ * `onToolCall`, and it goes on with their results.
  */
 export class RealtimeConversation {
 	// responses asked for that have not started yet
 	private asked = 0;
 	// audio sent since the last turn ended: an empty commit is an error on the server
 	private audioInTurn = false;
+	// the tool calls that run, by id
+	private readonly calls = new Map<string, AbortController>();
 	private readonly context: VoiceServerContext;
 	// the rest of a cancelled response is on its way still, and dropped
 	private dropping = false;
@@ -53,9 +65,19 @@ export class RealtimeConversation {
 	private socket: WebSocket | null = null;
 	private state: RealtimeState = RealtimeState.IDLE;
 	private timer: ReturnType<typeof setTimeout> | null = null;
+	private twoWay = false;
+	// in turns: results went in that no response answers yet
+	private unanswered = false;
 
-	/** Whether a response was asked for or is coming in, a cancelled one aside. */
+	/**
+	 * Whether a response was asked for or is coming in, a cancelled one aside. In turns, the tools
+	 * that run are part of the response; a two-way model goes on without waiting for them.
+	 */
 	get busy(): boolean {
+		return this.answering || (!this.twoWay && this.calls.size > 0);
+	}
+
+	private get answering(): boolean {
 		return this.asked + (this.responding ? 1 : 0) > (this.dropping ? 1 : 0);
 	}
 
@@ -67,9 +89,14 @@ export class RealtimeConversation {
 		this.send({ audio: pcm16ToBase64(chunk), type: VOICE_REALTIME_EVENTS.APPEND });
 	}
 
-	/** Stops the response being generated; nothing more of it is reported but its end. */
+	/**
+	 * Stops the response being generated; nothing more of it is reported but its end. In turns,
+	 * its tools stop too.
+	 */
 	cancel(): void {
-		if (!this.busy || this.dropping) return;
+		if (!this.twoWay) this.stopCalls();
+
+		if (!this.answering || this.dropping) return;
 
 		this.dropping = true;
 		this.send({ type: VOICE_REALTIME_EVENTS.RESPONSE_CANCEL });
@@ -135,6 +162,15 @@ export class RealtimeConversation {
 		this.send({ type: VOICE_REALTIME_EVENTS.RESPONSE_CREATE });
 	}
 
+	/** Has the model answer the results once all of them are in; a two-way model does so by itself. */
+	private answerResults(): void {
+		if (!this.unanswered || this.responding || this.calls.size > 0) return;
+
+		this.unanswered = false;
+		this.asked++;
+		this.send({ type: VOICE_REALTIME_EVENTS.RESPONSE_CREATE });
+	}
+
 	private clearTimer(): void {
 		if (this.timer !== null) clearTimeout(this.timer);
 
@@ -147,6 +183,10 @@ export class RealtimeConversation {
 		this.clearTimer();
 		this.asked = 0;
 		this.responding = false;
+
+		for (const abort of this.calls.values()) abort.abort();
+
+		this.calls.clear();
 		this.pendingConnect?.reject(error);
 		this.pendingConnect = null;
 
@@ -204,6 +244,22 @@ export class RealtimeConversation {
 		this.options.onError?.(error);
 	}
 
+	private handleItem(item: ConversationServerEvent['item']): void {
+		// a cancelled response leaves a call it did not finish
+		if (
+			item?.type !== VOICE_REALTIME_ITEMS.FUNCTION_CALL ||
+			item.status !== VOICE_REALTIME_ITEMS.COMPLETED ||
+			typeof item.call_id !== 'string'
+		)
+			return;
+
+		void this.runCall({
+			arguments: String(item.arguments ?? ''),
+			id: item.call_id,
+			name: String(item.name ?? '')
+		});
+	}
+
 	private handleMessage(data: unknown): void {
 		if (typeof data !== 'string') return;
 
@@ -248,9 +304,14 @@ export class RealtimeConversation {
 					this.options.onAudio?.(base64ToPcm16(event.delta));
 
 				break;
+			case VOICE_REALTIME_EVENTS.ITEM_DONE:
+				this.handleItem(event.item);
+
+				break;
 			case VOICE_REALTIME_EVENTS.RESPONSE_DONE:
 				this.dropping = false;
 				this.responding = false;
+				this.answerResults();
 				this.options.onResponseEnd?.();
 
 				break;
@@ -276,8 +337,33 @@ export class RealtimeConversation {
 
 		this.state = RealtimeState.OPEN;
 		this.clearTimer();
-		this.pendingConnect?.resolve({ outputRate, twoWay: Boolean(audio?.input?.turn_detection) });
+		this.twoWay = Boolean(audio?.input?.turn_detection);
+		this.pendingConnect?.resolve({ outputRate, twoWay: this.twoWay });
 		this.pendingConnect = null;
+	}
+
+	private async runCall(call: VoiceToolCall): Promise<void> {
+		const { onToolCall } = this.options;
+
+		if (!onToolCall) return;
+
+		const abort = new AbortController();
+
+		this.calls.set(call.id, abort);
+
+		let result: string;
+
+		try {
+			result = await onToolCall(call, abort.signal);
+		} catch (error) {
+			result = `Error: ${error instanceof Error ? error.message : String(error)}`;
+		}
+
+		// stopped meanwhile, or the session is over
+		if (!this.calls.delete(call.id)) return;
+
+		this.sendResult(call.id, result);
+		this.answerResults();
 	}
 
 	private send(event: object): void {
@@ -285,7 +371,7 @@ export class RealtimeConversation {
 	}
 
 	private sendOptions(): void {
-		const { sampleRate, voice } = this.options;
+		const { instructions, sampleRate, tools, voice } = this.options;
 
 		this.send({
 			session: {
@@ -293,10 +379,32 @@ export class RealtimeConversation {
 					input: { format: { rate: sampleRate, type: VOICE_REALTIME_AUDIO_FORMAT } },
 					...(voice ? { output: { voice } } : {})
 				},
+				...(instructions ? { instructions } : {}),
 				output_modalities: VOICE_REALTIME_OUTPUT_MODALITIES,
+				...(tools?.length ? { tools } : {}),
 				type: VOICE_REALTIME_SESSION_CONVERSATION
 			},
 			type: VOICE_REALTIME_EVENTS.SESSION_UPDATE
 		});
+	}
+
+	private sendResult(callId: string, output: string): void {
+		this.send({
+			item: { call_id: callId, output, type: VOICE_REALTIME_ITEMS.FUNCTION_CALL_OUTPUT },
+			type: VOICE_REALTIME_EVENTS.ITEM_CREATE
+		});
+		this.unanswered = !this.twoWay;
+		this.options.onToolResult?.(callId, output);
+	}
+
+	/** Stops the tools that run. The model reads that they were, in front of the user's next turn. */
+	private stopCalls(): void {
+		for (const [id, abort] of this.calls) {
+			abort.abort();
+			this.sendResult(id, VOICE_ERROR_MESSAGE.toolStopped);
+		}
+
+		this.calls.clear();
+		this.unanswered = false;
 	}
 }

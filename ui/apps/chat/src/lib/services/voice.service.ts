@@ -14,7 +14,8 @@ import {
 	VOICE_NOT_SUPPORTED_STATUS,
 	VOICE_RELATIVE_PATH_PATTERN
 } from '#lib/constants/index.ts';
-import type { SettingsConfigType } from '#lib/types/index.ts';
+import { ToolCallType } from '#lib/enums/index.ts';
+import type { OpenAIToolDefinition, SettingsConfigType } from '#lib/types/index.ts';
 import { getAuthHeaders } from '#lib/utils/api-headers.ts';
 import { serverUrl } from '#lib/utils/server-config.ts';
 
@@ -52,20 +53,37 @@ export type VoiceSessionWiring = Pick<VoiceSessionOptions, 'realtime' | 'transcr
  */
 export class VoiceService {
 	/**
-	 * Where a voice conversation records from, and which model and voice it is held with. The
-	 * microphone's processing is the engine's own: a conversation needs echo cancellation,
-	 * whatever the Voice settings say for recordings.
+	 * Where a voice conversation records from, which model and voice it is held with, and the
+	 * system prompt and tools it starts with. The microphone's processing is the engine's own: a
+	 * conversation needs echo cancellation, whatever the Voice settings say for recordings.
 	 */
 	static async conversationOptions(
 		config: SettingsConfigType,
-		request: Pick<VoiceSessionRequest, 'isRouter' | 'model'> & { voice?: string }
-	): Promise<Pick<VoiceConversationOptions, 'capture' | 'context' | 'model' | 'voice'>> {
+		request: Pick<VoiceSessionRequest, 'isRouter' | 'model'> & {
+			systemPrompt?: string;
+			tools?: OpenAIToolDefinition[];
+			voice?: string;
+		}
+	): Promise<
+		Pick<
+			VoiceConversationOptions,
+			'capture' | 'context' | 'instructions' | 'model' | 'tools' | 'voice'
+		>
+	> {
 		const deviceId = await VoiceService.microphone(config);
 
 		return {
 			capture: deviceId ? { deviceId } : {},
 			context: VoiceService.serverContext().context,
+			instructions: request.systemPrompt || undefined,
 			model: request.isRouter && request.model ? request.model : undefined,
+			// the realtime API lists a function without the object the chat API wraps it in
+			tools: request.tools?.map(({ function: { description, name, parameters } }) => ({
+				description,
+				name,
+				parameters,
+				type: ToolCallType.FUNCTION
+			})),
 			voice: request.voice || undefined
 		};
 	}

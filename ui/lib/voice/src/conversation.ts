@@ -11,7 +11,7 @@ import { pcm16ToFloat } from './pcm.js';
 import { PcmPlayer } from './player.js';
 import { RealtimeConversation } from './realtime-conversation.js';
 import { TurnDetector } from './turns.js';
-import type { VoiceConversationOptions, VoiceReply } from './types.js';
+import type { VoiceConversationOptions, VoiceReply, VoiceToolUse } from './types.js';
 
 /** Where in the played audio a piece of a reply's text is said. */
 interface TextMark {
@@ -25,7 +25,8 @@ interface TextMark {
  * A spoken conversation: the microphone streams to a RealtimeConversation, the replies play
  * as they arrive, and talking over a reply stops it. A two-way model gets every chunk and
  * takes turns by itself. For any other model a TurnDetector finds the user's turns: only
- * those are sent, and the pause after one asks for the answer.
+ * those are sent, and the pause after one asks for the answer. Tools the model calls run
+ * meanwhile; a two-way model goes on listening and talking until their results are in.
  */
 export class VoiceConversation {
 	private readonly capture: VoiceCapture;
@@ -40,6 +41,7 @@ export class VoiceConversation {
 	private replies = 0;
 	private reply: VoiceReply | null = null;
 	private readonly server: RealtimeConversation;
+	private readonly toolUses = new Map<string, VoiceToolUse>();
 	private readonly turns = new TurnDetector();
 	private readonly unsubscribers: (() => void)[] = [];
 
@@ -74,7 +76,7 @@ export class VoiceConversation {
 	}
 
 	constructor(options: VoiceConversationOptions) {
-		const { autoload, capture, context, model, voice } = options;
+		const { autoload, capture, context, instructions, model, onToolCall, tools, voice } = options;
 
 		this.options = options;
 		this.capture =
@@ -87,6 +89,7 @@ export class VoiceConversation {
 					});
 		this.server = new RealtimeConversation(context, {
 			autoload,
+			instructions,
 			model,
 			onAudio: (samples) => this.player?.play(samples),
 			onClose: (error) => {
@@ -103,7 +106,16 @@ export class VoiceConversation {
 				this.followState();
 			},
 			onText: (delta) => this.handleText(delta),
+			onToolCall:
+				onToolCall &&
+				((call, signal) => {
+					this.reportTool({ ...call, replyId: this.replies, result: null });
+
+					return onToolCall(call, signal);
+				}),
+			onToolResult: (id, result) => this.reportTool({ ...this.toolUses.get(id)!, result }),
 			sampleRate: this.capture.sampleRate,
+			tools,
 			voice
 		});
 	}
@@ -226,8 +238,9 @@ export class VoiceConversation {
 	}
 
 	private handleResponseEnd(): void {
-		// a two-way model that is talked over ends its turn, with up to a second of it unheard
-		if (this.isTwoWay && this.turns.speaking) this.stopPlayback();
+		// a two-way model that is talked over ends its turn, with up to a second of it unheard;
+		// a response without a reply only called a tool
+		if (this.isTwoWay && this.turns.speaking && this.reply) this.stopPlayback();
 		else if (!this.player?.playing) this.finishSpoken();
 
 		this.followState();
@@ -266,6 +279,11 @@ export class VoiceConversation {
 
 	private report(reply: VoiceReply): void {
 		this.options.onReply?.({ ...reply });
+	}
+
+	private reportTool(use: VoiceToolUse): void {
+		this.toolUses.set(use.id, use);
+		this.options.onToolUse?.(use);
 	}
 
 	private setState(state: VoiceConversationState): void {

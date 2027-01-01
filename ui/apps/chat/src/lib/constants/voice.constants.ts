@@ -2,6 +2,7 @@ import { STORAGE_APP_NAME } from './storage.constants';
 import { VOICE_WAVEFORM_DEFAULT_LABEL } from '@ggml-org/llama-ui/constants';
 import { VoiceRecordingBarStatus } from '@ggml-org/llama-ui/voice';
 import { VOICE_ERROR_MESSAGE, VoiceConversationState } from '@ggml-org/llama-voice';
+import { BuiltInTool } from '#lib/enums/index.ts';
 import { ChatFormVoiceState } from '#lib/enums/voice.enums.ts';
 
 /** What the chat form's microphone says it will do, or why it can't, on its button. */
@@ -63,6 +64,27 @@ export const VOICE_CONVERSATION_TEXT = {
 	/** Heading of the voices: the model takes one only before the first word. */
 	VOICE_RESTARTS: 'A new voice starts the conversation over'
 } as const;
+
+/** Stands in for the chat's id when a voice conversation is held on the new-chat screen. */
+export const VOICE_CONVERSATION_ID = 'voice-conversation';
+
+/**
+ * Tools a voice conversation does not get: they work on a chat's messages or its run, need the
+ * model, which is busy listening, or return media it could not take in. To ask the user, it talks.
+ */
+export const VOICE_CONVERSATION_DISABLED_TOOLS: readonly string[] = [
+	BuiltInTool.BROWSER_ASK_USER,
+	BuiltInTool.BROWSER_COMPACT_CONVERSATION,
+	BuiltInTool.BROWSER_DECIDE,
+	BuiltInTool.BROWSER_GET_CONTEXT_USAGE,
+	BuiltInTool.BROWSER_NEW_CONVERSATION,
+	BuiltInTool.BROWSER_READ_MEDIA,
+	BuiltInTool.BROWSER_RENAME_CONVERSATION,
+	BuiltInTool.BROWSER_RUN_SUBAGENT,
+	BuiltInTool.BROWSER_SCHEDULE_WAKEUP,
+	BuiltInTool.BROWSER_SLEEP,
+	BuiltInTool.BROWSER_UPDATE_TASKS
+];
 
 /** What the conversation is doing, as its status line says it. */
 export const VOICE_CONVERSATION_STATUS: Record<VoiceConversationState, string> = {

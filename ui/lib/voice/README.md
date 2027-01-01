@@ -59,7 +59,7 @@ conversation.close();
 
 In a Svelte app, `VoiceRecorder` from `@ggml-org/llama-voice/svelte` holds the same session as runes: `levels`,
 `liveText`, `quiet` and `status` for a component to show. `LiveConversation` does the same for a conversation: `state`,
-`replies`, `levels`, `muted` and `error`.
+`replies`, `toolUses`, `levels`, `muted` and `error`.
 
 ## What is in it
 
@@ -71,8 +71,9 @@ In a Svelte app, `VoiceRecorder` from `@ggml-org/llama-voice/svelte` holds the s
   when the socket is not there, and `transcribeClip` for a finished recording.
 - **Conversation:** `VoiceConversation` streams the microphone to `/v1/realtime`, with echo cancellation, and plays the
   replies without gaps (`PcmPlayer`). A two-way model takes turns by itself; for any other a `TurnDetector` finds the
-  user's turns and asks for the answer at the pause. Talking over a reply, or `interrupt()`, stops it. The socket client
-  alone is `RealtimeConversation`.
+  user's turns and asks for the answer at the pause. Talking over a reply, or `interrupt()`, stops it. `instructions` is
+  the system prompt. With `tools`, `onToolCall` runs each call of the model and its text goes back to the model. The
+  socket client alone is `RealtimeConversation`.
 - **Dictation:** `createDictation` and the `DictationSpan` under it.
 - **Support:** whether the browser can record, and why not, in words for the user (`VOICE_MICROPHONE_MESSAGE`, in
   English).

@@ -2,9 +2,13 @@
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import { LiveConversation } from '@ggml-org/llama-voice/svelte';
 	import { ChatVoiceConversation } from '#lib/components/app/chat/index.ts';
-	import { VOICE_CONVERSATION_TEXT as TEXT } from '#lib/constants/index.ts';
+	import { VOICE_CONVERSATION_ID, VOICE_CONVERSATION_TEXT as TEXT } from '#lib/constants/index.ts';
+	import { ToolCallType } from '#lib/enums/index.ts';
 	import { VoiceService } from '#lib/services/index.ts';
 	import {
+		agenticStore,
+		chatStore,
+		conversationsStore,
 		modelsStore,
 		serverStore,
 		settingsStore,
@@ -21,6 +25,8 @@
 
 	const conversation = new LiveConversation();
 
+	let conversationId = $derived(conversationsStore.activeConversation?.id ?? VOICE_CONVERSATION_ID);
+
 	// bumped by every start and stop, so a start still picking the microphone can tell it was dropped
 	let run = 0;
 
@@ -30,13 +36,37 @@
 		// a reply being read aloud would be heard as the user
 		speechStore.stop();
 
+		const model = modelsStore.activeModelId;
+		const { preferences } = conversationsStore;
+		const toolPolicy = {
+			disabledToolCategories: preferences.getDisabledToolCategories(),
+			disabledTools: preferences.getDisabledTools()
+		};
+		const [systemPrompt, tools] = await Promise.all([
+			chatStore.activeSystemPrompt(),
+			agenticStore.voiceTools(toolPolicy)
+		]);
 		const options = await VoiceService.conversationOptions(settingsStore.config, {
 			isRouter: serverStore.isRouterMode,
-			model: modelsStore.activeModelId,
+			model,
+			systemPrompt,
+			tools,
 			voice: voiceStore.conversationVoice
 		});
 
-		if (current === run) await conversation.start(options);
+		if (current !== run) return;
+
+		await conversation.start({
+			...options,
+			onToolCall: ({ arguments: args, id, name }, signal) =>
+				agenticStore.runVoiceTool({
+					conversationId,
+					model: model ?? '',
+					signal,
+					toolCall: { function: { arguments: args, name }, id, type: ToolCallType.FUNCTION },
+					toolPolicy
+				})
+		});
 	}
 
 	function stop() {
@@ -79,10 +109,13 @@
 			onEndTurn={() => conversation.endTurn()}
 			onInterrupt={() => conversation.interrupt()}
 			onMutedChange={(muted) => conversation.setMuted(muted)}
+			onPermission={(decision) => agenticStore.resolvePermission(conversationId, decision)}
 			onRestart={() => void start()}
 			onVoiceChange={changeVoice}
+			permission={agenticStore.getPendingPermissionRequest(conversationId)}
 			replies={conversation.replies}
 			state={conversation.state}
+			toolUses={conversation.toolUses}
 			twoWay={conversation.twoWay}
 			userSpeaking={conversation.userSpeaking}
 			voice={voiceStore.conversationVoice}

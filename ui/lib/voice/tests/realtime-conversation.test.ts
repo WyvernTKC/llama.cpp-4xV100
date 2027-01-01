@@ -1,11 +1,15 @@
 // Guards the realtime conversation client against llama-server's /v1/realtime protocol
 // (tools/server/README.md): the session it asks for, turns in both kinds of session, a
-// cancelled response's late events, and every way a session ends.
+// cancelled response's late events, tool calls and their results, and every way a session ends.
 
 import { RealtimeError, RealtimeUnsupportedError } from '../src/errors.js';
 import { base64ToBytes, pcm16ToBase64 } from '../src/pcm.js';
 import { RealtimeConversation } from '../src/realtime-conversation.js';
-import { type RealtimeConversationOptions, type VoiceServerContext } from '../src/types.js';
+import {
+	type RealtimeConversationOptions,
+	type VoiceServerContext,
+	type VoiceToolCall
+} from '../src/types.js';
 import { FakeWebSocket } from './fakes/web-socket.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -76,6 +80,13 @@ describe('RealtimeConversation', () => {
 		expect(session.twoWay).toBe(false);
 	});
 
+	it('hands over the system prompt and the tools', async () => {
+		const tools = [{ name: 'get_time', parameters: {}, type: 'function' as const }];
+		const { socket } = await open({ instructions: 'Be brief.', tools });
+
+		expect(socket.sent[0].session).toMatchObject({ instructions: 'Be brief.', tools });
+	});
+
 	it('streams audio only while the session is open', async () => {
 		const conversation = new RealtimeConversation(context, { sampleRate: 16_000 });
 		const connected = conversation.connect();
@@ -117,6 +128,118 @@ describe('RealtimeConversation', () => {
 
 		expect(conversation.busy).toBe(false);
 		expect(events).toEqual(['start', 'Hi', [5, -6], 'end']);
+	});
+
+	describe('tool calls', () => {
+		const RESULT = 'conversation.item.create';
+		const callItem = (id: string, status = 'completed') => ({
+			item: {
+				arguments: '{"city":"Paris"}',
+				call_id: id,
+				name: 'weather',
+				status,
+				type: 'function_call'
+			},
+			type: 'response.output_item.done'
+		});
+		const results = (socket: FakeWebSocket) =>
+			socket.sent
+				.filter(({ type }) => type === RESULT)
+				.map(({ item }) => item as { call_id: string; output: string; type: string });
+
+		/** Tools that end when the test says so. */
+		function heldTools() {
+			const held = new Map<string, { reject: (e: Error) => void; resolve: (r: string) => void }>();
+			const signals: AbortSignal[] = [];
+			const onToolCall = vi.fn(({ id }: VoiceToolCall, signal: AbortSignal) => {
+				signals.push(signal);
+
+				return new Promise<string>((resolve, reject) => held.set(id, { reject, resolve }));
+			});
+
+			return { held, onToolCall, signals };
+		}
+
+		it('sends the results as they come in while a two-way model goes on', async () => {
+			const { held, onToolCall } = heldTools();
+			const { conversation, socket } = await open({ onToolCall }, TWO_WAY);
+
+			socket.emit({ type: 'response.created' });
+			socket.emit(callItem('a'));
+			socket.emit(callItem('b'));
+			socket.emit({ type: 'response.done' });
+			expect(onToolCall.mock.calls[0][0]).toEqual({
+				arguments: '{"city":"Paris"}',
+				id: 'a',
+				name: 'weather'
+			});
+			expect(conversation.busy).toBe(false);
+
+			held.get('b')!.resolve('rain');
+			await vi.waitFor(() => expect(results(socket)).toHaveLength(1));
+			held.get('a')!.reject(new Error('no network'));
+			await vi.waitFor(() => expect(results(socket)).toHaveLength(2));
+
+			expect(results(socket)).toEqual([
+				{ call_id: 'b', output: 'rain', type: 'function_call_output' },
+				{ call_id: 'a', output: 'Error: no network', type: 'function_call_output' }
+			]);
+			expect(socket.sentTypes).not.toContain('response.create');
+		});
+
+		it('in turns, asks for the answer once the last result is in', async () => {
+			const { held, onToolCall } = heldTools();
+			const { conversation, socket } = await open({ onToolCall });
+
+			socket.emit({ type: 'response.created' });
+			socket.emit(callItem('a'));
+			socket.emit(callItem('b'));
+			held.get('a')!.resolve('1');
+			await vi.waitFor(() => expect(results(socket)).toHaveLength(1));
+			socket.emit({ type: 'response.done' });
+			expect(conversation.busy).toBe(true);
+			expect(socket.sentTypes).not.toContain('response.create');
+
+			held.get('b')!.resolve('2');
+			await vi.waitFor(() => expect(socket.sentTypes.at(-1)).toBe('response.create'));
+			expect(conversation.busy).toBe(true);
+			socket.emit({ type: 'response.created' });
+			socket.emit({ type: 'response.done' });
+			expect(conversation.busy).toBe(false);
+			expect(socket.sentTypes.filter((type) => type === 'response.create')).toHaveLength(1);
+		});
+
+		it('in turns, cancel() stops the tools and tells the model', async () => {
+			const { held, onToolCall, signals } = heldTools();
+			const { conversation, socket } = await open({ onToolCall });
+
+			socket.emit({ type: 'response.created' });
+			socket.emit(callItem('a'));
+			socket.emit({ type: 'response.done' });
+			conversation.cancel();
+
+			expect(signals[0].aborted).toBe(true);
+			expect(conversation.busy).toBe(false);
+			held.get('a')!.resolve('late');
+			await Promise.resolve();
+			expect(results(socket)).toEqual([
+				{ call_id: 'a', output: 'The user stopped the call.', type: 'function_call_output' }
+			]);
+			expect(socket.sentTypes).not.toContain('response.cancel');
+			expect(socket.sentTypes).not.toContain('response.create');
+		});
+
+		it('runs no call that was cut, and stops the others with the session', async () => {
+			const { onToolCall, signals } = heldTools();
+			const { conversation, socket } = await open({ onToolCall }, TWO_WAY);
+
+			socket.emit(callItem('a', 'cancelled'));
+			expect(onToolCall).not.toHaveBeenCalled();
+
+			socket.emit(callItem('b'));
+			conversation.close();
+			expect(signals[0].aborted).toBe(true);
+		});
 	});
 
 	it('does not commit a turn without audio', async () => {

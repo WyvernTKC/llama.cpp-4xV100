@@ -1,15 +1,23 @@
 // Guards the voice conversation in the chat form: only a model whose props say it can hold
 // one gets the button, a page that can't hold one says why, the voices come from the model,
-// and the dialog opens a conversation and lets go of the microphone when it closes.
+// and the dialog opens a conversation with the chat's system prompt and tools, runs the tools
+// the user allows, and lets go of the microphone when it closes.
 
+import { activateBuiltInTools } from '../helpers/built-in-tools';
 import { modelServerProps, seedStores } from '../stories/chat/form/fixtures';
 import ChatFormTestWrapper from './components/ChatFormTestWrapper.svelte';
 import { VOICE_MICROPHONE_DEFAULT, VoiceConversationState } from '@ggml-org/llama-voice';
 import { ChatVoiceConversation } from '#lib/components/app/chat/index.ts';
-import { SETTINGS_KEYS, VOICE_CONVERSATION_TEXT as TEXT } from '#lib/constants/index.ts';
-import { ServerRole } from '#lib/enums/index.ts';
+import {
+	SETTINGS_KEYS,
+	TOOL_DENIED_RESULT,
+	TOOL_PERMISSION_REQUEST_TEXT,
+	VOICE_CONVERSATION_DISABLED_TOOLS,
+	VOICE_CONVERSATION_TEXT as TEXT
+} from '#lib/constants/index.ts';
+import { BuiltInTool, MessageRole, ServerRole } from '#lib/enums/index.ts';
 import { VoiceService } from '#lib/services/voice.service.ts';
-import { settingsStore, voiceStore } from '#lib/stores/index.ts';
+import { permissionsStore, settingsStore, voiceStore } from '#lib/stores/index.ts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
@@ -39,7 +47,15 @@ class TwoWayServerSocket {
 	static last: TwoWayServerSocket;
 	onclose: ((event: { code: number }) => void) | null = null;
 	onmessage: ((event: { data: string }) => void) | null = null;
-	sent: { session?: { audio?: { output?: { voice?: string } } }; type: string }[] = [];
+	sent: {
+		item?: { call_id: string; output: string };
+		session?: {
+			audio?: { output?: { voice?: string } };
+			instructions?: string;
+			tools?: { name: string }[];
+		};
+		type: string;
+	}[] = [];
 
 	close() {
 		this.closed = true;
@@ -125,6 +141,21 @@ describe('voiceStore, the voice of conversations', () => {
 });
 
 describe('VoiceService.conversationOptions', () => {
+	it('hands over the system prompt, and the tools the way the realtime API lists them', async () => {
+		seed({});
+
+		const parameters = { properties: {}, type: 'object' };
+		const options = await VoiceService.conversationOptions(settingsStore.config, {
+			isRouter: false,
+			model: null,
+			systemPrompt: 'Be brief.',
+			tools: [{ function: { description: 'd', name: 'n', parameters }, type: 'function' }]
+		});
+
+		expect(options.instructions).toBe('Be brief.');
+		expect(options.tools).toEqual([{ description: 'd', name: 'n', parameters, type: 'function' }]);
+	});
+
 	it('names the model for a router only, and leaves the processing to the engine', async () => {
 		seed({}, { [SETTINGS_KEYS.VOICE_NOISE_SUPPRESSION]: false });
 
@@ -185,6 +216,68 @@ describe('DialogVoiceConversation', () => {
 		await expect.poll(() => page.getByRole('dialog').elements()).toHaveLength(0);
 		expect(socket.closed).toBe(true);
 		expect(stream.getAudioTracks()[0].readyState).toBe('ended');
+	});
+
+	it('runs a tool of the model once the user allows it, and shows the call', async () => {
+		await activateBuiltInTools();
+		settingsStore.config[SETTINGS_KEYS.ENABLE_MCP] = true;
+		settingsStore.config[SETTINGS_KEYS.SYSTEM_MESSAGE] = 'You are a pirate.';
+		await userEvent.click(conversationButton().last());
+		await expect.element(page.getByText('Listening')).toBeVisible();
+
+		const socket = TwoWayServerSocket.last;
+		const { instructions, tools } = socket.sent[0].session!;
+		const names = tools!.map(({ name }) => name);
+
+		expect(instructions).toContain('You are a pirate.');
+		expect(names).toContain(BuiltInTool.BROWSER_GET_DATETIME);
+		expect(names.filter((name) => VOICE_CONVERSATION_DISABLED_TOOLS.includes(name))).toEqual([]);
+
+		vi.spyOn(permissionsStore, 'runsWithoutAsking').mockReturnValue(false);
+
+		const call = (id: string) =>
+			socket.emit({
+				item: {
+					arguments: '{}',
+					call_id: id,
+					name: BuiltInTool.BROWSER_GET_DATETIME,
+					status: 'completed',
+					type: 'function_call'
+				},
+				type: 'response.output_item.done'
+			});
+		const outputs = () =>
+			socket.sent.flatMap(({ item }) => (item ? [[item.call_id, item.output]] : []));
+
+		// two calls at once are asked about one after the other
+		call('call_1');
+		call('call_2');
+		await userEvent.click(page.getByRole('button', { name: TOOL_PERMISSION_REQUEST_TEXT.DENY }));
+		await expect.poll(outputs).toEqual([['call_1', TOOL_DENIED_RESULT]]);
+		await userEvent.click(
+			page.getByRole('button', { name: TOOL_PERMISSION_REQUEST_TEXT.ALLOW_ONCE })
+		);
+		await expect.poll(() => outputs().length).toBe(2);
+		expect(outputs()[1][0]).toBe('call_2');
+		expect(outputs()[1][1]).toContain(String(new Date().getFullYear()));
+		expect(
+			page.getByRole('button', { name: TOOL_PERMISSION_REQUEST_TEXT.DENY }).elements()
+		).toHaveLength(0);
+	});
+
+	it('takes the system prompt of the chat on screen, not the one of new chats', async () => {
+		settingsStore.config[SETTINGS_KEYS.SYSTEM_MESSAGE] = 'You are a pirate.';
+		const restoreChat = seedStores({
+			activeConversation: { id: 'chat' } as DatabaseConversation,
+			activeMessages: [
+				{ content: 'You are a poet.', id: 'system', role: MessageRole.SYSTEM } as DatabaseMessage
+			]
+		});
+
+		await userEvent.click(conversationButton().last());
+		await expect.element(page.getByText('Listening')).toBeVisible();
+		restoreChat();
+		expect(TwoWayServerSocket.last.sent[0].session?.instructions).toBe('You are a poet.');
 	});
 
 	it('says why the server ended it, and starts again', async () => {

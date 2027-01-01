@@ -1,10 +1,10 @@
 import { VOICE_LEVELS_LENGTH } from '../constants.js';
 import { VoiceConversation } from '../conversation.js';
 import { VoiceConversationState } from '../enums.js';
-import type { VoiceConversationOptions, VoiceReply } from '../types.js';
+import type { VoiceConversationOptions, VoiceReply, VoiceToolUse } from '../types.js';
 
 /**
- * Reactive voice conversation for components: `state`, `replies`, `levels`, `muted`,
+ * Reactive voice conversation for components: `state`, `replies`, `toolUses`, `levels`, `muted`,
  * `twoWay`, `userSpeaking` and `error` are runes that follow the running conversation.
  */
 export class LiveConversation {
@@ -16,6 +16,8 @@ export class LiveConversation {
 	/** What the model said, oldest first */
 	replies = $state.raw<VoiceReply[]>([]);
 	state = $state<VoiceConversationState>(VoiceConversationState.IDLE);
+	/** The model's tool calls, oldest first */
+	toolUses = $state.raw<VoiceToolUse[]>([]);
 	/** Whether the model takes turns by itself */
 	twoWay = $state(false);
 	userSpeaking = $state(false);
@@ -56,6 +58,7 @@ export class LiveConversation {
 		this.close();
 		this.error = null;
 		this.replies = [];
+		this.toolUses = [];
 		this.twoWay = false;
 		this.userSpeaking = false;
 
@@ -74,14 +77,16 @@ export class LiveConversation {
 				options.onLevels?.(levels);
 			},
 			onReply: (reply) => {
-				this.replies = this.replies.some(({ id }) => id === reply.id)
-					? this.replies.map((known) => (known.id === reply.id ? reply : known))
-					: [...this.replies, reply];
+				this.replies = withEntry(this.replies, reply);
 				options.onReply?.(reply);
 			},
 			onState: (state) => {
 				this.state = state;
 				options.onState?.(state);
+			},
+			onToolUse: (use) => {
+				this.toolUses = withEntry(this.toolUses, use);
+				options.onToolUse?.(use);
 			},
 			onUserSpeaking: (speaking) => {
 				this.userSpeaking = speaking;
@@ -100,4 +105,11 @@ export class LiveConversation {
 			if (this.conversation === conversation) this.error = error as Error;
 		}
 	}
+}
+
+/** `entries` with `entry` in place of the one of its id, or at the end. */
+function withEntry<T extends { id: unknown }>(entries: T[], entry: T): T[] {
+	return entries.some(({ id }) => id === entry.id)
+		? entries.map((known) => (known.id === entry.id ? entry : known))
+		: [...entries, entry];
 }

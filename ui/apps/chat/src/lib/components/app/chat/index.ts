@@ -188,7 +188,8 @@ export { default as ChatFormActionVoiceConversation } from './ChatForm/ChatFormA
 
 /**
  * The inside of DialogVoiceConversation: what the model says, brightening as it is heard, the
- * microphone's waveform and the controls. Takes everything in and reports the presses.
+ * tools it calls, the microphone's waveform and the controls. Takes everything in and reports
+ * the presses.
  */
 export { default as ChatVoiceConversation } from './ChatVoiceConversation/ChatVoiceConversation.svelte';
 

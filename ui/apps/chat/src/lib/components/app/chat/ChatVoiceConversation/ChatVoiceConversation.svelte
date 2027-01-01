@@ -1,14 +1,23 @@
 <script lang="ts">
+	import ChatMessageToolCallBlock from '../ChatMessages/ChatMessage/ChatMessageToolCall/ChatMessageToolCallBlock.svelte';
+	import { parseExecShellCommandMeta } from '../ChatMessages/ChatMessage/ChatMessageToolCall/parsers/exec-shell-command';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import * as Select from '@ggml-org/llama-ui/ui/select';
 	import { VoiceSpokenText, VoiceWaveformLive } from '@ggml-org/llama-ui/voice';
-	import { VoiceConversationState, type VoiceReply } from '@ggml-org/llama-voice';
+	import {
+		VoiceConversationState,
+		type VoiceReply,
+		type VoiceToolUse
+	} from '@ggml-org/llama-voice';
 	import { Mic, MicOff, PhoneOff, Square } from '@lucide/svelte';
+	import { ChatMessageActionCardPermissionRequest } from '#lib/components/app/index.ts';
 	import {
 		VOICE_CONVERSATION_STATUS,
 		VOICE_CONVERSATION_TEXT as TEXT,
 		VOICE_CONVERSATION_VOICE_DEFAULT
 	} from '#lib/constants/index.ts';
+	import { AgenticSectionType, type ToolPermissionDecision } from '#lib/enums/index.ts';
+	import type { AgenticSection, PendingPermissionRequest } from '#lib/types/index.ts';
 
 	interface Props {
 		/** Why the conversation did not start or ended, or what the server refused last. */
@@ -16,8 +25,11 @@
 		/** Input levels, 0..1, newest last. */
 		levels: number[];
 		muted?: boolean;
+		/** The tool call that waits for the user's permission. */
+		permission?: PendingPermissionRequest | null;
 		replies: VoiceReply[];
 		state: VoiceConversationState;
+		toolUses?: VoiceToolUse[];
 		/** The model takes turns by itself, so the user never has to end one. */
 		twoWay?: boolean;
 		userSpeaking?: boolean;
@@ -27,6 +39,7 @@
 		onEndTurn: () => void;
 		onInterrupt: () => void;
 		onMutedChange: (muted: boolean) => void;
+		onPermission?: (decision: ToolPermissionDecision) => void;
 		onRestart: () => void;
 		onVoiceChange: (voice: string) => void;
 	}
@@ -39,10 +52,13 @@
 		onEndTurn,
 		onInterrupt,
 		onMutedChange,
+		onPermission,
 		onRestart,
 		onVoiceChange,
+		permission = null,
 		replies,
 		state: conversationState,
+		toolUses = [],
 		twoWay = false,
 		userSpeaking = false,
 		voice = VOICE_CONVERSATION_VOICE_DEFAULT,
@@ -50,6 +66,7 @@
 	}: Props = $props();
 
 	let repliesRef = $state<HTMLElement | null>(null);
+	let openCalls = $state<Record<string, boolean>>({});
 
 	let ended = $derived(conversationState === VoiceConversationState.CLOSED);
 	let speaking = $derived(conversationState === VoiceConversationState.SPEAKING);
@@ -64,13 +81,49 @@
 			: VOICE_CONVERSATION_STATUS[conversationState]
 	);
 	let voiceLabel = $derived(voice || TEXT.DEFAULT_VOICE);
+	// the command the call would run, which the permission is about
+	let permissionCommand = $derived.by(() => {
+		const use = toolUses.find(({ id }) => id === permission?.toolCallId);
 
-	// the newest words stay in view
+		return use && parseExecShellCommandMeta(toSection(use))?.command;
+	});
+
+	/** A call the way the chat shows one. */
+	function toSection(use: VoiceToolUse): AgenticSection {
+		return {
+			content: '',
+			toolArgs: use.arguments,
+			toolCallId: use.id,
+			toolName: use.name,
+			toolResult: use.result ?? undefined,
+			type:
+				use.result === null && !ended
+					? AgenticSectionType.TOOL_CALL_PENDING
+					: AgenticSectionType.TOOL_CALL
+		};
+	}
+
+	// the newest words and calls stay in view
 	$effect(() => {
 		void replies;
+		void toolUses;
+		void permission;
 		repliesRef?.scrollTo({ top: repliesRef.scrollHeight });
 	});
 </script>
+
+{#snippet toolCalls(replyId: number)}
+	{#each toolUses.filter((use) => use.replyId === replyId) as use (use.id)}
+		<div>
+			<ChatMessageToolCallBlock
+				isStreaming={use.result === null && !ended}
+				onToggle={() => (openCalls[use.id] = !openCalls[use.id])}
+				open={openCalls[use.id] ?? false}
+				section={toSection(use)}
+			/>
+		</div>
+	{/each}
+{/snippet}
 
 <div class="flex min-h-0 flex-1 flex-col gap-4">
 	<!-- what is said aloud: a screen reader would talk over it, so it is no live region -->
@@ -79,11 +132,26 @@
 		class="flex min-h-40 flex-1 flex-col gap-3 overflow-y-auto text-body wrap-anywhere md:max-h-[50vh]"
 		data-slot="voice-conversation-replies"
 	>
+		{@render toolCalls(0)}
+
 		{#each replies as reply (reply.id)}
 			<p><VoiceSpokenText spoken={reply.spoken} text={reply.text} /></p>
-		{:else}
-			<p class="m-auto text-center text-body-sm text-muted-foreground">{TEXT.EMPTY}</p>
+
+			{@render toolCalls(reply.id)}
 		{/each}
+
+		{#if replies.length === 0 && toolUses.length === 0}
+			<p class="m-auto text-center text-body-sm text-muted-foreground">{TEXT.EMPTY}</p>
+		{/if}
+
+		{#if permission && onPermission}
+			<ChatMessageActionCardPermissionRequest
+				command={permissionCommand}
+				onDecision={onPermission}
+				serverLabel={permission.serverLabel}
+				toolName={permission.toolName}
+			/>
+		{/if}
 	</div>
 
 	{#if error}

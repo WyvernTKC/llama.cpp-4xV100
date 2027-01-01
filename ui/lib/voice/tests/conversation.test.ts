@@ -11,7 +11,9 @@ import { base64ToPcm16, pcm16ToBase64 } from '../src/pcm.js';
 import {
 	type VoiceConversationOptions,
 	type VoicePcmListener,
-	type VoiceReply
+	type VoiceReply,
+	type VoiceToolRunner,
+	type VoiceToolUse
 } from '../src/types.js';
 import { FakeAudioContext } from './fakes/audio-context.js';
 import { FakeWebSocket } from './fakes/web-socket.js';
@@ -201,6 +203,51 @@ describe('VoiceConversation, two-way', () => {
 		hear(ROOM, 100);
 		expect(replies.get(1)).toEqual({ id: 1, spoken: 5, text: 'First' });
 		expect(replies.get(2)).toEqual({ id: 2, spoken: 0, text: 'Second' });
+	});
+
+	it('runs the tools of the model, tells how they went, and lets the reply play on', async () => {
+		const uses: VoiceToolUse[] = [];
+		const onToolCall = vi
+			.fn<VoiceToolRunner>()
+			.mockResolvedValueOnce('light rain')
+			.mockRejectedValueOnce(new Error('denied'));
+		const { hear, say, socket, speakers } = await start(true, {
+			onToolCall,
+			onToolUse: (use) => uses.push(use)
+		});
+		const call = (id: string) => {
+			socket.emit({ type: 'response.created' });
+			socket.emit({
+				item: {
+					arguments: '{}',
+					call_id: id,
+					name: 'weather',
+					status: 'completed',
+					type: 'function_call'
+				},
+				type: 'response.output_item.done'
+			});
+			socket.emit({ type: 'response.done' });
+		};
+
+		hear(ROOM, 500);
+		socket.emit({ type: 'response.created' });
+		say('Let me check.', 1000);
+		socket.emit({ type: 'response.done' });
+		hear(SPEECH, 500);
+		// the user talks, but a response that only calls a tool is no reply to stop
+		call('a');
+		expect(speakers.sources[0].endsAt).toBeCloseTo(LEAD + 1);
+		await vi.waitFor(() => expect(uses).toHaveLength(2));
+		call('b');
+		await vi.waitFor(() => expect(uses).toHaveLength(4));
+
+		expect(uses.map(({ id, replyId, result }) => [id, replyId, result])).toEqual([
+			['a', 1, null],
+			['a', 1, 'light rain'],
+			['b', 1, null],
+			['b', 1, 'Error: denied']
+		]);
 	});
 
 	it('interrupt() cancels the response and drops the rest of its audio', async () => {

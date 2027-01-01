@@ -139,6 +139,29 @@ export interface RealtimeConversationSession {
 	twoWay: boolean;
 }
 
+/** A tool the model can call while it talks, as the realtime API lists them. */
+export interface VoiceTool {
+	type: 'function';
+	name: string;
+	description?: string;
+	/** JSON schema of the arguments */
+	parameters?: object;
+}
+
+/** A call the model makes while it talks. */
+export interface VoiceToolCall {
+	id: string;
+	name: string;
+	/** The arguments as the model wrote them: a JSON string */
+	arguments: string;
+}
+
+/**
+ * Runs a call and resolves to the text the model reads as its result; a rejection is told to the
+ * model as an error. The signal aborts when the conversation ends.
+ */
+export type VoiceToolRunner = (call: VoiceToolCall, signal: AbortSignal) => Promise<string>;
+
 export interface RealtimeConversationOptions {
 	/** Model id, sent as `?model=` (the router routes on it) */
 	model?: string;
@@ -146,6 +169,10 @@ export interface RealtimeConversationOptions {
 	autoload?: boolean;
 	/** Rate of the PCM16 chunks given to `append` */
 	sampleRate: number;
+	/** The system prompt */
+	instructions?: string;
+	/** What the model can call; `onToolCall` runs the calls */
+	tools?: VoiceTool[];
 	/** One of the server's `voices`; left out, the model's default */
 	voice?: string;
 	connectTimeoutMs?: number;
@@ -159,6 +186,9 @@ export interface RealtimeConversationOptions {
 	onResponseStart?: () => void;
 	/** New text of the reply, sent ahead of the audio that says it */
 	onText?: (delta: string) => void;
+	onToolCall?: VoiceToolRunner;
+	/** What the model is told a call came to, an error or a stop included */
+	onToolResult?: (callId: string, result: string) => void;
 }
 
 /** What the model says in one turn of a voice conversation. */
@@ -169,6 +199,14 @@ export interface VoiceReply {
 	text: string;
 }
 
+/** A tool call of a voice conversation, and what became of it. */
+export interface VoiceToolUse extends VoiceToolCall {
+	/** The reply it came after, 0 before the first one */
+	replyId: number;
+	/** What the model was told the call came to, null while the tool runs */
+	result: string | null;
+}
+
 export interface VoiceConversationOptions {
 	/** Capture options, or a capture made by the caller */
 	capture?: VoiceCaptureOptions | VoiceCapture;
@@ -176,6 +214,10 @@ export interface VoiceConversationOptions {
 	/** Model id, required by a router server */
 	model?: string;
 	autoload?: boolean;
+	/** The system prompt */
+	instructions?: string;
+	/** What the model can call; `onToolCall` runs the calls */
+	tools?: VoiceTool[];
 	/** One of the server's `voices`; left out, the model's default */
 	voice?: string;
 	/** The conversation ended by itself, e.g. as the context is full */
@@ -186,6 +228,9 @@ export interface VoiceConversationOptions {
 	/** A reply that is new, or whose text or spoken part grew */
 	onReply?: (reply: VoiceReply) => void;
 	onState?: (state: VoiceConversationState) => void;
+	onToolCall?: VoiceToolRunner;
+	/** A tool call that is new, or that came to its end */
+	onToolUse?: (use: VoiceToolUse) => void;
 	/** The user started or stopped talking */
 	onUserSpeaking?: (speaking: boolean) => void;
 }

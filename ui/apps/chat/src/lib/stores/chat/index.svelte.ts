@@ -158,6 +158,17 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		}
 	}
 
+	/** The system prompt of the chat on screen, for a new one the prompt it would start with. */
+	async activeSystemPrompt(): Promise<string> {
+		if (!conversationsStore.activeConversation) {
+			return conversationsStore.newChatSystemPrompt(this.pendingSystemMessage);
+		}
+
+		return (
+			conversationsStore.activeMessages.find((m) => m.role === MessageRole.SYSTEM)?.content ?? ''
+		);
+	}
+
 	async addMessage(
 		role: MessageRole,
 		content: string,

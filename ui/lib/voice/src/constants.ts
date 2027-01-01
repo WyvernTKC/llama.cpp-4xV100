@@ -105,6 +105,13 @@ export const VOICE_REALTIME_QUERY = {
 	MODEL: 'model'
 } as const;
 
+/** What an item of a realtime conversation is, as far as this client reads and sends them. */
+export const VOICE_REALTIME_ITEMS = {
+	COMPLETED: 'completed',
+	FUNCTION_CALL: 'function_call',
+	FUNCTION_CALL_OUTPUT: 'function_call_output'
+} as const;
+
 /** Realtime events this client sends and reads, see tools/server/README.md. */
 export const VOICE_REALTIME_EVENTS = {
 	APPEND: 'input_audio_buffer.append',
@@ -113,6 +120,8 @@ export const VOICE_REALTIME_EVENTS = {
 	COMPLETED: 'conversation.item.input_audio_transcription.completed',
 	DELTA: 'conversation.item.input_audio_transcription.delta',
 	ERROR: 'error',
+	ITEM_CREATE: 'conversation.item.create',
+	ITEM_DONE: 'response.output_item.done',
 	RESPONSE_CANCEL: 'response.cancel',
 	RESPONSE_CREATE: 'response.create',
 	RESPONSE_CREATED: 'response.created',
@@ -268,6 +277,7 @@ export const VOICE_ERROR_MESSAGE = {
 	realtimeSocketFailed: 'The realtime socket could not be opened.',
 	recorderBusy: 'Voice recorder already running',
 	recorderIdle: 'No voice recording to stop',
+	toolStopped: 'The user stopped the call.',
 	transcriptionFailed: 'Transcription failed',
 	workletUnavailable: 'AudioWorklet unavailable'
 } as const;

@@ -546,8 +546,9 @@ export { default as DialogSystemMessageEdit } from './DialogSystemMessageEdit.sv
  * **DialogVoiceConversation** - Talk with the model and hear it answer
  *
  * Holds a spoken conversation over the server's realtime socket while it is open: it asks for
- * the microphone as it opens and lets go of it as it closes. Shows what the model says, and
- * the controls to mute, to stop a reply and to pick the voice. For models whose props say
- * `voice_conversation` (see voiceStore.canConverse).
+ * the microphone as it opens and lets go of it as it closes. The model gets the system prompt
+ * and the tools of the chat on screen, a tool runs once the user allows it. Shows what the
+ * model says and calls, and the controls to mute, to stop a reply and to pick the voice. For
+ * models whose props say `voice_conversation` (see voiceStore.canConverse).
  */
 export { default as DialogVoiceConversation } from './DialogVoiceConversation.svelte';

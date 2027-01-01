@@ -30,7 +30,9 @@ import {
 	DEFAULT_AGENTIC_CONFIG,
 	IMAGE,
 	NEWLINE,
-	SUBAGENT_DISABLED_TOOLS
+	SUBAGENT_DISABLED_TOOLS,
+	TOOL_DENIED_RESULT,
+	VOICE_CONVERSATION_DISABLED_TOOLS
 } from '#lib/constants/index.ts';
 import {
 	AUDIO_MIME_TO_EXTENSION,
@@ -254,6 +256,8 @@ class AgenticStore {
 	private subagentChats = new SvelteMap<string, string>();
 	// what each running MCP tool call last reported, by tool call id, for its block
 	private toolCallProgress = new SvelteMap<string, MCPToolCallProgress>();
+	/** The last permission asked for a voice conversation, the next one waits for it. */
+	private voicePermission: Promise<unknown> = Promise.resolve();
 
 	clearError(conversationId: string): void {
 		this.updateSession(conversationId, { lastError: null });
@@ -532,6 +536,63 @@ class AgenticStore {
 				}
 			}
 		}
+	}
+
+	/**
+	 * Runs a call of a voice conversation and resolves to the text the model reads: no flow, but
+	 * the same permission gate and tools. Calls run side by side, the user is asked about one at a
+	 * time.
+	 */
+	async runVoiceTool(params: {
+		conversationId: string;
+		model: string;
+		signal: AbortSignal;
+		toolCall: ToolCall;
+		toolPolicy?: AgenticToolPolicy;
+	}): Promise<string> {
+		const { conversationId, model, signal, toolCall, toolPolicy } = params;
+		const toolName = toolCall.function.name;
+		const permission = this.voicePermission.then(() =>
+			signal.aborted
+				? ToolPermissionDecision.DENY
+				: this.gates.requestPermission(
+						conversationId,
+						toolName,
+						toolsStore.getToolServerLabel(toolName),
+						toolCall.id,
+						signal
+					)
+		);
+
+		this.voicePermission = permission;
+
+		if ((await permission) === ToolPermissionDecision.DENY) return TOOL_DENIED_RESULT;
+
+		const { content } = await this.dispatchTool({
+			callbacks: {},
+			context: { signal, update: () => {} },
+			conversationId,
+			effectiveModel: model,
+			flow: {
+				attachmentRefs: new Map(),
+				chatTools: { baseSteps: 0, epoch: '', initialTokens: 0, reminded: false },
+				lastToolResult: null,
+				turn: 0
+			},
+			toolCall,
+			toolPolicy
+		});
+
+		return this.extractBase64Attachments(content).cleanedResult;
+	}
+
+	/** The tools a voice conversation offers under a policy. */
+	async voiceTools(toolPolicy?: AgenticToolPolicy): Promise<OpenAIToolDefinition[]> {
+		const tools = await this.toolsFor(toolPolicy);
+
+		return tools.filter(
+			({ function: { name } }) => !VOICE_CONVERSATION_DISABLED_TOOLS.includes(name)
+		);
 	}
 
 	private buildAttachmentName(mimeType: string, index: number): string {
@@ -1252,7 +1313,7 @@ class AgenticStore {
 		try {
 			execution =
 				permission === ToolPermissionDecision.DENY
-					? { content: 'Tool execution was denied by the user.', isError: true }
+					? { content: TOOL_DENIED_RESULT, isError: true }
 					: await this.dispatchTool(params);
 		} catch (error) {
 			if (isAbortError(error)) throw error;

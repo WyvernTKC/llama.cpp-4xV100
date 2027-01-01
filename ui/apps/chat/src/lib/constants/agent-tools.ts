@@ -66,6 +66,9 @@ export const AGENT_TOOLS = {
 	WAKEUP_STORAGE_KEY: `${STORAGE_APP_NAME}.wakeups`
 } as const;
 
+/** What the model reads when the user does not allow a call. */
+export const TOOL_DENIED_RESULT = 'Tool execution was denied by the user.';
+
 /** Handle of a message of the chat in the items of decide; a number after it counts back from the newest. */
 export const DECIDE_MESSAGE_REF_PREFIX = 'chat://';
 export const DECIDE_MESSAGE_REF_REGEX = new RegExp(
