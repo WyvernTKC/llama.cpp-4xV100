@@ -480,6 +480,10 @@ MTMD_API void                mtmd_audio_stream_free(mtmd_audio_stream * stream);
 // returns 0 on success, 1 if the stream has ended
 MTMD_API int32_t mtmd_audio_stream_push(mtmd_audio_stream * stream, const float * samples, size_t n_samples);
 
+// two-way conversation: the result of a tool call (MiniCPM-o), it goes in with the next unit of audio
+// returns 0 on success, 1 if the stream takes no tool results
+MTMD_API int32_t mtmd_audio_stream_push_tool_result(mtmd_audio_stream * stream, const char * call_id, const char * result);
+
 // pad the stream so that all pending rows can be produced
 // end = false: the stream stays open (use it on a pause, to get a partial transcript)
 // end = true:  no more push() is accepted

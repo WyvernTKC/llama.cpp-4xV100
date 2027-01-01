@@ -452,6 +452,10 @@ const char *    common_chat_format_name(common_chat_format format);
 common_chat_msg common_chat_parse(const common_chat_input & input, bool is_partial, const common_chat_parser_params & params);
 common_chat_msg common_chat_peg_parse(const common_peg_arena & src_parser, const common_chat_input & input, bool is_partial, const common_chat_parser_params & params);
 
+// tool calls of a two-way conversation with MiniCPM-o, they have another format than in its chat template
+// throws if the text holds anything else
+common_chat_msg common_chat_parse_minicpmo_duplex_calls(const std::vector<common_chat_tool> & tools, const std::string & text);
+
 struct common_chat_session_params {
     bool echo  = false; // include the assistant prefill in the output when continuing a message
     bool debug = false; // enable debug output for the PEG parser

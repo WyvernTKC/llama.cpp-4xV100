@@ -73,6 +73,6 @@ Inference on Linux or Mac
 
 - `/v1/chat/completions` takes `input_audio` content, `/v1/audio/transcriptions` transcribes a file
 - `/v1/audio/speech` and `/tts` read a text aloud, see [MiniCPM-o in the TTS docs](tts.md#minicpm-o) for the voices and options
-- `/v1/realtime` holds a voice conversation, by default a two-way one: the model listens all the time and decides by itself when to speak and when to stop. See [Full duplex](../../tools/server/README.md#full-duplex)
+- `/v1/realtime` holds a voice conversation, by default a two-way one: the model listens all the time and decides by itself when to speak and when to stop. It takes a system prompt and can call tools while it listens. See [Full duplex](../../tools/server/README.md#full-duplex)
 
 Not supported yet: images or video inside a two-way conversation.

@@ -5,6 +5,53 @@
 // - Tool calls: <function name="foo"><param name="bar">value</param></function>
 namespace {
 
+// one call of any of the tools
+common_peg_parser minicpm5_tool_call(common_chat_peg_builder & p, const json & tools) {
+    // CDATA lets a value carry characters that would otherwise close the tag (e.g.
+    // </param>); capture the inner text only, excluding the CDATA markers.
+    auto string_value = p.choice({
+        p.literal("<![CDATA[") + p.through(p.tool_arg_string_value(p.until("]]>")), "]]>") + p.tool_arg_close(p.literal("</param>")),
+        p.negate(p.literal("<![CDATA[")) + p.through(p.tool_arg_string_value(p.until("</param>")), p.tool_arg_close(p.literal("</param>")))
+    });
+
+    auto tool_choice = p.choice();
+    foreach_function(tools, [&](size_t tool_index, const json & tool) {
+        const auto &      function = tool.at("function");
+        const std::string name     = function.at("name");
+
+        std::vector<common_peg_parser> arg_rules;
+        foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
+            auto value_parser = p.eps();
+            if (prop.schema->may_be_string()) {
+                value_parser = string_value;
+            } else {
+                value_parser = p.tool_arg_json_value(
+                        p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema)
+                    ) + p.tool_arg_close(p.literal("</param>"));
+            }
+
+            arg_rules.push_back(p.tool_arg(
+                p.tool_arg_open(p.literal("<param name=\"") + p.tool_arg_name(p.literal(prop.name)) + p.literal("\">")) +
+                value_parser
+            ));
+        });
+
+        auto args = p.eps();
+        if (!arg_rules.empty()) {
+            args = p.zero_or_more(p.choice(arg_rules) + p.space());
+        }
+
+        auto tool_parser = p.tool(
+            p.tool_open(p.literal("<function name=\"") + p.tool_name(p.literal(name)) + p.literal("\">"))
+            << p.tool_args(args)
+            << p.tool_close(p.literal("</function>")));
+
+        tool_choice |= p.rule("tool-" + std::to_string(tool_index), tool_parser);
+    });
+
+    return tool_choice;
+}
+
 struct minicpm5_dialect final : common_chat_dialect {
     const char * name() const override { return "MiniCPM5"; }
 
@@ -71,47 +118,7 @@ common_chat_params minicpm5_dialect::init(
         }
 
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
-            // CDATA lets a value carry characters that would otherwise close the tag (e.g.
-            // </param>); capture the inner text only, excluding the CDATA markers.
-            auto string_value = p.choice({
-                p.literal("<![CDATA[") + p.through(p.tool_arg_string_value(p.until("]]>")), "]]>") + p.tool_arg_close(p.literal("</param>")),
-                p.negate(p.literal("<![CDATA[")) + p.through(p.tool_arg_string_value(p.until("</param>")), p.tool_arg_close(p.literal("</param>")))
-            });
-
-            auto tool_choice = p.choice();
-            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
-                const auto &      function = tool.at("function");
-                const std::string name     = function.at("name");
-
-                std::vector<common_peg_parser> arg_rules;
-                foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
-                    auto value_parser = p.eps();
-                    if (prop.schema->may_be_string()) {
-                        value_parser = string_value;
-                    } else {
-                        value_parser = p.tool_arg_json_value(
-                                p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema)
-                            ) + p.tool_arg_close(p.literal("</param>"));
-                    }
-
-                    arg_rules.push_back(p.tool_arg(
-                        p.tool_arg_open(p.literal("<param name=\"") + p.tool_arg_name(p.literal(prop.name)) + p.literal("\">")) +
-                        value_parser
-                    ));
-                });
-
-                auto args = p.eps();
-                if (!arg_rules.empty()) {
-                    args = p.zero_or_more(p.choice(arg_rules) + p.space());
-                }
-
-                auto tool_parser = p.tool(
-                    p.tool_open(p.literal("<function name=\"") + p.tool_name(p.literal(name)) + p.literal("\">"))
-                    << p.tool_args(args)
-                    << p.tool_close(p.literal("</function>")));
-
-                tool_choice |= p.rule("tool-" + std::to_string(tool_index), tool_parser);
-            });
+            auto tool_choice = minicpm5_tool_call(p, inputs.tools);
 
             auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
             auto tool_calls = p.trigger_rule("tool-call", p.repeat(tool_choice + p.space(), 1, max_calls));
@@ -149,4 +156,20 @@ std::unique_ptr<common_chat_dialect> common_chat_dialect_minicpm5(const common_c
         return std::make_unique<minicpm5_dialect>();
     }
     return nullptr;
+}
+
+common_chat_msg common_chat_parse_minicpmo_duplex_calls(const std::vector<common_chat_tool> & tools, const std::string & text) {
+    const auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+        return p.space() + p.repeat(minicpm5_tool_call(p, common_chat_tools_to_json_oaicompat(tools)) + p.space(), 1, -1) + p.end();
+    });
+    // not lenient as common_chat_peg_parse(): a call that is cut must not run
+    common_peg_parse_context ctx(text, COMMON_PEG_PARSE_FLAG_COMPLETE);
+    const auto result = parser.parse(ctx);
+    if (!result.success()) {
+        throw std::runtime_error("invalid tool call: " + text);
+    }
+    common_chat_msg msg;
+    msg.role = "assistant";
+    common_chat_peg_mapper(msg).from_ast(ctx.ast, result);
+    return msg;
 }

@@ -143,6 +143,10 @@ public:
     virtual bool uses_sampled() const { return true; }
     // see mtmd_helper_gen_audio_sample()
     virtual llama_token sample() { return LLAMA_TOKEN_NULL; }
+    // mtmd_helper_gen_audio_inp::tools
+    virtual bool supports_tools() const { return false; }
+    // see mtmd_helper_gen_audio_is_silent()
+    virtual bool is_silent(const char ** tool_call) const { *tool_call = nullptr; return false; }
 
     std::vector<llama_logit_bias> logit_bias; // see mtmd_helper_gen_audio_get_logit_bias()
 
@@ -6528,9 +6532,9 @@ protected:
         return ok;
     }
 
-    bool add_text(const std::string & s) {
+    bool add_text(const std::string & s, bool parse_special = true) {
         std::vector<llama_token> ids(s.size() + 16);
-        const int n = llama_tokenize(vocab, s.c_str(), (int32_t) s.size(), ids.data(), (int32_t) ids.size(), false, true);
+        const int n = llama_tokenize(vocab, s.c_str(), (int32_t) s.size(), ids.data(), (int32_t) ids.size(), false, parse_special);
         if (n < 0) {
             LOG_ERR("mtmd_helper_gen_audio: tokenization failed\n");
             return false;
@@ -7058,8 +7062,10 @@ private:
 // makes the audio codes, a flow matching model and a vocoder turn them into 24 kHz speech in the voice of a clip.
 // Reading a text: the text is the reply, it is not sampled. A chat reply (n_past > 0): the caller samples it.
 // Two-way conversation (duplex): the caller decodes the rows of an audio stream, 1 s units; sample() is the decision to
-//   listen or to speak and the text, step_gen() collects it and speaks at the end of a unit.
-// ref: cap_simplex.py, cap_duplex.py, utils.py (openbmb/MiniCPM-o-5_5)
+//   listen or to speak and the text, step_gen() collects it and speaks at the end of the spoken part of a unit.
+//   Then comes a silent part: nothing, or tool calls. A long call takes several units.
+//   This is the format for tools, used without tools too: in the other one the model often speaks before it is asked something.
+// ref: cap_simplex.py, cap_fc_duplex.py, fc_protocol.py, utils.py (openbmb/MiniCPM-o-5_5)
 class minicpmo_gen_audio_pipeline : public dialog_gen_audio_pipeline {
 public:
     using dialog_gen_audio_pipeline::dialog_gen_audio_pipeline;
@@ -7084,7 +7090,12 @@ public:
         unit_token  = LLAMA_TOKEN_NULL;
         turn_ended  = true;
         cut         = false;
-        history.clear();
+        silent      = false;
+        was_silent  = false;
+        silent_step = 0;
+        in_call     = false;
+        call_done   = false;
+        eos_owed    = false;
         if (gen_state) {
             mtmd_gen_state_reset(gen_state.get());
         }
@@ -7100,6 +7111,9 @@ public:
         pos  = inp->n_past;
         mode = inp->duplex ? MODE_DUPLEX : inp->n_past == 0 ? MODE_READ : inp->out_mode == MTMD_HELPER_GEN_AUDIO_OUT_TEXT ? MODE_TEXT : MODE_REPLY;
 
+        if (mode == MODE_DUPLEX && !find_duplex_tokens()) {
+            return 1;
+        }
         if (mode != MODE_TEXT && !set_voice(inp->speaker_ref, inp->seed)) {
             return 1;
         }
@@ -7125,9 +7139,10 @@ public:
                 } break;
             case MODE_DUPLEX:
                 {
-                    ok = add_text("<|im_start|>system\n" + (prompt.empty() ? std::string(duplex_system) : prompt) + "\n<|audio_start|>");
+                    ok = add_text("<|im_start|>system\n" + std::string(duplex_system) + "<|audio_start|>");
                     add_embd(voice_rows);
-                    ok = ok && add_text("<|audio_end|><|im_end|>");
+                    const std::string tools = inp->tools ? duplex_tools + std::string(inp->tools) + duplex_tools_end : duplex_no_tools;
+                    ok = ok && add_text("<|audio_end|>") && add_text((prompt.empty() ? duplex_task : prompt) + tools, false) && add_text("<|im_end|>");
                 } break;
             case MODE_REPLY:
                 {
@@ -7146,7 +7161,6 @@ public:
         temp     = inp->temp;
         out_type = inp->out_type;
         stream   = inp->stream;
-        rng.seed(inp->seed == UINT32_MAX ? std::random_device{}() : inp->seed);
         return 0;
     }
 
@@ -7206,6 +7220,9 @@ public:
         if (mode != MODE_DUPLEX) {
             return LLAMA_TOKEN_NULL;
         }
+        if (silent) {
+            return sample_silent();
+        }
         if (cut) {
             return turn_ended ? tok_chunk_eos : unit_step == 0 ? tok_speak : tok_turn_eos;
         }
@@ -7214,55 +7231,21 @@ public:
             const float p_speak = 1.0f / (1.0f + std::exp(logits[tok_listen] - logits[tok_speak]));
             return !turn_ended || p_speak > speak_threshold ? tok_speak : tok_listen;
         }
-        if (unit_step == max_unit_steps - 1) {
+        // the steps of the spoken slot in ProtocolFsm
+        if (turn_ended || unit_token == tok_tts_pad || unit_step == max_unit_steps) {
             return tok_chunk_eos;
         }
-        cand.assign(logits, logits + llama_vocab_n_tokens(vocab));
-        for (llama_token t : tok_masked) {
-            cand[(size_t) t] = -INFINITY;
+        if (unit_step > 1) {
+            return most_likely({ tok_turn_eos, tok_chunk_eos }, true);
         }
-        const float max = *std::max_element(cand.begin(), cand.end());
-        std::uniform_real_distribution<double> uniform(0.0, 1.0);
+        return turn_was_open ? most_likely({ tok_turn_eos, tok_tts_pad }, true) : most_likely({ tok_turn_eos }, true);
+    }
 
-        // the end of the unit comes from the plain probabilities
-        double sum = 0.0;
-        for (float v : cand) {
-            sum += std::exp(v - max);
-        }
-        if (uniform(rng) * sum < std::exp(cand[(size_t) tok_chunk_eos] - max)) {
-            return tok_chunk_eos;
-        }
-        cand[(size_t) tok_chunk_eos] = -INFINITY;
-        cand[(size_t) tok_tts_pad]   = -INFINITY;
+    bool supports_tools() const override { return true; }
 
-        const size_t first = history.size() > (size_t) penalty_last_n ? history.size() - penalty_last_n : 0;
-        for (llama_token t : std::set<llama_token>(history.begin() + first, history.end())) {
-            float & v = cand[(size_t) t];
-            v = v > 0.0f ? v / text_penalty : v * text_penalty;
-        }
-
-        std::vector<llama_token> idx(cand.size());
-        std::iota(idx.begin(), idx.end(), 0);
-        std::partial_sort(idx.begin(), idx.begin() + text_top_k, idx.end(), [&](llama_token a, llama_token b) { return cand[(size_t) a] > cand[(size_t) b]; });
-        std::vector<double> prob;
-        sum = 0.0;
-        for (int i = 0; i < text_top_k; i++) {
-            prob.push_back(std::exp((cand[(size_t) idx[i]] - cand[(size_t) idx[0]]) / text_temp));
-            sum += prob.back();
-        }
-        size_t n_keep = 0;
-        double cum    = 0.0;
-        while (n_keep < prob.size() && cum <= text_top_p * sum) {
-            cum += prob[n_keep++];
-        }
-        double r = uniform(rng) * cum;
-        for (size_t i = 0; i < n_keep; i++) {
-            r -= prob[i];
-            if (r <= 0.0) {
-                return idx[i];
-            }
-        }
-        return idx[n_keep - 1];
+    bool is_silent(const char ** tool_call) const override {
+        *tool_call = call_done ? call.c_str() : nullptr;
+        return was_silent;
     }
 
 private:
@@ -7270,19 +7253,40 @@ private:
     static constexpr const char * read_system     = "\xe6\xa8\xa1\xe4\xbb\xbf\xe9\x9f\xb3\xe9\xa2\x91\xe6\xa0\xb7\xe6\x9c\xac\xe7\x9a\x84\xe9\x9f\xb3\xe8\x89\xb2\xe5\xb9\xb6\xe7\x94\x9f\xe6\x88\x90\xe6\x96\xb0\xe7\x9a\x84\xe5\x86\x85\xe5\xae\xb9\xe3\x80\x82";
     static constexpr const char * read_system_end = "\xe8\xaf\xb7\xe7\x94\xa8\xe8\xbf\x99\xe7\xa7\x8d\xe5\xa3\xb0\xe9\x9f\xb3\xe9\xa3\x8e\xe6\xa0\xbc\xe6\x9d\xa5\xe4\xb8\xba\xe7\x94\xa8\xe6\x88\xb7\xe6\x8f\x90\xe4\xbe\x9b\xe5\xb8\xae\xe5\x8a\xa9\xe3\x80\x82 \xe7\x9b\xb4\xe6\x8e\xa5\xe4\xbd\x9c\xe7\xad\x94\xef\xbc\x8c\xe4\xb8\x8d\xe8\xa6\x81\xe6\x9c\x89\xe5\x86\x97\xe4\xbd\x99\xe5\x86\x85\xe5\xae\xb9";
     static constexpr const char * read_prefix     = "\xe8\xaf\xb7\xe6\x9c\x97\xe8\xaf\xbb\xe4\xbb\xa5\xe4\xb8\x8b\xe5\x86\x85\xe5\xae\xb9\xe3\x80\x82 ";
-    static constexpr const char * duplex_system   = "Streaming Omni Conversation.";
+    static constexpr const char * duplex_system   =
+        "You are operating in duplex Agent mode. The timeline is organized into units of approximately one second. "
+        "In the user_audio_slot, you receive the user's speech for the current unit. "
+        "When you need to speak, make a speak decision in the ai_spoken_slot and generate the text to be spoken during the current unit; otherwise, make a listen decision. "
+        "In the ai_non_spoken_slot, you may generate tool_call content, but you must not generate think content; if no additional action is needed, generate no_action. "
+        "In the input_event_slot, you receive tool results or other independent event information. "
+        "Unless there are other special requirements, you must follow these interaction principles: you should not speak while the user is speaking. "
+        "You should begin replying to the user in the unit where the user finishes expressing their intent. "
+        "If the user's intent can be answered without any tool call, you should only generate the text to be spoken in the ai_spoken_slot. "
+        "If the user's request requires a tool call to fulfill, then in that same unit you should begin generating a short filler sentence in the ai_spoken_slot to acknowledge the task, and at the same time begin generating the tool call content in the ai_non_spoken_slot of that unit. "
+        "Speak using the voice in the following audio.";
+    static constexpr const char * duplex_tools     = "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+    static constexpr const char * duplex_tools_end =
+        "\n</tools>\n\n"
+        "Tool usage guidelines:\n"
+        "- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n"
+        "- When calling a function, return an XML object within <function ... </function> using:\n"
+        "<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n"
+        "- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>";
+    static constexpr const char * duplex_task      = "You are a helpful assistant.";
+    // not of the model card: without it, the model often only announces a longer answer and waits for a tool that is not there,
+    //   and it makes up the weather
+    static constexpr const char * duplex_no_tools  =
+        " You have no access to live information such as the weather, the time, the news or emails, and you say so when asked for it."
+        " Nothing else has to be looked up: you know the answer yourself and say it in full right away.";
     static constexpr size_t n_piece = 10; // text tokens that the speech LM reads at a time
     static constexpr size_t n_ahead = 60; // reading: text tokens that the text model reads at a time, the first ones together with the prompt;
                                           //   mtmd_caps::gen_audio_n_outputs depends on it
 
-    // two-way conversation, _default_duplex_params of cap_duplex.py
-    static constexpr int   max_unit_steps  = 20;
-    static constexpr float speak_threshold = 0.3f;
-    static constexpr float text_temp       = 0.7f;
-    static constexpr int   text_top_k      = 100;
-    static constexpr float text_top_p      = 0.8f;
-    static constexpr float text_penalty    = 1.05f;
-    static constexpr int   penalty_last_n  = 512;
+    // two-way conversation; a unit has time for more than the 25 silent tokens of the model card, so a long call does not wait
+    //   for the next ones
+    static constexpr float speak_threshold  = 0.3f;
+    static constexpr int   max_unit_steps   = 24;
+    static constexpr int   max_silent_steps = 128;
 
     enum mode_type { MODE_READ, MODE_REPLY, MODE_TEXT, MODE_DUPLEX };
 
@@ -7305,16 +7309,90 @@ private:
         tok_chunk_tts_eos = find("<|chunk_tts_eos|>");
         tok_turn_eos      = find("<|turn_eos|>");
         tok_tool_call     = find_special_token(vocab, "<tool_call>");
-        tok_masked = { tok_listen, tok_speak };
-        for (const char * piece : { "<user_video_slot>", "</user_video_slot>", "<user_audio_slot>", "</user_audio_slot>", "<ai_spoken_slot>", "</ai_spoken_slot>" }) {
-            tok_masked.push_back(find(piece));
-        }
         if (!ok) {
             LOG_ERR("mtmd_helper_gen_audio: missing MiniCPM-o speech tokens in vocab\n");
             return false;
         }
         tok_tts_bos = bos;
         return true;
+    }
+
+    bool find_duplex_tokens() {
+        tok_tool_call_end = find_special_token(vocab, "</tool_call>");
+        tok_no_action     = find_special_token(vocab, "<|no_action|>");
+        tok_silent_eos    = find_special_token(vocab, "<|non_spoken_eos|>");
+        tok_silent_budget = find_special_token(vocab, "<|non_spoken_budget_reached|>");
+        for (llama_token t : { tok_tool_call, tok_tool_call_end, tok_no_action, tok_silent_eos, tok_silent_budget }) {
+            if (t == LLAMA_TOKEN_NULL) {
+                LOG_ERR("mtmd_helper_gen_audio: missing MiniCPM-o two-way tokens in vocab\n");
+                return false;
+            }
+        }
+        if (is_text.empty()) {
+            const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+            for (llama_token t = 0; t < n_vocab; t++) {
+                const int attr = llama_vocab_get_attr(vocab, t);
+                is_text.push_back(!(attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_UNUSED)));
+            }
+        }
+        return true;
+    }
+
+    // the most likely of the given special tokens and, if asked, of all text tokens
+    llama_token most_likely(std::initializer_list<llama_token> special, bool text_too) const {
+        const float * logits = llama_get_logits_ith(lctx, -1);
+        llama_token best = LLAMA_TOKEN_NULL;
+        const auto add = [&](llama_token t) {
+            if (best == LLAMA_TOKEN_NULL || logits[t] > logits[best]) {
+                best = t;
+            }
+        };
+        for (llama_token t : special) {
+            add(t);
+        }
+        for (size_t t = 0; text_too && t < is_text.size(); t++) {
+            if (is_text[t]) {
+                add((llama_token) t);
+            }
+        }
+        return best;
+    }
+
+    // the steps of the non-spoken slot in ProtocolFsm; the system turn allows no thoughts
+    llama_token sample_silent() const {
+        if (silent_step == max_silent_steps) {
+            return tok_silent_budget;
+        }
+        if (in_call) {
+            return call_tokens.empty() ? most_likely({}, true) : most_likely({ tok_tool_call_end }, true);
+        }
+        return most_likely({ silent_step == 0 && !eos_owed ? tok_no_action : tok_silent_eos, tok_tool_call }, false);
+    }
+
+    void silent_token(llama_token sampled) {
+        if (sampled == tok_no_action || sampled == tok_silent_eos || sampled == tok_silent_budget) {
+            eos_owed    = sampled == tok_silent_budget && !in_call;
+            silent      = false;
+            silent_step = 0;
+            return;
+        }
+        silent_step++;
+        if (sampled == tok_tool_call) {
+            in_call = true;
+            call_tokens.clear();
+        } else if (sampled == tok_tool_call_end) {
+            in_call   = false;
+            call_done = true;
+            call.resize(call_tokens.size() * 16 + 16);
+            int32_t n = llama_detokenize(vocab, call_tokens.data(), (int32_t) call_tokens.size(), &call[0], (int32_t) call.size(), false, true);
+            if (n < 0) {
+                call.resize((size_t) -n);
+                n = llama_detokenize(vocab, call_tokens.data(), (int32_t) call_tokens.size(), &call[0], (int32_t) call.size(), false, true);
+            }
+            call.resize((size_t) std::max(n, 0));
+        } else {
+            call_tokens.push_back(sampled);
+        }
     }
 
     // clip: null for the first voice of the model
@@ -7490,25 +7568,32 @@ private:
     // sampled comes from the row of the token before it, h_state is the hidden state of that row
     // stop: the model is done with its turn
     bool duplex_step(llama_token sampled, const float * h_state, bool & stop) {
+        was_silent = silent;
+        call_done  = false;
+        if (silent) {
+            silent_token(sampled);
+            return true;
+        }
         if (unit_token != LLAMA_TOKEN_NULL) {
             piece_tokens.push_back(unit_token);
             piece_hidden.insert(piece_hidden.end(), h_state, h_state + n_embd);
             unit_token = LLAMA_TOKEN_NULL;
         }
         if (sampled != tok_listen && sampled != tok_chunk_eos && sampled != tok_chunk_tts_eos) {
+            if (unit_step == 0) {
+                turn_was_open = !turn_ended;
+            }
             turn_ended = sampled == tok_turn_eos;
             if (unit_step > 0) {
                 unit_token = sampled;
-                if (!llama_vocab_is_control(vocab, sampled)) {
-                    history.push_back(sampled);
-                }
             }
             unit_step++;
             return true;
         }
 
-        // the end of the unit
+        // the end of the spoken part of the unit
         unit_step = 0;
+        silent    = true;
         if (sampled == tok_listen) {
             return true;
         }
@@ -7534,7 +7619,11 @@ private:
     llama_token tok_chunk_tts_eos = LLAMA_TOKEN_NULL;
     llama_token tok_turn_eos      = LLAMA_TOKEN_NULL;
     llama_token tok_tool_call     = LLAMA_TOKEN_NULL;
-    std::vector<llama_token> tok_masked; // not inside a unit
+    llama_token tok_tool_call_end = LLAMA_TOKEN_NULL;
+    llama_token tok_no_action     = LLAMA_TOKEN_NULL;
+    llama_token tok_silent_eos    = LLAMA_TOKEN_NULL;
+    llama_token tok_silent_budget = LLAMA_TOKEN_NULL;
+    std::vector<bool> is_text; // per token, false for the special ones
 
     mode_type mode     = MODE_READ;
     bool      speaking = false; // the piece of text has more speech
@@ -7554,13 +7643,19 @@ private:
     float              temp = -1.0f;
 
     // two-way conversation
-    std::mt19937 rng;
-    int          unit_step   = 0;    // tokens sampled in the unit
-    llama_token  unit_token  = LLAMA_TOKEN_NULL; // the last text token, without its hidden state yet
-    bool         turn_ended  = true;
-    bool         cut         = false; // the caller stops the turn
-    std::vector<llama_token> history; // text of the conversation, for the penalty
-    std::vector<float>       cand;
+    int          unit_step     = 0;     // tokens sampled in the spoken part of the unit
+    llama_token  unit_token    = LLAMA_TOKEN_NULL; // the last text token, without its hidden state yet
+    bool         turn_ended    = true;
+    bool         cut           = false; // the caller stops the turn
+    bool         turn_was_open = false; // the unit goes on with a turn
+    bool         silent        = false; // the next token is not spoken
+    bool         was_silent    = false; // the last one was not
+    int          silent_step   = 0;     // tokens of the silent part of the unit
+    bool         in_call       = false; // a call is being written, also over several units
+    bool         call_done     = false; // the last token completed call
+    bool         eos_owed      = false; // the last silent part was cut right after a call
+    std::vector<llama_token> call_tokens;
+    std::string              call;
 };
 
 // Moshi family (e.g. Hibiki): full duplex, the caller drives the backbone with the rows of an audio stream (mtmd_audio_stream)
@@ -8502,6 +8597,10 @@ int32_t mtmd_helper_gen_audio_set_input(mtmd_helper_gen_audio * ctx, const mtmd_
         LOG_ERR("mtmd_helper_gen_audio: the pipeline cannot continue a sequence\n");
         return 1;
     }
+    if (inp->tools && !ctx->pipeline->supports_tools()) {
+        LOG_ERR("mtmd_helper_gen_audio: the model does not call tools while it speaks\n");
+        return 2;
+    }
     if (!std::isfinite(inp->speed) || inp->speed <= 0.0f || !std::isfinite(inp->loudness) || inp->loudness > 0.0f) {
         LOG_ERR("mtmd_helper_gen_audio: speed must be > 0 and loudness < 0 LUFS (0 = model default)\n");
         return 2;
@@ -8556,6 +8655,11 @@ bool mtmd_helper_gen_audio_uses_sampled(const mtmd_helper_gen_audio * ctx) {
 
 llama_token mtmd_helper_gen_audio_sample(mtmd_helper_gen_audio * ctx) {
     return ctx->pipeline ? ctx->pipeline->sample() : LLAMA_TOKEN_NULL;
+}
+
+bool mtmd_helper_gen_audio_is_silent(const mtmd_helper_gen_audio * ctx, const char ** tool_call) {
+    *tool_call = nullptr;
+    return ctx->pipeline && ctx->pipeline->is_silent(tool_call);
 }
 
 const llama_logit_bias * mtmd_helper_gen_audio_get_logit_bias(mtmd_helper_gen_audio * ctx, size_t * n_bias) {

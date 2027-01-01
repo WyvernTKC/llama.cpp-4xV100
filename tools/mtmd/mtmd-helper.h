@@ -329,8 +329,10 @@ struct mtmd_helper_gen_audio_inp {
     enum mtmd_helper_gen_audio_out_mode out_mode; // n_past > 0 only (default: auto)
 
     // two-way conversation: the caller decodes the rows of an audio stream (see mtmd_audio_stream_params::duplex)
-    // MiniCPM-o: step_prompt() decodes the system turn first, prompt replaces its text (can be empty)
+    // MiniCPM-o: step_prompt() decodes the system turn first, prompt is the system prompt (can be empty)
     bool duplex;
+    // optional, can be NULL: JSON array of the tools the model can call in a two-way conversation, in the OpenAI chat format
+    const char * tools;
 
     mtmd_bitmap * speaker_ref; // optional, can be NULL: audio to clone, or a voice bitmap
     const char * speaker_ref_text; // optional, can be NULL: transcript of speaker_ref, for models that use it to clone the voice (e.g. Fish S2, Qwen3-TTS)
@@ -407,6 +409,10 @@ MTMD_API bool mtmd_helper_gen_audio_uses_sampled(const mtmd_helper_gen_audio * c
 // LLAMA_TOKEN_NULL if the model has none, the caller then samples by itself
 MTMD_API llama_token mtmd_helper_gen_audio_sample(mtmd_helper_gen_audio * ctx);
 
+// two-way conversation: true if the token of the last step_gen() is not part of the spoken reply
+// tool_call is the text of the call that the token completes, NULL if none, valid until the next step_gen()
+MTMD_API bool mtmd_helper_gen_audio_is_silent(const mtmd_helper_gen_audio * ctx, const char ** tool_call);
+
 // bias for the text tokens the caller samples (e.g. no switch to audio in a text-only response), n_bias is set to its size
 MTMD_API const llama_logit_bias * mtmd_helper_gen_audio_get_logit_bias(mtmd_helper_gen_audio * ctx, size_t * n_bias);
 
@@ -470,6 +476,7 @@ struct gen_audio {
         mtmd_helper_gen_audio_inp data = mtmd_helper_gen_audio_inp_default();
         std::string prompt_str;
         std::string lang_str;
+        std::string tools_str;
         std::string speaker_ref_text_str;
         mtmd::bitmap_ptr speaker_ref_ptr;
 
@@ -481,6 +488,7 @@ struct gen_audio {
 
         void set_prompt     (std::string p)        { prompt_str = std::move(p); }
         void set_lang       (std::string l)        { lang_str   = std::move(l); }
+        void set_tools      (std::string t)        { tools_str  = std::move(t); }
         void set_speaker_ref(mtmd::bitmap_ptr bmp) { speaker_ref_ptr = std::move(bmp); }
         void set_speaker_ref_text(std::string t)   { speaker_ref_text_str = std::move(t); }
 
@@ -489,6 +497,7 @@ struct gen_audio {
             data.prompt      = prompt_str.c_str();
             data.prompt_len  = prompt_str.size();
             data.lang        = lang_str.empty() ? nullptr : lang_str.c_str();
+            data.tools       = tools_str.empty() ? nullptr : tools_str.c_str();
             data.speaker_ref = speaker_ref_ptr.get();
             data.speaker_ref_text = speaker_ref_text_str.empty() ? nullptr : speaker_ref_text_str.c_str();
             return &data;
@@ -527,6 +536,10 @@ struct gen_audio {
     }
     llama_token sample() {
         return mtmd_helper_gen_audio_sample(ctx.get());
+    }
+
+    bool is_silent(const char ** tool_call) const {
+        return mtmd_helper_gen_audio_is_silent(ctx.get(), tool_call);
     }
     std::vector<llama_logit_bias> logit_bias() {
         size_t n = 0;

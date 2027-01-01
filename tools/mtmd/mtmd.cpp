@@ -6958,6 +6958,9 @@ struct mtmd_audio_stream {
     virtual int32_t flush(bool end) = 0;
     virtual int32_t step(llama_token last_token) = 0;
 
+    // see mtmd_audio_stream_push_tool_result()
+    virtual bool push_tool_result(const std::string & /*call_id*/, const std::string & /*result*/) { return false; }
+
     void add_silence(int64_t n) {
         buf.insert(buf.end(), n, 0.0f);
         n_samples += n;
@@ -7149,7 +7152,7 @@ struct mtmd_audio_stream_vibevoice_asr : mtmd_audio_stream {
 };
 
 // MiniCPM-o: chunks of 1 s, the encoder keeps the keys and values of the chunks before
-// a chat turn has the audio markers around each chunk; for a two-way conversation see cap_duplex.py
+// a chat turn has the audio markers around each chunk; for a two-way conversation see cap_fc_duplex.py
 struct mtmd_audio_stream_minicpmo : mtmd_audio_stream {
     // the first chunk starts with silence, so that the frames of context after it are complete (FIRST_CHUNK_MS)
     static constexpr int64_t n_chunk     = 16000;
@@ -7171,9 +7174,15 @@ struct mtmd_audio_stream_minicpmo : mtmd_audio_stream {
     std::vector<float> beg_rows;
     std::vector<float> end_rows;
     std::vector<float> tok_embd;
-    std::vector<llama_token> tok_end;   // they end the reply of a unit
-    std::vector<llama_token> tok_close; // </ai_spoken_slot></unit>
-    std::vector<float> closing_rows;   // the end of the last unit, it goes in with the next one
+    // the parts of a unit that the model writes: the reply, then tool calls
+    struct slot {
+        std::vector<llama_token> tok_end;   // they end the slot
+        std::vector<llama_token> tok_close; // what follows, up to the next slot or the end of the unit
+    };
+    std::vector<slot> slots;
+    size_t cur_slot = 0;
+    std::vector<llama_token> tok_events; // tool results for the next unit
+    std::vector<float> closing_rows;     // the end of the last unit, it goes in with the next one
     bool in_unit = false;
 
     ~mtmd_audio_stream_minicpmo() override {
@@ -7183,8 +7192,10 @@ struct mtmd_audio_stream_minicpmo : mtmd_audio_stream {
     bool    init(const mtmd_audio_stream_params & params) override;
     int32_t flush(bool end) override;
     int32_t step(llama_token last_token) override;
+    bool    push_tool_result(const std::string & call_id, const std::string & result) override;
 
     bool    add_tokens(const std::vector<llama_token> & tokens);
+    bool    add_events();
     bool    encode(size_t n, int64_t n_core);
     bool    next_chunk();
 };
@@ -7253,6 +7264,10 @@ int32_t mtmd_audio_stream_push(mtmd_audio_stream * s, const float * samples, siz
     s->buf.insert(s->buf.end(), samples, samples + n_samples);
     s->n_samples += n_samples;
     return 0;
+}
+
+int32_t mtmd_audio_stream_push_tool_result(mtmd_audio_stream * s, const char * call_id, const char * result) {
+    return !s->ended && s->push_tool_result(call_id, result) ? 0 : 1;
 }
 
 int32_t mtmd_audio_stream_flush(mtmd_audio_stream * s, bool end) {
@@ -7896,15 +7911,25 @@ bool mtmd_audio_stream_minicpmo::init(const mtmd_audio_stream_params & params) {
     }
 
     const llama_vocab * vocab = llama_model_get_vocab(ctx->text_model);
-    for (const char * piece : { "<|listen|>", "<|chunk_eos|>", "<|chunk_tts_eos|>", "</ai_spoken_slot>", "</unit>" }) {
-        llama_token tok[2];
-        if (llama_tokenize(vocab, piece, (int32_t) strlen(piece), tok, 2, false, true) != 1) {
-            LOG_ERR("%s: the vocab lacks the token %s\n", __func__, piece);
-            return false;
+    bool ok = true;
+    const auto find = [&](std::initializer_list<const char *> names) {
+        std::vector<llama_token> res;
+        for (const char * piece : names) {
+            llama_token tok[2];
+            if (llama_tokenize(vocab, piece, (int32_t) strlen(piece), tok, 2, false, true) != 1) {
+                LOG_ERR("%s: the vocab lacks the token %s\n", "mtmd_audio_stream_minicpmo", piece);
+                ok = false;
+                break;
+            }
+            res.push_back(tok[0]);
         }
-        (piece[1] == '|' ? tok_end : tok_close).push_back(tok[0]);
-    }
-    return mtmd_audio_stream_marker_rows(ctx, "<unit><user_audio_slot>", beg_rows) &&
+        return res;
+    };
+    slots = {
+        { find({ "<|listen|>", "<|chunk_eos|>", "<|chunk_tts_eos|>" }),                            find({ "</ai_spoken_slot>", "<ai_non_spoken_slot>" }) },
+        { find({ "<|no_action|>", "<|non_spoken_eos|>", "<|non_spoken_budget_reached|>" }), find({ "</ai_non_spoken_slot>", "</unit>" }) },
+    };
+    return ok && mtmd_audio_stream_marker_rows(ctx, "<unit><user_audio_slot>", beg_rows) &&
            mtmd_audio_stream_marker_rows(ctx, "</user_audio_slot><ai_spoken_slot>", end_rows);
 }
 
@@ -8031,6 +8056,39 @@ int32_t mtmd_audio_stream_minicpmo::flush(bool end) {
     return 0;
 }
 
+bool mtmd_audio_stream_minicpmo::push_tool_result(const std::string & call_id, const std::string & result) {
+    if (!duplex) {
+        return false;
+    }
+    // only the markers are special tokens, the result can hold any text
+    const llama_vocab * vocab = llama_model_get_vocab(ctx->text_model);
+    const auto add = [&](const std::string & text, bool parse_special) {
+        const auto toks = mtmd_tokenizer::mtmd_tokenize_text_internal(vocab, text, false, parse_special);
+        tok_events.insert(tok_events.end(), toks.begin(), toks.end());
+    };
+    add("<tool_response_event><tool_call_id>", true);
+    add(call_id, false);
+    add("</tool_call_id><tool_response>", true);
+    add(result, false);
+    add("</tool_response></tool_response_event>", true);
+    return true;
+}
+
+// the tool results go between the audio and the reply
+bool mtmd_audio_stream_minicpmo::add_events() {
+    if (tok_events.empty()) {
+        return true;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(ctx->text_model);
+    const std::vector<float> reply(out.end() - n_embd, out.end()); // <ai_spoken_slot>
+    out.resize(out.size() - n_embd);
+    const bool ok = add_tokens(mtmd_tokenizer::mtmd_tokenize_text_internal(vocab, "<input_event_slot>", false, true)) && add_tokens(tok_events) &&
+                    add_tokens(mtmd_tokenizer::mtmd_tokenize_text_internal(vocab, "</input_event_slot>", false, true));
+    out.insert(out.end(), reply.begin(), reply.end());
+    tok_events.clear();
+    return ok;
+}
+
 bool mtmd_audio_stream_minicpmo::add_tokens(const std::vector<llama_token> & tokens) {
     if (tokens.empty()) {
         return true;
@@ -8052,14 +8110,19 @@ int32_t mtmd_audio_stream_minicpmo::step(llama_token last_token) {
                 LOG_ERR("%s: the token sampled from the previous row is required\n", __func__);
                 return -2;
             }
-            if (std::find(tok_end.begin(), tok_end.end(), last_token) == tok_end.end()) {
-                n_rows++;
-                return add_tokens({ last_token }) ? 1 : -2;
-            }
-            in_unit = false;
-            if (!add_tokens({ last_token }) || !add_tokens(tok_close)) {
+            const slot & cur = slots[cur_slot];
+            const bool   end = std::find(cur.tok_end.begin(), cur.tok_end.end(), last_token) != cur.tok_end.end();
+            if (!add_tokens({ last_token }) || (end && !add_tokens(cur.tok_close))) {
                 return -2;
             }
+            cur_slot += end;
+            if (cur_slot < slots.size()) {
+                const int32_t n_out = (int32_t) (out.size() / n_embd);
+                n_rows += n_out;
+                return n_out;
+            }
+            cur_slot = 0;
+            in_unit  = false;
             closing_rows.swap(out);
             out.clear();
         }
@@ -8067,7 +8130,7 @@ int32_t mtmd_audio_stream_minicpmo::step(llama_token last_token) {
             return ended ? -1 : 0;
         }
         out = closing_rows;
-        if (!next_chunk()) {
+        if (!next_chunk() || !add_events()) {
             return -2;
         }
         in_unit = true;

@@ -1729,7 +1729,7 @@ Models that answer after the audio, like LFM3-Audio, LFM3-Omni and MiniCPM-o, ho
 - `session.update`: `type`, `audio.input.format.rate` (8000 to 192000 Hz), `instructions` (the system prompt, before the first audio or message), `output_modalities`, `max_output_tokens` (an integer or `"inf"`, the default), `tools` (functions with `name`, `description` and `parameters`, before the first audio or message) and `tool_choice` (`"auto"`, the default, `"none"` or `"required"`)
 - `input_audio_buffer.append`: `audio` holds base64 PCM16 samples
 - `input_audio_buffer.commit`: ends the audio of the user turn, in a transcription session the transcript follows
-- `conversation.item.create`: a user message with `input_text` content, or a `function_call_output` with the `call_id` and `output` of a tool call of the last response
+- `conversation.item.create`: a user message with `input_text` content, or a `function_call_output` with the `call_id` and `output` of a tool call of the last response (in a two-way conversation: of any call without a result)
 - `response.create`: ends the user turn and generates the response, `response.output_modalities`, `response.max_output_tokens` and `response.tool_choice` override the session
 - `response.cancel`: stops the response being generated
 
@@ -1758,10 +1758,12 @@ MiniCPM-o holds a two-way conversation: it listens all the time, and for every s
 
 - `audio.input.turn_detection` of the session is `{"type": "semantic_vad"}` for a two-way conversation (the default). `null` selects a [conversation in turns](#realtime-conversation) instead, it can be changed before the first audio
 - Each turn of the model is a response of its own, from `response.created` to `response.done`. Its audio comes in pieces of up to 1 s, the text just before the audio that speaks it
-- `instructions` replaces the system prompt (`Streaming Omni Conversation.`), `audio.output.voice` picks one of the voices of the model
+- `instructions` is the system prompt (`You are a helpful assistant.` if it is empty), `audio.output.voice` picks one of the voices of the model
+- `tools` are called while the model listens. A call arrives as a `function_call` item, in the open response or in a response of its own. The client runs it and sends the result as a `function_call_output` item, without `response.create`: the model reads it with the next second of audio and answers by itself. The conversation goes on in the meantime, and results can come in any order. `tool_choice` `"required"` works as `"auto"`, and `conversation.item.create` takes nothing but tool results
 - `response.cancel` ends the turn. The model hears no reason for it, so it can take up its thread again when the user stays silent
-- The text is sampled with the settings of the reference, the server sampling options have no effect on it, and tools are not used
-- The conversation ends with an error when the context is full. A second of audio takes 17 to 37 tokens, so 32768 tokens last for at least 14 minutes
+- Without tools the model is also told that it has no live information, like the weather or the time, so that it does not make it up
+- The text is always the most likely one, the server sampling options have no effect on it
+- The conversation ends with an error when the context is full. A second of audio takes 20 to 45 tokens, so 32768 tokens last for at least 11 minutes, a bit less with many tools or tool calls
 
 ### POST `/v1/audio/speech`: OpenAI-compatible Speech API
 

@@ -8954,6 +8954,31 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 }
 
+// MiniCPM-o writes its calls in the MiniCPM5 format while it listens and speaks
+static void test_minicpmo_duplex_calls() {
+    LOG_DBG("%s\n", __func__);
+
+    const auto msg = common_chat_parse_minicpmo_duplex_calls({ special_function_tool, python_tool, html_tool },
+        "\n<function name=\"special_function\"><param name=\"arg1\">1</param></function>\n"
+        "<function name=\"html\"><param name=\"markup\"><![CDATA[<a href=\"/x\">hi</a> </param>]]></param></function>");
+    assert_equals<size_t>(2, msg.tool_calls.size());
+    assert_equals<std::string>("special_function", msg.tool_calls[0].name);
+    assert_equals<std::string>(R"({"arg1":1})", json::parse(msg.tool_calls[0].arguments).dump());
+    assert_equals<std::string>("html", msg.tool_calls[1].name);
+    assert_equals<std::string>("<a href=\"/x\">hi</a> </param>", json::parse(msg.tool_calls[1].arguments).at("markup").get<std::string>());
+
+    // an unknown tool, a call that is cut, other text
+    for (const char * text : { "<function name=\"other\"></function>", "<function name=\"python\"><param name=\"code\">x", "Hello", "" }) {
+        bool thrown = false;
+        try {
+            common_chat_parse_minicpmo_duplex_calls({ python_tool }, text);
+        } catch (const std::exception &) {
+            thrown = true;
+        }
+        assert_equals(true, thrown);
+    }
+}
+
 // Inkling 2: each media marker moves out of the text block into its own message block
 static void test_inkling2_media_blocks() {
     LOG_DBG("%s\n", __func__);
@@ -10581,6 +10606,7 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_thinking_retention();
         test_deepseek_v4_tool_result_ordering();
         test_deepseek_v4_1_message_fields();
+        test_minicpmo_duplex_calls();
         test_inkling2_media_blocks();
         test_media_marker_marks();
         test_raon_prompt();

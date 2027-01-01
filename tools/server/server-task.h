@@ -70,6 +70,7 @@ enum server_control_action {
     SERVER_CONTROL_ACTION_RESPONSE_CREATE, // generate after control_text, see control_response
     SERVER_CONTROL_ACTION_RESPONSE_CANCEL, // stop the response being generated
     SERVER_CONTROL_ACTION_CLEAR,           // drop the conversation
+    SERVER_CONTROL_ACTION_TOOL_RESULT,     // two-way: control_text is the result of a tool call
 };
 
 // a response of a realtime conversation
@@ -80,6 +81,8 @@ struct server_control_response {
     std::string                    lang;           // empty: model default
     std::string                    voice;          // empty: model default
     bool                           duplex = false; // with the first audio: a two-way session, control_text holds its instructions
+    std::string                    tools;          // with the first audio of a two-way session: JSON array, empty: none
+    std::string                    call_id;        // of a tool result
 };
 
 struct task_params {
@@ -645,6 +648,7 @@ struct server_task_result_embd : server_task_result {
 struct server_task_result_realtime : server_task_result {
     common_chat_input  content;             // the text with its token
     std::vector<float> audio;               // PCM F32 at the sample rate of mtmd_gen_audio_get_info()
+    std::string        tool_call;           // two-way: a call as the model wrote it, nothing else is set then
     bool               response_done = false;
     bool               cancelled     = false;
     int32_t            n_decoded     = 0;

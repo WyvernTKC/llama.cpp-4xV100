@@ -116,4 +116,5 @@ private:
     bool duplex_update();
     bool duplex_start(const server_realtime_op & op);
     bool duplex_frame();
+    void send_tool_call(const char * text);
 };

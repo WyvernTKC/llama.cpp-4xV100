@@ -7,6 +7,7 @@
 #include "base64.hpp"
 #include "chat.h"
 #include "common.h"
+#include "jinja/value.h"
 #include "json-schema-to-grammar.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
@@ -189,6 +190,8 @@ struct realtime_conversation {
     bool                    duplex;
     bool                    duplex_open = false; // guarded by mutex
     std::condition_variable duplex_done;         // the cancelled response is done
+    int                     n_calls = 0;         // tool calls of the session, guarded by mutex
+    std::set<std::string>   open_calls;          // the ones without a result yet, guarded by mutex
 
     realtime_conversation(const server_realtime_deps & deps, server_http_context::ws_conn & conn)
         : deps(deps), conn(conn), out_language(deps.params.tts_lang), out_voice(deps.params.tts_voice),
@@ -433,6 +436,10 @@ struct realtime_conversation {
             response.duplex = true;
             response.lang   = out_language;
             response.voice  = out_voice;
+            if (!started && duplex_tools()) {
+                // the text of json.dumps() in Python, which the models were trained on
+                response.tools = jinja::value_to_json(jinja::value_from_json(common_chat_tools_to_json_oaicompat(tools), 0));
+            }
             started = true;
             if (!duplex_chat) {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -452,6 +459,11 @@ struct realtime_conversation {
             has_audio = true;
             n_turn_samples += n;
         }
+    }
+
+    // the model calls tools while it listens
+    bool duplex_tools() const {
+        return duplex && duplex_chat && !tools.empty() && tool_choice.mode != COMMON_CHAT_TOOL_CHOICE_NONE;
     }
 
     bool resample(std::vector<float> & samples) {
@@ -534,7 +546,12 @@ struct realtime_conversation {
 
     void on_item_create(const json & ev) {
         if (duplex) {
-            send_duplex_error("conversation.item.create");
+            const json item = ev.value("item", json::object());
+            if (duplex_tools() && json_value(item, "type", std::string()) == "function_call_output") {
+                on_duplex_tool_output(item);
+            } else {
+                send_duplex_error("conversation.item.create");
+            }
             return;
         }
         if (type == "transcription") {
@@ -585,6 +602,30 @@ struct realtime_conversation {
         tool_results = true;
 
         std::lock_guard<std::mutex> lock(mutex);
+        add_tool_output(item, output);
+    }
+
+    // two-way: the result goes to the model with the next second of audio, it answers by itself
+    void on_duplex_tool_output(const json & item) {
+        server_control_response response;
+        response.call_id = json_value(item, "call_id", std::string());
+        const std::string output = json_value(item, "output", std::string());
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (open_calls.erase(response.call_id) == 0) {
+                send_error("conversation.item.create: no function call waits for the call_id \"" + response.call_id + "\"");
+                return;
+            }
+        }
+        if (!control(SERVER_CONTROL_ACTION_TOOL_RESULT, output, {}, response)) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        add_tool_output(item, output);
+    }
+
+    // the caller holds the mutex
+    void add_tool_output(const json & item, const std::string & output) {
         const json prev = last_item_id.empty() ? json(nullptr) : json(last_item_id);
         last_item_id = item.contains("id") && item["id"].is_string() ? item["id"].get<std::string>() : "item_" + random_string();
         const json out = {{"id", last_item_id}, {"object", "realtime.item"}, {"type", "function_call_output"},
@@ -924,8 +965,67 @@ struct realtime_conversation {
                     {"output_index", it->second}, {"call_id", item["call_id"]}, {"delta", diff.tool_call_delta.arguments}});
     }
 
+    // the arguments of a tool call are complete
+    void finish_tool_call(int idx) {
+        const json & item = output[idx];
+        send_event({{"type", "response.function_call_arguments.done"}, {"response_id", response_id}, {"item_id", item["id"]},
+                    {"output_index", idx}, {"call_id", item["call_id"]}, {"name", item["name"]}, {"arguments", item["arguments"]}});
+    }
+
+    void finish_item(int idx, const std::string & status) {
+        output[idx]["status"] = status;
+        send_event({{"type", "response.output_item.done"}, {"response_id", response_id}, {"output_index", idx}, {"item", output[idx]}});
+        last_item_id = output[idx]["id"];
+    }
+
+    // two-way: a call goes out at once, the client runs the tool while the model speaks or listens
+    // it belongs to the open response, a response of its own if there is none
+    void on_duplex_tool_call(const std::string & text, int32_t n_decoded) {
+        common_chat_msg msg;
+        try {
+            msg = common_chat_parse_minicpmo_duplex_calls(tools, text);
+        } catch (const std::exception & e) {
+            // the model makes up a call now and then, without an answer it waits for the result
+            SRV_WRN("%s\n", e.what());
+            server_control_response response;
+            response.call_id = "call_" + std::to_string(++n_calls);
+            control(SERVER_CONTROL_ACTION_TOOL_RESULT, duplex_tools() ? "error: invalid tool call" : "error: there are no tools, answer the user yourself", {}, response);
+            return;
+        }
+        const bool own = !duplex_open;
+        if (own) {
+            open_response(MTMD_HELPER_GEN_AUDIO_OUT_MIXED);
+        }
+        for (const auto & call : msg.tool_calls) {
+            common_chat_msg_diff diff;
+            diff.tool_call_index = call_items.size();
+            diff.tool_call_delta = call;
+            diff.tool_call_delta.id = "call_" + std::to_string(++n_calls);
+            open_calls.insert(diff.tool_call_delta.id);
+            on_tool_call(diff);
+            const int idx = call_items.at(diff.tool_call_index);
+            finish_tool_call(idx);
+            finish_item(idx, "completed");
+        }
+        if (own) {
+            finish_response("completed", n_decoded);
+        }
+    }
+
+    void finish_response(const std::string & status, int32_t n_decoded) {
+        send_event({{"type", "response.done"}, {"response", {{"id", response_id}, {"object", "realtime.response"}, {"status", status},
+                    {"output", output}, {"usage", {{"output_tokens", n_decoded}}}}}});
+        parse.reset();
+        duplex_open = false;
+        duplex_done.notify_all();
+    }
+
     void on_result(const server_task_result_realtime & res) {
         std::lock_guard<std::mutex> lock(mutex);
+        if (!res.tool_call.empty()) {
+            on_duplex_tool_call(res.tool_call, res.n_decoded);
+            return;
+        }
         if (!transcribe_item_id.empty()) {
             if (!res.content.empty()) {
                 transcript += res.content.text;
@@ -999,21 +1099,18 @@ struct realtime_conversation {
             }
             output[idx_message]["content"] = parts;
         }
+        // the calls of a two-way response are done already
         for (const auto & [index, idx] : call_items) {
-            json & item = output[idx];
-            send_event({{"type", "response.function_call_arguments.done"}, {"response_id", response_id}, {"item_id", item["id"]},
-                        {"output_index", idx}, {"call_id", item["call_id"]}, {"name", item["name"]}, {"arguments", item["arguments"]}});
+            if (output[idx]["status"] == "in_progress") {
+                finish_tool_call(idx);
+            }
         }
         for (size_t i = 0; i < output.size(); i++) {
-            output[i]["status"] = status;
-            send_event({{"type", "response.output_item.done"}, {"response_id", response_id}, {"output_index", i}, {"item", output[i]}});
-            last_item_id = output[i]["id"];
+            if (output[i]["status"] == "in_progress") {
+                finish_item((int) i, status);
+            }
         }
-        send_event({{"type", "response.done"}, {"response", {{"id", response_id}, {"object", "realtime.response"}, {"status", status},
-                    {"output", output}, {"usage", {{"output_tokens", res.n_decoded}}}}}});
-        parse.reset();
-        duplex_open = false;
-        duplex_done.notify_all();
+        finish_response(status, res.n_decoded);
     }
 
     //
@@ -1165,6 +1262,15 @@ void server_realtime_slot::send_result(std::vector<float> audio, bool response_d
     res->response_done = response_done;
     res->cancelled     = response_done && cancelled;
     res->n_decoded     = n_decoded;
+    queue_results.send(std::move(res));
+}
+
+void server_realtime_slot::send_tool_call(const char * text) {
+    auto res = std::make_unique<server_task_result_realtime>();
+    res->id        = id_task;
+    res->index     = index;
+    res->tool_call = text;
+    res->n_decoded = n_decoded;
     queue_results.send(std::move(res));
 }
 
@@ -1371,6 +1477,7 @@ void server_realtime_slot::response_end() {
 // Hibiki: one row per frame of input audio, the stream row (input audio + previous text token) + the embedding of the audio
 //   generated at the previous frame
 // MiniCPM-o: the rows of 1 s of input audio, then one row per token of the reply, the speech follows at the end of the unit
+//   the tokens of a tool call come after the reply
 //
 
 bool server_realtime_slot::duplex_start(const server_realtime_op & op) {
@@ -1388,6 +1495,7 @@ bool server_realtime_slot::duplex_start(const server_realtime_op & op) {
     }
     mtmd_helper::gen_audio::inp inp;
     inp.set_prompt(op.text);
+    inp.set_tools(op.response.tools);
     inp.data.seq_id   = seq_id;
     inp.data.seed     = sampling.seed;
     inp.data.stream   = true;
@@ -1466,6 +1574,13 @@ bool server_realtime_slot::duplex_frame() {
     h_state.assign(fb, fb ? fb + llama_model_n_embd_inp(model) : fb);
     n_decoded++;
 
+    const char * call = nullptr;
+    if (gen.is_silent(&call)) {
+        if (call) {
+            send_tool_call(call);
+        }
+        return true;
+    }
     if (cancelled) {
         // the turn was cancelled, nothing of it goes out any more
         cancelled = !stop;
@@ -1501,6 +1616,12 @@ bool server_realtime_slot::duplex_update() {
                     }
                     mtmd_audio_stream_push(stream.get(), op.audio.data(), op.audio.size());
                     duplex_pending = true;
+                } break;
+            case SERVER_CONTROL_ACTION_TOOL_RESULT:
+                {
+                    if (stream) {
+                        mtmd_audio_stream_push_tool_result(stream.get(), op.response.call_id.c_str(), op.text.c_str());
+                    }
                 } break;
             case SERVER_CONTROL_ACTION_RESPONSE_CANCEL:
                 {
