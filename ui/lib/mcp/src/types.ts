@@ -114,9 +114,17 @@ export interface ToolCallParams {
 	arguments: Record<string, unknown>;
 }
 
+/** An image, audio or video of a tool result, as bare base64. */
+export interface ToolUserMedia {
+	data: string;
+	mimeType: string;
+}
+
 export interface ToolExecutionResult {
 	content: string;
 	isError: boolean;
+	/** Media the server marks for the user alone (`annotations.audience`), left out of `content`. */
+	userMedia?: ToolUserMedia[];
 }
 
 /** A resource as the server lists it; the app narrows the MIME types it knows. */

@@ -22,6 +22,7 @@ import {
 	type ToolContext,
 	type ToolResult
 } from '@ggml-org/llama-harness';
+import type { ToolUserMedia } from '@ggml-org/llama-mcp';
 import {
 	AGENT_TOOLS,
 	CHAT_TOOL_NAMES,
@@ -100,6 +101,7 @@ import {
 	contextReminderText,
 	contextTokens,
 	countSteps,
+	createBase64DataUrl,
 	describeTaskList,
 	hasContextReminder,
 	isAbortError,
@@ -1329,7 +1331,11 @@ class AgenticStore {
 		const durationMs = performance.now() - toolStartTime;
 		const { attachments, cleanedResult } = this.extractBase64Attachments(execution.content);
 
-		attachments.push(...(execution.linkedVideos ?? []), ...(execution.linkedFiles ?? []));
+		attachments.push(
+			...this.userMediaAttachments(execution.userMedia ?? [], attachments.length + 1),
+			...(execution.linkedVideos ?? []),
+			...(execution.linkedFiles ?? [])
+		);
 
 		// a later call in this flow can pass these images on by their handles
 		for (const attachment of attachments) {
@@ -1751,6 +1757,30 @@ class AgenticStore {
 		const session = this.getSession(conversationId);
 
 		this.sessions.set(conversationId, { ...session, ...update });
+	}
+
+	/** Media a tool made for the user alone, as attachments the chat shows and no request sends. */
+	private userMediaAttachments(media: ToolUserMedia[], firstIndex: number): DatabaseMessageExtra[] {
+		return media.map(({ data, mimeType: rawMimeType }, i) => {
+			const mimeType = rawMimeType.toLowerCase();
+			const name = this.buildAttachmentName(mimeType, firstIndex + i);
+
+			if (mimeType.startsWith(MimeTypePrefix.IMAGE)) {
+				// no refId: the model is not told about the image
+				return {
+					base64Url: createBase64DataUrl(mimeType, data),
+					name,
+					type: AttachmentType.IMAGE,
+					userOnly: true
+				};
+			}
+
+			if (mimeType.startsWith(MimeTypePrefix.VIDEO)) {
+				return { base64Data: data, mimeType, name, type: AttachmentType.VIDEO };
+			}
+
+			return { base64Data: data, mimeType, name, type: AttachmentType.AUDIO, userOnly: true };
+		});
 	}
 }
 

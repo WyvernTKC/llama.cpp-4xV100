@@ -48,6 +48,8 @@ export interface DatabaseMessageExtraAudioFile {
 	/** Normalised 0..1 waveform of the clip; computed from the audio when left out. */
 	peaks?: number[];
 	durationMs?: number;
+	/** A tool made it for the user alone: shown in the chat, never sent to the model. */
+	userOnly?: true;
 }
 
 export interface DatabaseMessageExtraVideoFile {
@@ -74,6 +76,8 @@ export interface DatabaseMessageExtraImageFile {
 	base64Url: string;
 	/** Random id the model passes as attachment://<refId> to send this image to an MCP tool */
 	refId?: string;
+	/** A tool made it for the user alone: shown in the chat, never sent to the model. */
+	userOnly?: true;
 }
 
 /**

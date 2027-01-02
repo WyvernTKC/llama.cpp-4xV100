@@ -66,6 +66,38 @@ describe('a stored tool result with an image', () => {
 	});
 });
 
+describe('a stored tool result with audio', () => {
+	const song: DatabaseMessageExtra = {
+		base64Data: 'UklGRiQA',
+		mimeType: 'audio/wav',
+		name: 'mcp-attachment-1-1.wav',
+		type: AttachmentType.AUDIO
+	};
+
+	it('sends the audio to a model that can hear', async () => {
+		const result = await ChatService.convertDbMessageToApiChatMessageData(toolResult([song]), {
+			audioInput: true
+		});
+
+		expect(result.content).toMatchObject([
+			{ type: ContentPartType.TEXT },
+			{ type: ContentPartType.INPUT_AUDIO }
+		]);
+	});
+
+	it('keeps media made for the user alone from the model', async () => {
+		const result = await ChatService.convertDbMessageToApiChatMessageData(
+			toolResult([
+				{ ...song, userOnly: true },
+				{ base64Url: IMAGE_URL, name: 'cover.png', type: AttachmentType.IMAGE, userOnly: true }
+			]),
+			{ audioInput: true, visionInput: true }
+		);
+
+		expect(result.content).toBe('File: /tmp/shot.png');
+	});
+});
+
 describe('withoutRepeatedAttachments', () => {
 	it('keeps attachments that share a name but not the bytes', () => {
 		const other = { ...shot, base64Url: 'data:image/png;base64,BBBB' };

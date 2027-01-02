@@ -401,6 +401,37 @@ describe('MCPService', () => {
 		expect(result.content).toBe('{"accounts":[{"id":1}],"total":1}');
 	});
 
+	it('hands media for the user alone back beside the text, not in it', async () => {
+		const connection = {
+			client: {
+				callTool: vi.fn().mockResolvedValue({
+					content: [
+						{ text: 'song ready', type: 'text' },
+						{
+							annotations: { audience: ['user'] },
+							data: 'UklG\nRiQA',
+							mimeType: 'audio/wav',
+							type: 'audio'
+						},
+						{
+							annotations: { audience: ['user', 'assistant'] },
+							data: 'iVBORw0K',
+							mimeType: 'image/png',
+							type: 'image'
+						},
+						{ annotations: { audience: ['user'] }, text: 'a note', type: 'text' }
+					]
+				})
+			},
+			requestTimeoutMs: 9000,
+			serverName: 'test-server'
+		} as unknown as MCPConnection;
+		const result = await MCPService.callTool(connection, { arguments: {}, name: 'tool' });
+
+		expect(result.content).toBe('song ready\ndata:image/png;base64,iVBORw0K\na note');
+		expect(result.userMedia).toEqual([{ data: 'UklGRiQA', mimeType: 'audio/wav' }]);
+	});
+
 	it('formats image content and image resource blobs as one data URI line each', async () => {
 		const connection = {
 			client: {

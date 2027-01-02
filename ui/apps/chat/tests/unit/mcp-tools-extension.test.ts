@@ -205,6 +205,23 @@ describe('MCP tool provider', () => {
 		});
 	});
 
+	it('hands on the media a tool made for the user alone', async () => {
+		const userMedia = [{ data: 'UklGRiQA', mimeType: 'audio/wav' }];
+
+		vi.spyOn(mcpStore, 'executeTool').mockResolvedValue({
+			content: 'song ready',
+			isError: false,
+			userMedia
+		});
+
+		const result = await contributed().provider.execute(
+			{ arguments: '{}', id: 'call_0', name: 'generate_song' },
+			{ conversationId: 'conv-1', model: 'model', signal: new AbortController().signal }
+		);
+
+		expect(result).toMatchObject({ content: 'song ready', userMedia });
+	});
+
 	it('fails the call of a tool no connected server has', async () => {
 		await expect(
 			contributed().provider.execute(

@@ -261,7 +261,13 @@ const toolProvider: ToolProvider = {
 		const linkedFiles = await mcpStore.fetchToolResultFiles(call.name, result.content, signal);
 
 		// a result the server marks as an error still goes to the model as a normal result
-		return { content: result.content, isError: false, linkedFiles, linkedVideos };
+		return {
+			content: result.content,
+			isError: false,
+			linkedFiles,
+			linkedVideos,
+			userMedia: result.userMedia
+		};
 	},
 	groupIcon: (serverId) => mcpStore.getServerFavicon(serverId),
 	groupIdentity: McpToolGroupIdentity,

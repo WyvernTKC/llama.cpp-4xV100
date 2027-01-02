@@ -73,8 +73,9 @@ export function withoutRepeatedAttachments(extras: DatabaseMessageExtra[]): Data
 }
 
 /**
- * The media of a tool result as content parts, only what the model can read. The run that
- * calls the tool and every later request build them here, so the server's cache stays valid.
+ * The media of a tool result as content parts, only what the model can read and what is not for
+ * the user alone. The run that calls the tool and every later request build them here, so the
+ * server's cache stays valid.
  */
 export async function toolResultMediaParts(
 	extras: DatabaseMessageExtra[],
@@ -82,8 +83,9 @@ export async function toolResultMediaParts(
 	maxMegapixels: number
 ): Promise<(AudioContentPart | ImageContentPart)[]> {
 	const parts: (AudioContentPart | ImageContentPart)[] = [];
+	const forModel = extras.filter((extra) => !('userOnly' in extra && extra.userOnly));
 
-	for (const extra of withoutRepeatedAttachments(extras)) {
+	for (const extra of withoutRepeatedAttachments(forModel)) {
 		if (extra.type === AttachmentType.AUDIO && input.audio) {
 			parts.push(audioContentPart(extra));
 		} else if (extra.type === AttachmentType.IMAGE && input.vision) {

@@ -1,4 +1,5 @@
 import type { DatabaseMessageExtraBinaryFile, DatabaseMessageExtraVideoFile } from './database';
+import type { ToolUserMedia } from '@ggml-org/llama-mcp';
 import type {
 	BackgroundTasksServerEvent,
 	BackgroundTaskStatus,
@@ -164,4 +165,6 @@ export interface ToolExecutionResult {
 	linkedFiles?: DatabaseMessageExtraBinaryFile[];
 	/** Videos the result linked on the tool's own server, downloaded to show in the chat only. */
 	linkedVideos?: DatabaseMessageExtraVideoFile[];
+	/** Media the tool made for the user alone, shown in the chat only. */
+	userMedia?: ToolUserMedia[];
 }

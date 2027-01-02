@@ -50,7 +50,8 @@ import type {
 	MCPServerConfig,
 	MCPServerInfo,
 	ToolCallParams,
-	ToolExecutionResult
+	ToolExecutionResult,
+	ToolUserMedia
 } from './types.js';
 import { isAbortError } from './abort.js';
 import type {
@@ -78,12 +79,15 @@ function loadedSdk(): McpSdk {
 // On a stateless connection the SDK can answer it from a cache the server set a TTL for.
 const FRESH_LIST = { cacheMode: 'refresh' } as const;
 
+const USER_MEDIA_MIME_REGEX = /^(audio|image|video)\//i;
+
 interface ToolResultContentItem {
 	type: string;
 	text?: string;
 	data?: string;
 	mimeType?: string;
 	resource?: { text?: string; blob?: string; mimeType?: string; uri?: string };
+	annotations?: { audience?: string[] };
 }
 
 interface ToolCallResult {
@@ -141,9 +145,12 @@ export class MCPService {
 				}
 			);
 
+			const { rest, userMedia } = this.splitUserMedia(result as ToolCallResult);
+
 			return {
-				content: this.formatToolResult(result as ToolCallResult),
-				isError: (result as ToolCallResult).isError ?? false
+				content: this.formatToolResult(rest),
+				isError: rest.isError ?? false,
+				...(userMedia.length > 0 && { userMedia })
 			};
 		} catch (error) {
 			if (isAbortError(error)) {
@@ -1399,6 +1406,33 @@ export class MCPService {
 			version: impl.version,
 			websiteUrl: impl.websiteUrl
 		};
+	}
+
+	/** Takes the media for the user alone out of a tool result: the model does not need its bytes. */
+	private static splitUserMedia(result: ToolCallResult): {
+		rest: ToolCallResult;
+		userMedia: ToolUserMedia[];
+	} {
+		const userMedia: ToolUserMedia[] = [];
+
+		if (!Array.isArray(result.content)) return { rest: result, userMedia };
+
+		const content = result.content.filter((item) => {
+			const audience = item.annotations?.audience;
+
+			if (!audience?.length || audience.some((role) => role !== 'user')) return true;
+
+			const data = item.data ?? item.resource?.blob;
+			const mimeType = item.mimeType ?? item.resource?.mimeType;
+
+			if (!data || !mimeType || !USER_MEDIA_MIME_REGEX.test(mimeType)) return true;
+
+			userMedia.push({ data: data.replace(/\s+/g, ''), mimeType });
+
+			return false;
+		});
+
+		return { rest: { ...result, content }, userMedia };
 	}
 
 	// one data URI per line, so the agentic loop can lift it out as an attachment

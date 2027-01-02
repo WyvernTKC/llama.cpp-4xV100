@@ -512,7 +512,9 @@ struct server_mcp_music::impl : mcp_http::handler {
         }
         content.push_back(text_content(desc.dump(2)));
         if (wav) {
-            content.push_back({ {"type", "audio"}, {"data", base64::encode(wav->data(), wav->size())}, {"mimeType", "audio/wav"} });
+            // the audio is for the user: a client must not send megabytes of it back to the chat model
+            content.push_back({ {"type", "audio"}, {"data", base64::encode(wav->data(), wav->size())}, {"mimeType", "audio/wav"},
+                                {"annotations", { {"audience", json::array({"user"})} }} });
         }
         return { {"content", content} };
     }
@@ -564,7 +566,7 @@ struct server_mcp_music::impl : mcp_http::handler {
 
     static json return_audio_schema() {
         return { {"type", "boolean"}, {"default", true},
-                 {"description", "true returns the WAV so the chat can play it; false returns only the description and url."} };
+                 {"description", "true returns the WAV for the user, so the chat can play it; false returns only the description and url."} };
     }
 
     json tools_list() const override {
